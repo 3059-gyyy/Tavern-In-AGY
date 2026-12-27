@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -423,7 +424,7 @@ export class StoryLogStore {
     const existing = this.readTurns(storyKey);
     const turn: StoryTurn = {
       ...input,
-      turnId: `turn-${Date.now()}-${existing.length + 1}`,
+      turnId: `turn-${randomUUID()}`,
       index: existing.length + 1,
       createdAt: new Date().toISOString(),
     };

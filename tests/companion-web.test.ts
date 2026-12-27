@@ -277,6 +277,7 @@ describe('CompanionWebManager E2E encrypted HTTP + auth + relay + security flow'
           companionWeb: { enabled: false },
           updateChannel: 'beta',
           autoCheckUpdates: false,
+          panelFullscreenShortcut: 'F9',
         },
       },
       'rpc:req',

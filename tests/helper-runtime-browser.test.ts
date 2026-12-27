@@ -8,13 +8,21 @@ import { findLocalChromeBinary } from './local-chrome.js';
 const chrome = findLocalChromeBinary();
 
 it.skipIf(!chrome)('routes helper sends through the mounted host and surfaces Companion failures', async () => {
+  await runBrowserFixture('tests/helper-runtime.fixture.tsx');
+}, 60_000);
+
+it.skipIf(!chrome)('scopes shortcut recording to the mounted control and honors saved settings', async () => {
+  await runBrowserFixture('tests/panel-fullscreen.fixture.tsx');
+}, 60_000);
+
+async function runBrowserFixture(entry: string) {
   const bundle = await build({
     configFile: false,
     define: { 'process.env.NODE_ENV': JSON.stringify('production') },
     logLevel: 'error',
     build: {
       write: false,
-      lib: { entry: path.resolve('tests/helper-runtime.fixture.tsx'), name: 'Fixture', formats: ['iife'] },
+      lib: { entry: path.resolve(entry), name: 'Fixture', formats: ['iife'] },
     },
   });
   const result = Array.isArray(bundle) ? bundle[0] : bundle;
@@ -60,4 +68,4 @@ it.skipIf(!chrome)('routes helper sends through the mounted host and surfaces Co
     server.close();
     server.closeAllConnections();
   }
-}, 60_000);
+}

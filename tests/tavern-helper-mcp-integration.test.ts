@@ -66,6 +66,21 @@ describe('TavernHelper MCP actions end-to-end integration', () => {
     return (res?._meta?.ui?.csp?.resourceDomains as string[]) ?? [];
   }
 
+  it('preserves window settings and custom summary drafts across partial config updates', async () => {
+    const initial = { enabled: true, recentFullFloors: 8, summaryLengthHint: 160, customPrompt: 'previous' };
+    await call('story_app_update_config', { memoryPlugin: initial });
+    await call('story_app_update_config', { panelFullscreenShortcut: ' Ctrl+Alt+1 ' });
+    const preset = await call('story_app_update_config', { memoryPlugin: { usePresetSummary: true } });
+    expect(preset.config).toMatchObject({
+      panelFullscreenShortcut: 'Ctrl+Alt+1', memoryPlugin: { ...initial, usePresetSummary: true },
+    });
+    await call('story_app_update_config', { panelFullscreenShortcut: '' });
+    await call('story_app_update_config', { memoryPlugin: { usePresetSummary: false } });
+    expect(new TavernStorage(dataDir).getConfig()).toMatchObject({
+      panelFullscreenShortcut: '', memoryPlugin: { ...initial, usePresetSummary: false },
+    });
+  });
+
   it('supports allowHostDomHelperMount config toggle with default true', async () => {
     const boot = await call('story_app_update_config', {});
     expect(boot.config.allowHostDomHelperMount).toBe(true);

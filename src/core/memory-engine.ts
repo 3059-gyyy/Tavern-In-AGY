@@ -10,6 +10,7 @@ import {
 
 export const DEFAULT_MEMORY_PLUGIN_CONFIG: MemoryPluginConfig = {
   enabled: false,
+  usePresetSummary: false,
   recentFullFloors: 10,
   summaryLengthHint: 200,
   customPrompt: '',
@@ -31,6 +32,7 @@ export function resolveMemoryPluginConfig(
 
   return {
     enabled: Boolean(raw?.enabled),
+    usePresetSummary: raw?.usePresetSummary === true,
     recentFullFloors,
     summaryLengthHint,
     customPrompt: typeof raw?.customPrompt === 'string' ? raw.customPrompt : '',
@@ -38,17 +40,15 @@ export function resolveMemoryPluginConfig(
   };
 }
 
-/**
- * Builds the concise prompt contract instructing the model to append a ~200-char
- * per-turn summary inside `<memory_summary>...</memory_summary>`.
- * Layer 1 (this contract) and layer 2 (the structured database) are independent switches:
- * the writer always produces the per-turn summary while this plugin is enabled.
- */
+/** A reused writer needs an explicit change of source to supersede its earlier instruction. */
 export function buildMemoryPromptInstruction(
   raw?: Partial<MemoryPluginConfig> | null,
 ): string {
   const cfg = resolveMemoryPluginConfig(raw);
   if (!cfg.enabled) return '';
+  if (cfg.usePresetSummary) {
+    return '小总结仅按预设要求输出一份，沿用预设格式。预设未要求时省略。';
+  }
 
   const custom = (cfg.customPrompt ?? '').trim();
   if (custom) {

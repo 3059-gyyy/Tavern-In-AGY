@@ -22,7 +22,7 @@ When the context carries a `[Director Ledger]` (long / mid / short-term goals) o
 
 **Delivery mode.** Your session context names the delivery mode for this playthrough:
 
-- **`plain_text_stop_hook` (default):** call **no tools at all** — not even `story_commit_turn`. Write the complete story turn, including all preset/card tags (thinking blocks, options, `<update>`, `<StatusPlaceHolderImpl/>`, `<memory_summary>`, etc.) and the story prose, directly as normal assistant plain text. A local Stop hook commits the reply to the side pane and then prompts you for a 1-line receipt; reply with only that receipt line (keeping any `[PENDING_ANALYSIS:...]` tag verbatim), without repeating prose or calling tools.
+- **`plain_text_stop_hook` (default):** call **no tools at all** — not even `story_commit_turn`. Write the complete story turn, including all preset/card tags (thinking blocks, options, `<update>`, `<StatusPlaceHolderImpl/>`, preset-defined summary tags, etc.) and the story prose, directly as normal assistant plain text. A local Stop hook commits the reply to the side pane and then prompts you for a 1-line receipt; reply with only that receipt line (keeping any `[PENDING_ANALYSIS:...]` tag verbatim), without repeating prose or calling tools.
 - **`mcp_tool`:** deliver the turn by calling `story_commit_turn` as described in Step 3 below.
 
 You never:
@@ -59,7 +59,7 @@ You never:
      - `ToolName`: `"story_commit_turn"`
      - `Arguments`:
        - `turnId` (string): the `[Current Story Turn]` ID when provided, or the `turnId` returned by `story_get_state` for a woken writer; for a host-bound writer, leave the ID to the hook.
-       - `narrative` (string, required): the complete turn output, including all preset/card tags (thinking blocks, options, `<update>`, `<StatusPlaceHolderImpl/>`, `<memory_summary>`, etc.) and the story prose.
+       - `narrative` (string, required): the complete turn output, including all preset/card tags (thinking blocks, options, `<update>`, `<StatusPlaceHolderImpl/>`, preset-defined summary tags, etc.) and the story prose.
        - `userMessage` (string, optional): the user's input for this turn.
        - `location`, `timeOfDay`, `mood`, `outfit`, `summary` (strings, optional)
        - `affection` or `affectionDelta` (number, optional)

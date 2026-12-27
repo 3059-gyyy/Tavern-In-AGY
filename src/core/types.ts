@@ -190,8 +190,10 @@ export interface MvuCommand {
 }
 
 export interface MemoryPluginConfig {
-  /** Master toggle for per-turn summary prompt injection & sliding-window history compression */
+  /** Enable sliding-window history with per-turn summaries. */
   enabled: boolean;
+  /** Let the preset alone decide whether and how to write a summary. */
+  usePresetSummary?: boolean;
   /** Number of latest floors (each user input = 1 floor, each assistant narrative = 1 floor) sent in full prose */
   recentFullFloors: number;
   /** Target character length hint for the per-turn summary (default 200) */
@@ -364,8 +366,8 @@ export interface SessionRuntime {
     userPersona: string;
     startedAt: number;
   };
-  /** Tracks whether [Memory Summary Contract] has already been injected in this session */
-  memoryContractInjected?: boolean;
+  /** Older sessions store true for the built-in or custom summary instruction. */
+  memoryContractInjected?: boolean | 'preset';
   /**
    * Stream-scoped MVU signature (`${cardId}#${slotId}|${computeMvuBlockSignature}`) of the blocks
    * applied by the latest `story_commit_turn`. Scoping by card+slot prevents a byte-identical
@@ -821,6 +823,8 @@ export interface TavernConfig {
   proseLineHeight?: number;
   /** Panel width percentage. Older profiles store a pixel limit, with 0 for full width. */
   maxReadingWidth?: number | typeof READING_WIDTH_PERCENTAGES[number];
+  /** Missing uses the legacy Webview setting. An explicit empty string disables it on all Windows panels. */
+  panelFullscreenShortcut?: string;
   /** Persistent toggle for ST display regex beautification */
   enableRegexBeautify?: boolean;
   /** Fallback handling ONLY for leftover custom XML tags not consumed by any preset/card regex */

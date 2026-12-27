@@ -72,6 +72,7 @@ export function registerSettingsActions(deps: Dependencies, consumeUploadPayload
         proseFontSize: z.number().min(12).max(22).optional(),
         proseLineHeight: z.number().min(1.4).max(2.2).optional(),
         maxReadingWidth: z.union([z.enum(READING_WIDTH_PERCENTAGES), z.number().min(0).max(1400)]).optional(),
+        panelFullscreenShortcut: z.string().max(64).optional(),
         enableRegexBeautify: z.boolean().optional(),
         unknownTagMode: z.enum(['fold', 'keep', 'hide']).optional(),
         authorsNote: z.string().optional(),
@@ -80,6 +81,7 @@ export function registerSettingsActions(deps: Dependencies, consumeUploadPayload
         memoryPlugin: z
           .object({
             enabled: z.boolean().optional(),
+            usePresetSummary: z.boolean().optional(),
             recentFullFloors: z.number().int().min(1).max(200).optional(),
             summaryLengthHint: z.number().int().min(50).max(800).optional(),
             customPrompt: z.string().optional(),
@@ -150,6 +152,9 @@ export function registerSettingsActions(deps: Dependencies, consumeUploadPayload
       }
       if (patch.writerModel !== undefined) {
         mergedPatch.writerModel = resolveDirectorWriterModel(patch.writerModel);
+      }
+      if (patch.panelFullscreenShortcut !== undefined) {
+        mergedPatch.panelFullscreenShortcut = patch.panelFullscreenShortcut.trim();
       }
       const next = storage.saveConfig(mergedPatch);
       if ((patch.enabled === false && prev.enabled) ||

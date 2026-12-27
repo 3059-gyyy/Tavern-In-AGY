@@ -86,7 +86,7 @@ commandExecutionPolicy: off
      - `ToolName`: `"story_commit_turn"`
      - `Arguments`:
        - `turnId` (string): the `[Current Story Turn]` ID when provided, or the `turnId` returned by `story_get_state` for a woken writer; for a host-bound writer, leave the ID to the hook.
-       - `narrative` (string, required): the complete turn output, including all preset/card tags (thinking blocks, options, `<update>`, `<StatusPlaceHolderImpl/>`, `<memory_summary>`, etc.) and the story prose.
+       - `narrative` (string, required): the complete turn output, including all preset/card tags (thinking blocks, options, `<update>`, `<StatusPlaceHolderImpl/>`, preset-defined summary tags, etc.) and the story prose.
        - `userMessage` (string, optional): the user's input for this turn.
        - `location`, `timeOfDay`, `mood`, `outfit`, `summary` (strings, optional)
        - `affection` or `affectionDelta` (number, optional)
