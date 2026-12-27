@@ -183,6 +183,19 @@ body {
   display: none !important;
 }
 
+.helper-notice-toast {
+  position: fixed;
+  top: 16px;
+  left: 50%;
+  right: auto;
+  bottom: auto;
+  transform: translateX(-50%);
+  margin: 0;
+  max-width: min(460px, 90vw);
+  z-index: 2147483647;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+}
+
 .user-bubble {
   padding: 8px 12px;
   background: var(--ink-player-bg, rgba(184, 163, 131, 0.08));

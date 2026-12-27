@@ -1085,7 +1085,18 @@ export function AppView() {
   const [helperNotice, setHelperNotice] = useState('');
   const noticeDialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
-    if (helperNotice && noticeDialog.current && !noticeDialog.current.open) noticeDialog.current.showModal();
+    const el = noticeDialog.current;
+    if (!helperNotice || !el) return;
+    try {
+      const popEl = el as unknown as { showPopover?: () => void; matches?: (s: string) => boolean };
+      if (typeof popEl.showPopover === 'function') {
+        if (!el.hasAttribute('popover')) el.setAttribute('popover', 'manual');
+        if (!popEl.matches?.(':popover-open')) popEl.showPopover();
+        return;
+      }
+    } catch {}
+    if (!el.open && typeof el.show === 'function') el.show();
+    else if (!el.open) el.setAttribute('open', '');
   }, [helperNotice]);
   const [scriptModal, setScriptModal] = useState<{
     kind: 'confirm' | 'prompt' | 'notice';
@@ -6122,9 +6133,24 @@ export function AppView() {
       style={shellStyle}
     >
       {helperNotice && (
-        <dialog ref={noticeDialog} aria-label="卡片提示" className="card-box helper-notice" onClose={() => setHelperNotice('')}>
+        <dialog
+          ref={noticeDialog}
+          aria-label="卡片提示"
+          className="card-box helper-notice helper-notice-toast"
+          onClose={() => setHelperNotice('')}
+        >
           <p>{helperNotice}</p>
-          <button className="btn" onClick={() => noticeDialog.current?.close()}>关闭</button>
+          <button
+            className="btn"
+            onClick={() => {
+              const el = noticeDialog.current as unknown as { hidePopover?: () => void; close?: () => void } | null;
+              try { el?.hidePopover?.(); } catch {}
+              try { el?.close?.(); } catch {}
+              setHelperNotice('');
+            }}
+          >
+            关闭
+          </button>
         </dialog>
       )}
       {scriptModal && (
