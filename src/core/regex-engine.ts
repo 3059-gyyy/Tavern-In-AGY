@@ -647,24 +647,99 @@ function needsSandboxWidget(html: string): boolean {
   return false;
 }
 
+function decodeBasicHtmlEntities(text: string): string {
+  return text
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&#(\d+);/g, (m, dec) => {
+      const code = Number(dec);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : m;
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (m, hex) => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : m;
+    })
+    .replace(/&amp;/gi, '&');
+}
+
 function extractHtmlTitle(html: string): string | undefined {
   const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-  if (titleMatch?.[1]?.trim()) return titleMatch[1].trim();
+  if (titleMatch?.[1]?.trim()) return decodeBasicHtmlEntities(titleMatch[1].trim());
   const sumMatch = html.match(/<summary[^>]*>([\s\S]*?)<\/summary>/i);
   if (sumMatch?.[1]?.trim()) {
-    return sumMatch[1].replace(/<[^>]+>/g, '').trim().slice(0, 40);
+    return decodeBasicHtmlEntities(sumMatch[1].replace(/<[^>]+>/g, '').trim()).slice(0, 40);
   }
   return undefined;
 }
 
 function hasUnclosedContainerTag(fragment: string): boolean {
-  const tags = ['div', 'section', 'article', 'aside', 'blockquote', 'style', 'table'];
-  for (const tag of tags) {
+  for (const tag of ['script', 'style']) {
     const opens = (fragment.match(new RegExp(`<${tag}\\b[^>]*>`, 'gi')) ?? []).length;
-    const closes = (fragment.match(new RegExp(`<\\/${tag}>`, 'gi')) ?? []).length;
+    const closes = (fragment.match(new RegExp(`<\\/${tag}\\s*>`, 'gi')) ?? []).length;
+    if (opens > closes) return true;
+  }
+  // Ignore HTML-like strings inside closed <script>/<style> blocks when checking container balance.
+  const withoutRawBlocks = fragment
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, '')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, '');
+  const tags = [
+    'div',
+    'section',
+    'article',
+    'aside',
+    'blockquote',
+    'table',
+    'details',
+    'svg',
+    'form',
+    'ul',
+    'ol',
+    'nav',
+    'header',
+    'footer',
+    'main',
+  ];
+  for (const tag of tags) {
+    const opens = (withoutRawBlocks.match(new RegExp(`<${tag}\\b[^>]*>`, 'gi')) ?? []).length;
+    const closes = (withoutRawBlocks.match(new RegExp(`<\\/${tag}\\s*>`, 'gi')) ?? []).length;
     if (opens > closes) return true;
   }
   return false;
+}
+
+function splitTrailingProseFromWidget(htmlPart: string): { widgetHtml: string; trailing: string } {
+  if (/(?:<!doctype\s+html|<html\b)/i.test(htmlPart)) {
+    return { widgetHtml: htmlPart, trailing: '' };
+  }
+  const rawParas = htmlPart.split(/\n{2,}/);
+  const merged: string[] = [];
+  for (const p of rawParas) {
+    const trimmed = p.trim();
+    if (!trimmed) continue;
+    if (merged.length > 0 && hasUnclosedContainerTag(merged[merged.length - 1])) {
+      merged[merged.length - 1] += `\n\n${trimmed}`;
+    } else {
+      merged.push(trimmed);
+    }
+  }
+  const blockTagRe = /<(?:!doctype|html|style|script|div|section|aside|article|table|nav|header|footer|blockquote|details|svg|hr)\b/i;
+  const visibleContainerRe = /<(?:div|section|aside|article|table|nav|header|footer|blockquote|details|svg|form|main|p|ul|ol)\b/i;
+  for (let i = 1; i < merged.length; i += 1) {
+    const block = merged[i];
+    if (!block.startsWith('<') && !blockTagRe.test(block)) {
+      const prefix = merged.slice(0, i).join('\n\n');
+      if (visibleContainerRe.test(prefix) && !hasUnclosedContainerTag(prefix)) {
+        return {
+          widgetHtml: prefix,
+          trailing: merged.slice(i).join('\n\n'),
+        };
+      }
+    }
+  }
+  return { widgetHtml: htmlPart, trailing: '' };
 }
 
 function looksLikeHtmlFenceBody(body: string): boolean {
@@ -879,11 +954,19 @@ function pushTextOrHtml(segments: FloorSegment[], chunk: string): void {
         pushTextOrHtml(segments, leading);
       }
       if (htmlPart) {
-        segments.push({ kind: 'widget', html: htmlPart, title: extractHtmlTitle(htmlPart) });
+        const { widgetHtml, trailing } = splitTrailingProseFromWidget(htmlPart);
+        segments.push({ kind: 'widget', html: widgetHtml, title: extractHtmlTitle(widgetHtml) });
+        if (trailing) {
+          pushTextOrHtml(segments, trailing);
+        }
       }
       return;
     }
-    segments.push({ kind: 'widget', html: chunk, title: extractHtmlTitle(chunk) });
+    const { widgetHtml, trailing } = splitTrailingProseFromWidget(chunk);
+    segments.push({ kind: 'widget', html: widgetHtml, title: extractHtmlTitle(widgetHtml) });
+    if (trailing) {
+      pushTextOrHtml(segments, trailing);
+    }
     return;
   }
   // If chunk contains inline lightweight HTML wrapper tags like <div style=...>, <table>, or inline
