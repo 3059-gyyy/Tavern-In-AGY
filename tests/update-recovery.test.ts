@@ -453,5 +453,6 @@ describe('installPlugin recovery marker lifecycle', () => {
     expect(fs.readFileSync(path.join(p.installed, 'dist', 'agy', 'mcp-server.js'), 'utf8')).toContain('1.0.0');
     expect(fs.existsSync(path.join(p.installed, 'partial-leftover.tmp'))).toBe(false);
     expect(fs.existsSync(path.join(p.installed, 'dist', 'agy', 'chunks', 'new-chunk.js'))).toBe(false);
+    expect(fs.existsSync(path.join(p.installed, 'dist', 'agy', 'chunks'))).toBe(false);
   });
 });

@@ -24,6 +24,7 @@ import {
 import { getInProcessActivityItems, runWithInProcessActivity } from './update-activity.js';
 import {
   isAbandonedSelfLock,
+  isUnreadableLockFresh,
   isUpdateLockLongRunning,
   isUpdateWorkerRunning,
   SELF_LOCK_GRACE_MS,
@@ -4387,16 +4388,55 @@ registerAppAction(
 
 // --- In-plugin update actions (Phase 1 checks + Phase 2 install handoff) ---
 
+function readUpdateLockState(dataDir: string): { lock: UpdateLockRecord | null; unreadableFresh: boolean } {
+  const lockPath = path.join(dataDir, 'update.lock');
+  const sleepBuf = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as Record<string, unknown>;
+      const pid = Number(raw?.pid);
+      const startedAt = Number(raw?.startedAt);
+      const nonce = typeof raw?.nonce === 'string' ? raw.nonce : '';
+      const phase = raw?.phase === 'launching' || raw?.phase === 'running' ? raw.phase : undefined;
+      if (!Number.isInteger(pid) || pid <= 0 || !nonce || !Number.isFinite(startedAt)) {
+        const st = fs.lstatSync(lockPath, { throwIfNoEntry: false });
+        return { lock: null, unreadableFresh: isUnreadableLockFresh(st?.mtimeMs) };
+      }
+      return { lock: { pid, nonce, startedAt, ...(phase ? { phase } : {}) }, unreadableFresh: false };
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') return { lock: null, unreadableFresh: false };
+      if (attempt < 3 && code && ['EPERM', 'EACCES', 'EBUSY'].includes(code)) {
+        if (sleepBuf) Atomics.wait(sleepBuf, 0, 0, 30);
+        continue;
+      }
+      try {
+        const st = fs.lstatSync(lockPath, { throwIfNoEntry: false });
+        return { lock: null, unreadableFresh: isUnreadableLockFresh(st?.mtimeMs) };
+      } catch {
+        return { lock: null, unreadableFresh: false };
+      }
+    }
+  }
+  return { lock: null, unreadableFresh: false };
+}
+
 function readUpdateLock(dataDir: string): UpdateLockRecord | null {
+  return readUpdateLockState(dataDir).lock;
+}
+
+function isReadyCacheUsable(dataDir: string, version: string): boolean {
+  if (!version) return false;
   try {
-    const raw = JSON.parse(fs.readFileSync(path.join(dataDir, 'update.lock'), 'utf8')) as Record<string, unknown>;
-    const pid = Number(raw?.pid);
-    const startedAt = Number(raw?.startedAt);
-    const nonce = typeof raw?.nonce === 'string' ? raw.nonce : '';
-    if (!Number.isInteger(pid) || pid <= 0 || !nonce || !Number.isFinite(startedAt)) return null;
-    return { pid, nonce, startedAt };
+    const statePath = path.join(dataDir, 'update-state.json');
+    if (!fs.existsSync(statePath)) return false;
+    const raw = JSON.parse(fs.readFileSync(statePath, 'utf8')) as Record<string, unknown>;
+    if (raw?.status !== 'ready' || raw?.version !== version) return false;
+    const cacheFile = path.join(dataDir, 'update-cache', `tavern-in-agy-v${version}.bundle.gz`);
+    const st = fs.lstatSync(cacheFile, { throwIfNoEntry: false });
+    return Boolean(st && st.isFile() && st.size > 0);
   } catch {
-    return null;
+    return false;
   }
 }
 
@@ -4539,18 +4579,29 @@ registerAppAction(
       };
     }
     const mode: 'download' | 'install' = activity.busy ? 'download' : 'install';
-    let snapshot = updateStore.snapshot(RUNTIME_VERSION, currentUpdateChannel());
-    try {
-      snapshot = await updateStore.autoCheck({
-        currentVersion: RUNTIME_VERSION,
-        channel: currentUpdateChannel(),
-        force: true,
-        autoEnabled: storage.getConfig().autoCheckUpdates !== false,
-      });
-    } catch {
-      // fall back to the cached snapshot; the version check below rejects stale data
-    }
     const requestedVersion = typeof version === 'string' ? version.trim() : '';
+    const activeChannel = currentUpdateChannel();
+    let snapshot = updateStore.snapshot(RUNTIME_VERSION, activeChannel);
+    const reuseOfflineReady =
+      actionIntent === 'install' &&
+      requestedVersion.length > 0 &&
+      snapshot.status === 'available' &&
+      snapshot.version === requestedVersion &&
+      snapshot.canInstall &&
+      isReadyCacheUsable(storage.rootDir, requestedVersion) &&
+      Boolean(readCachedUpdateAsset(storage.rootDir, snapshot.channel, requestedVersion));
+    if (!reuseOfflineReady) {
+      try {
+        snapshot = await updateStore.autoCheck({
+          currentVersion: RUNTIME_VERSION,
+          channel: activeChannel,
+          force: true,
+          autoEnabled: storage.getConfig().autoCheckUpdates !== false,
+        });
+      } catch {
+        // fall back to the cached snapshot; the version check below rejects stale data
+      }
+    }
     if (snapshot.status !== 'available' || snapshot.version !== requestedVersion || !snapshot.canInstall) {
       await clearReadyState(storage.rootDir);
       return {
@@ -4622,7 +4673,8 @@ registerAppAction(
         };
       }
       const safeMessage = message.slice(0, 240);
-      if (!isUpdateWorkerRunning(readUpdateLock(storage.rootDir))) {
+      const lockState = readUpdateLockState(storage.rootDir);
+      if (!lockState.unreadableFresh && !isUpdateWorkerRunning(lockState.lock)) {
         try {
           writePrivateJsonAtomic(path.join(storage.rootDir, 'update-state.json'), {
             status: 'failed',
@@ -4654,10 +4706,10 @@ registerAppAction(
   },
   async () => {
     try {
-      const lock = readUpdateLock(storage.rootDir);
+      const { lock, unreadableFresh } = readUpdateLockState(storage.rootDir);
       if (lock && isAbandonedSelfLock(lock)) {
         settleAbandonedUpdateAttempt(lock);
-      } else if (!isUpdateWorkerRunning(lock)) {
+      } else if (!unreadableFresh && !isUpdateWorkerRunning(lock)) {
         await recoverInterruptedInstall();
       }
     } catch {
@@ -4932,10 +4984,11 @@ registerAppAction(
     const currentSlotId = config.activeChatSlots?.[targetCardId] || 'default';
     const currentStoryKey = resolveStoryKey(targetCardId, currentSlotId);
     const currentCount = storyLog.countTurns(currentStoryKey);
+    const hasPendingSwipe = Boolean(storyLog.pendingSwipe(currentStoryKey, currentCount === 0 ? [] : storyLog.readTurns(currentStoryKey)));
 
     let slotId = currentSlotId;
     let storyKey = currentStoryKey;
-    if (currentCount > 0) {
+    if (currentCount > 0 || hasPendingSwipe) {
       const created = storyLog.createSlot(targetCardId);
       slotId = created.slotId;
       storyKey = created.storyKey;
@@ -7213,8 +7266,10 @@ async function main() {
     // fail-open: update checks must never affect MCP startup
   }
   try {
-    const bootLock = readUpdateLock(storage.rootDir);
-    if (!isUpdateWorkerRunning(bootLock)) void recoverInterruptedInstall().catch(() => {});
+    const bootLockState = readUpdateLockState(storage.rootDir);
+    if (!bootLockState.unreadableFresh && !isUpdateWorkerRunning(bootLockState.lock)) {
+      void recoverInterruptedInstall().catch(() => {});
+    }
   } catch {
     // fail-open: interrupted-install recovery is best-effort
   }

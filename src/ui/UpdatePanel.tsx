@@ -116,6 +116,7 @@ export function UpdateBanner({
 interface InstallStatusBodyProps {
   install: UpdateInstallState;
   pendingSend?: boolean;
+  submitting?: boolean;
   canRetry?: boolean;
   onInstallReady?: () => void;
   onRefreshActivity?: () => void;
@@ -126,6 +127,7 @@ interface InstallStatusBodyProps {
 function InstallStatusBody({
   install,
   pendingSend = false,
+  submitting = false,
   canRetry = false,
   onInstallReady,
   onRefreshActivity,
@@ -135,7 +137,7 @@ function InstallStatusBody({
   const activeItems = install.busyItems ?? [];
   const blocking = blockingActivityItems(activeItems);
   const warnings = warningActivityItems(activeItems);
-  const readyBlocked = blocking.length > 0 || pendingSend;
+  const readyBlocked = blocking.length > 0 || pendingSend || submitting;
   return (
     <>
       {isInstallInProgress(installStatus) && (
@@ -172,6 +174,7 @@ function InstallStatusBody({
             </div>
           ))}
           {pendingSend && <div className="muted">侧栏有消息正在发送</div>}
+          {!pendingSend && submitting && <div className="muted">正在启动更新安装…</div>}
           {!readyBlocked && <div className="muted">任务已结束</div>}
           <div className="row" style={{ marginTop: 6, gap: 6, flexWrap: 'wrap' }}>
             {onInstallReady && (
@@ -209,7 +212,7 @@ function InstallStatusBody({
           </div>
           {canRetry && onUpdate && (
             <div className="row" style={{ marginTop: 6, gap: 6, flexWrap: 'wrap' }}>
-              <button className="btn btn-xs btn-primary" disabled={pendingSend} onClick={onUpdate}>
+              <button className="btn btn-xs btn-primary" disabled={pendingSend || submitting} onClick={onUpdate}>
                 重试更新
               </button>
             </div>
@@ -224,6 +227,7 @@ export interface UpdateProgressNoticeProps {
   install: UpdateInstallState;
   updateInfo?: UpdateSnapshot | null;
   pendingSend?: boolean;
+  submitting?: boolean;
   companionMode?: boolean;
   onInstallReady: () => void;
   onRefreshActivity?: () => void;
@@ -239,6 +243,7 @@ export function UpdateProgressNotice({
   install,
   updateInfo,
   pendingSend = false,
+  submitting = false,
   companionMode = false,
   onInstallReady,
   onRefreshActivity,
@@ -253,6 +258,7 @@ export function UpdateProgressNotice({
         <InstallStatusBody
           install={install}
           pendingSend={pendingSend}
+          submitting={submitting}
           canRetry={Boolean(updateInfo?.status === 'available' && updateInfo.canInstall)}
           onInstallReady={onInstallReady}
           onRefreshActivity={onRefreshActivity}
@@ -273,6 +279,7 @@ export interface UpdateAboutCardProps {
   statusText: string;
   install?: UpdateInstallState;
   pendingSend?: boolean;
+  submitting?: boolean;
   companionMode?: boolean;
   onChannelChange: (channel: UpdateChannel) => void;
   onAutoCheckChange: (enabled: boolean) => void;
@@ -294,6 +301,7 @@ export function UpdateAboutCard({
   statusText,
   install,
   pendingSend = false,
+  submitting = false,
   companionMode = false,
   onChannelChange,
   onAutoCheckChange,
@@ -312,7 +320,9 @@ export function UpdateAboutCard({
 
   const runtimeVersion = versionInfo?.runtimeVersion;
   const manifestVersion = versionInfo?.manifestVersion;
-  const hasMismatch = Boolean(
+  const completedPendingRestart =
+    installStatus === 'completed' && Boolean(install?.version) && manifestVersion === install?.version;
+  const hasMismatch = !completedPendingRestart && Boolean(
     (manifestVersion && manifestVersion !== uiVersion) ||
       (manifestVersion && runtimeVersion && manifestVersion !== runtimeVersion) ||
       (runtimeVersion && runtimeVersion !== uiVersion),
@@ -343,7 +353,7 @@ export function UpdateAboutCard({
   const statusLine =
     statusText ||
     describeUpdateStatus(effectiveStatus, { version, currentVersion });
-  const updateDisabled = pendingSend || installLocked;
+  const updateDisabled = pendingSend || submitting || installLocked;
 
   return (
     <>
@@ -378,7 +388,7 @@ export function UpdateAboutCard({
             style={{ width: 130, flexShrink: 0 }}
             aria-label="更新渠道"
             value={channel}
-            disabled={installLocked}
+            disabled={installLocked || installStatus === 'ready'}
             onChange={(e) =>
               onChannelChange(e.currentTarget.value === 'beta' ? 'beta' : 'stable')
             }
@@ -500,6 +510,7 @@ export function UpdateAboutCard({
           <InstallStatusBody
             install={install ?? { status: 'idle' }}
             pendingSend={pendingSend}
+            submitting={submitting}
             canRetry={Boolean(updateInfo?.status === 'available' && updateInfo.canInstall)}
             onInstallReady={onInstallReady}
             onRefreshActivity={onRefreshActivity}

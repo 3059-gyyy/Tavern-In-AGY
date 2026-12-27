@@ -18,7 +18,7 @@ interface HostTextareaValHook {
 }
 
 interface HostJQueryLike {
-  (obj: Window | Document): { off(): void };
+  (obj: Window | Document): { off(events?: string): void };
   noConflict(deep: boolean): void;
   valHooks?: {
     textarea?: HostTextareaValHook;
@@ -303,9 +303,9 @@ export function installPanelBridge(frame: HTMLIFrameElement) {
     if (typeof existing === 'function' && existing.__tavernHostOwned) {
       installComposerValHookOnJQuery(existing);
       cleanup.push(() => {
-        // Detach card-attached host listeners on stage teardown while keeping host jQuery mounted.
-        existing(window).off();
-        existing(document).off();
+        // Only detach namespaced listeners registered by card stages so managed ST extensions keep theirs intact.
+        existing(window).off('.tavernCardStage');
+        existing(document).off('.tavernCardStage');
       });
     }
   }
@@ -1203,6 +1203,34 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
 (function(){${moduleImporter}
   const WID = ${safeJsonForInlineScript(opts.widgetId)};
   const IS_HELPER_RUNTIME = ${opts.helperRuntime ? 'true' : 'false'};
+  function wrapHostJQueryEvents(result, targetArg) {
+    if (!result) return result;
+    let hostDoc = null;
+    try { hostDoc = originalParent?.document ?? null; } catch {}
+    if (targetArg !== originalParent && !(hostDoc && targetArg === hostDoc)) return result;
+    const nsEvent = (ev) => {
+      if (typeof ev === 'string') {
+        return ev.trim().split(/\\s+/).filter(Boolean).map((part) => (
+          part.includes('.tavernCardStage') ? part : part + '.tavernCardStage'
+        )).join(' ');
+      }
+      if (ev && typeof ev === 'object') {
+        const mapped = {};
+        for (const k of Object.keys(ev)) mapped[nsEvent(k)] = ev[k];
+        return mapped;
+      }
+      return ev;
+    };
+    for (const methodName of ['on', 'one']) {
+      if (typeof result[methodName] === 'function') {
+        const origMethod = result[methodName];
+        result[methodName] = function(events, ...rest) {
+          return origMethod.call(this, nsEvent(events), ...rest);
+        };
+      }
+    }
+    return result;
+  }
   const originalParent = window.parent;
   let stageTornDown = false;
   const immediateTeardownTasks = [];
@@ -1470,7 +1498,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
                   const nextArgs = args.slice();
                   nextArgs[0] = unwrapProxyArg(nextArgs[0]);
                   if (nextArgs.length > 1) nextArgs[1] = unwrapProxyArg(nextArgs[1]);
-                  return Reflect.apply(rawFn, effectiveThis, nextArgs);
+                  return wrapHostJQueryEvents(Reflect.apply(rawFn, effectiveThis, nextArgs), nextArgs[0]);
                 }
                 const result = Reflect.apply(rawFn, effectiveThis, args);
                 if (effectiveThis === target) {
@@ -5335,6 +5363,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         if (kind) {
           return Reflect.apply(target, receiver, [resolveHostComposerElement(kind)]);
         }
+      }
+      if (usingHostJQuery && result) {
+        wrapHostJQueryEvents(result, callArgs[0]);
       }
       if (usingHostJQuery && target.fn?.jquery && result && callArgs[0]?.nodeType === 9) {
         let hostDoc = null;

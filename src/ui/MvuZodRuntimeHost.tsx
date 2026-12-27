@@ -215,6 +215,9 @@ export function MvuZodRuntimeHost({
           void onSendMessage(action.text).then(reply, () => reply(false));
         } else if (action?.action === 'setInput' && onSetInput) {
           onSetInput(action.text);
+        } else if (action?.action === 'selectGreeting' && typeof action.index === 'number' && onSelectGreeting) {
+          onSelectGreeting(action.index);
+          reply(true);
         } else {
           if (typeof msg.requestId === 'string' || action?.action === 'send' || action?.action === 'setInput') {
             onNotice?.('当前面板无法执行这条助手指令。');

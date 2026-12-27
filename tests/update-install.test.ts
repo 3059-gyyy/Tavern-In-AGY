@@ -1002,4 +1002,42 @@ describe('runUpdateWorkerCli', () => {
       }),
     ).rejects.toThrow('不属于当前项目仓库');
   });
+
+  it('marks attempt failed and releases lock immediately when worker exits before taking over lock', async () => {
+    const home = makeTempDir('tavern-up-early-exit-');
+    await prepareInstalled(home, '1.0.0');
+    const p = maintenancePaths(home);
+    const pluginRoot = makePluginRoot();
+    const bundleBytes = encodePackage(collectPackage(makeSource('1.1.0')));
+    const digest = sha256(bundleBytes);
+    const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+    const fakeChild = {
+      pid: 999999,
+      unref() {},
+      on(ev: string, fn: (...args: unknown[]) => void) {
+        const list = listeners.get(ev) ?? [];
+        list.push(fn);
+        listeners.set(ev, list);
+      },
+      once(ev: string, fn: (...args: unknown[]) => void) {
+        this.on(ev, fn);
+      },
+    };
+    const res = await startUpdate({
+      dataDir: p.data,
+      home,
+      version: '1.1.0',
+      asset: assetFor('1.1.0', digest),
+      mode: 'download',
+      attemptId: 'att-early-exit',
+      pluginRoot,
+      spawn: () => fakeChild as any,
+    });
+    expect(res.status).toBe('preparing');
+    for (const fn of listeners.get('exit') ?? []) fn(1, null);
+    expect(fs.existsSync(path.join(p.data, 'update.lock'))).toBe(false);
+    const st = await updateStatus(p.data, { currentVersion: '1.0.0' });
+    expect(st.status).toBe('failed');
+    expect(st.error).toContain('退出码 1');
+  });
 });

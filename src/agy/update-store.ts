@@ -145,6 +145,27 @@ export function writePrivateJsonAtomic(filePath: string, value: unknown): void {
   }
 }
 
+function readUtf8WithRetry(filePath: string, maxRetries = 5, retryDelayMs = 30): string {
+  const sleepBuf = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null;
+  for (let i = 0; i < maxRetries; i += 1) {
+    try {
+      return fs.readFileSync(filePath, 'utf8');
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (i === maxRetries - 1 || !code || !['EPERM', 'EACCES', 'EBUSY'].includes(code)) {
+        throw error;
+      }
+      if (sleepBuf) {
+        Atomics.wait(sleepBuf, 0, 0, retryDelayMs);
+      } else {
+        const end = Date.now() + retryDelayMs;
+        while (Date.now() < end) { /* fallback wait */ }
+      }
+    }
+  }
+  return fs.readFileSync(filePath, 'utf8');
+}
+
 function isVersionAtLeast(currentVersion: string, targetVersion: string): boolean {
   if (!currentVersion || !targetVersion) return false;
   const comparison = compareVersions(currentVersion, targetVersion);
@@ -168,7 +189,7 @@ export function createUpdateCheckStore(dataDir: string, deps: UpdateCheckStoreDe
 
   function loadFile(): StoredFile {
     try {
-      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as unknown;
+      const parsed = JSON.parse(readUtf8WithRetry(filePath)) as unknown;
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return emptyFile();
       const record = parsed as Record<string, unknown>;
       if (record.format !== CACHE_FORMAT) return emptyFile();
@@ -377,7 +398,7 @@ export function readCachedUpdateAsset(
 ): UpdateAsset | null {
   try {
     const filePath = path.join(path.resolve(dataDir), UPDATE_CACHE_FILE);
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as unknown;
+    const parsed = JSON.parse(readUtf8WithRetry(filePath)) as unknown;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
     const record = parsed as Record<string, unknown>;
     if (record.format !== CACHE_FORMAT) return null;

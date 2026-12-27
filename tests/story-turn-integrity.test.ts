@@ -88,6 +88,12 @@ describe('turn and save integrity across the host hooks', () => {
     });
     expect(restored.storyTurns[0].turnId).toBe(second.turnId);
     expect(restored.pendingSwipe).toBeUndefined();
+
+    // Editing the user prompt on the active candidate must preserve all saved reply candidates.
+    log.editTurnUserMessage('hero', second.turnId, 'look closely');
+    const afterEditLeft = await swipe(second.turnId, 'left');
+    expect(afterEditLeft.swipe).toEqual({ changed: true, index: 0, count: 2 });
+    expect(afterEditLeft.storyTurns[0].turnId).toBe(first.turnId);
   });
 
   it('rejects stale and busy reply swipes without removing a floor', async () => {

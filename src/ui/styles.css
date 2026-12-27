@@ -121,7 +121,7 @@ body {
   background: transparent;
 }
 
-.st-compat-opening-shell:not(:has(.mes_text > :not([data-tavern-probe-img="1"]))) {
+.st-compat-opening-shell:not(.has-external-ui):not(:has(.mes_text > :not([data-tavern-probe-img="1"]), #chat > :not(.mes), .mes > :not(.mes_block), .mes_block > :not(.mes_text))) {
   display: none;
 }
 

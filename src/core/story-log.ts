@@ -371,7 +371,7 @@ export class StoryLogStore {
     if (!latest || latest.userOnly) return { changed: false };
     const parent = turns.at(-2)?.turnId ?? null;
     const found = saved?.parent === parent
-      ? saved.choices.findIndex(t => t.turnId === latest.turnId && t.userMessage === latest.userMessage) : -1;
+      ? saved.choices.findIndex(t => t.turnId === latest.turnId) : -1;
     const choices = saved && found >= 0 ? saved.choices : [latest];
     const index = Math.max(0, found);
     // Preserve edits and late MVU writes when switching away from this reply.
@@ -487,6 +487,21 @@ export class StoryLogStore {
       }
       turns[idx] = target;
       this.rewrite(storyKey, turns);
+      if (idx === turns.length - 1) {
+        const saved = this.readSwipes(storyKey);
+        const parent = turns.at(-2)?.turnId ?? null;
+        if (saved && saved.parent === parent) {
+          let dirty = false;
+          for (let i = 0; i < saved.choices.length; i += 1) {
+            if (saved.choices[i].turnId === turnId) {
+              saved.choices[i] = { ...saved.choices[i], ...(cleaned ? { userMessage: cleaned } : {}) };
+              if (!cleaned) delete saved.choices[i].userMessage;
+              dirty = true;
+            }
+          }
+          if (dirty) this.saveSwipes(storyKey, saved);
+        }
+      }
     }
     return turns;
   }

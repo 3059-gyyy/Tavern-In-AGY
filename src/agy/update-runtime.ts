@@ -73,6 +73,7 @@ export interface UpdateLockRecord {
   pid: number;
   nonce: string;
   startedAt: number;
+  phase?: 'launching' | 'running';
 }
 
 export interface StartUpdateOptions {
@@ -143,6 +144,11 @@ function importLibModule(fileName: string): Promise<LibModule | null> {
     return null;
   })();
   libModuleCache.set(fileName, task);
+  void task.then((loaded) => {
+    if (!loaded && libModuleCache.get(fileName) === task) {
+      libModuleCache.delete(fileName);
+    }
+  });
   return task;
 }
 

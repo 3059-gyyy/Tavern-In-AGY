@@ -38,6 +38,7 @@ export function isUpdateWorkerRunning(
   at: number = Date.now(),
 ): boolean {
   if (!lock) return false;
+  if (lock.phase === 'launching' && at - lock.startedAt >= SELF_LOCK_GRACE_MS) return false;
   if (lock.pid === selfPid) return at - lock.startedAt < SELF_LOCK_GRACE_MS;
   return isProcessAlive(lock.pid);
 }
@@ -48,7 +49,9 @@ export function isAbandonedSelfLock(
   selfPid: number = process.pid,
   at: number = Date.now(),
 ): boolean {
-  return !!lock && lock.pid === selfPid && at - lock.startedAt >= SELF_LOCK_GRACE_MS;
+  if (!lock) return false;
+  if (lock.phase === 'launching' && at - lock.startedAt >= SELF_LOCK_GRACE_MS) return true;
+  return lock.pid === selfPid && at - lock.startedAt >= SELF_LOCK_GRACE_MS;
 }
 
 export function isUpdateLockLongRunning(

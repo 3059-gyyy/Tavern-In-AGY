@@ -656,4 +656,18 @@ describe('proxy-fetch timeouts and cancellation', () => {
         proxy.stats.sockets.size === 0,
     );
   });
+
+  it('closes the tunnelled socket immediately for proxied HEAD requests with redirect: manual', async () => {
+    const target = await startTarget();
+    const proxy = createConnectProxy();
+    const proxyPort = await trackServer(proxy.server, proxy.sockets);
+    const fetcher = makeFetcher({
+      readCandidates: async () => ['http://127.0.0.1:' + proxyPort],
+      bypass: () => false,
+      timeoutMs: 3000,
+    });
+    const res = await fetcher(target.url('/ok'), { method: 'HEAD', redirect: 'manual' });
+    expect(res.status).toBe(200);
+    await waitFor(() => proxy.stats.sockets.size === 0);
+  });
 });

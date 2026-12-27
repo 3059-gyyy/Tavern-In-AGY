@@ -1726,10 +1726,28 @@ export function AppView() {
             return;
           }
           if (ev.id !== companionPendingIdRef.current || !imPendingRef.current) return;
-          setHelperNotice(error);
           const prevText = imPendingRef.current;
           companionPendingIdRef.current = null;
           setPendingSend(null);
+          const curData = latestDataForProxyRef.current;
+          if (curData?.pendingSwipe) {
+            void (async () => {
+              const restored = await restoreSwipe(curData).catch(() => undefined);
+              if (restored) {
+                setStatusMsg(`发送失败，已恢复原回复（${error}）`);
+                setHelperNotice(`发送失败，已恢复原回复：${error}`);
+                return;
+              }
+              setHelperNotice(error);
+              if (prevText && !composerTextRef.current.trim()) {
+                composerTextRef.current = prevText;
+                setComposerText(prevText);
+              }
+              setStatusMsg(error);
+            })();
+            return;
+          }
+          setHelperNotice(error);
           if (prevText && !composerTextRef.current.trim()) {
             composerTextRef.current = prevText;
             setComposerText(prevText);
@@ -1743,6 +1761,11 @@ export function AppView() {
               if (appRef.current !== client) return;
               const sc = res?.structuredContent as BootstrapData | undefined;
               if (sc && sc.config) {
+                const prevCardId = latestDataForProxyRef.current?.config.activeCardId;
+                const prevSlot = latestDataForProxyRef.current?.activeChatSlot;
+                const scopeChanged =
+                  (prevCardId !== undefined && sc.config.activeCardId !== prevCardId) ||
+                  (prevSlot !== undefined && sc.activeChatSlot !== prevSlot);
                 setData((prev) => ({
                   ...sc,
                   activeDisplayRegexScripts: sc.activeDisplayRegexScripts ?? prev?.activeDisplayRegexScripts,
@@ -1762,8 +1785,8 @@ export function AppView() {
                     companionPendingIdRef.current = null;
                     setPendingSend(null);
                     setStatusMsg(`已同步第 #${latestTurn.index} 楼与最新状态`);
-                  } else if (!latestId && pendingBaseLastTurnIdRef.current) {
-                    // Switched to an empty slot or cleared history on desktop
+                  } else if (scopeChanged || (!latestId && pendingBaseLastTurnIdRef.current)) {
+                    // Switched cards/slots or cleared history on desktop
                     companionPendingIdRef.current = null;
                     setPendingSend(null);
                   }
@@ -1965,6 +1988,8 @@ export function AppView() {
     ensureHostDomCompatShims();
   }, []);
 
+  const hasRealChatData = Boolean(data && !data.panelPreview);
+
   useEffect(() => {
     const el = composerRef.current;
     if (!el) return;
@@ -1978,7 +2003,7 @@ export function AppView() {
       el.removeEventListener('input', onNativeInput);
       el.removeEventListener('change', onNativeInput);
     };
-  }, [tab, Boolean(data)]);
+  }, [tab, hasRealChatData, companionNeedsPair]);
 
   // Reset pagination when switching active card or chat slot
   useEffect(() => {
@@ -2003,7 +2028,6 @@ export function AppView() {
     hadData: false,
   });
   const latestTurnIdForScroll = data?.storyTurns?.[data.storyTurns.length - 1]?.turnId;
-  const hasRealChatData = Boolean(data && !data.panelPreview);
   useLayoutEffect(() => {
     const prev = prevChatScrollRef.current;
     const isInitialOrTabEnter =
@@ -2229,6 +2253,23 @@ export function AppView() {
       if (options?.throwOnError) throw new Error('酒馆面板尚未连接');
       return undefined;
     }
+    const isAllowedDuringUpdateLock =
+      name === 'story_app_bootstrap' ||
+      name.startsWith('story_app_get_') ||
+      name.startsWith('story_app_check_') ||
+      name.startsWith('story_app_update_status') ||
+      name === 'story_app_install_update' ||
+      name === 'story_app_dismiss_update' ||
+      name === 'story_app_im_poll_inbox' ||
+      name === 'story_app_companion_poll_inbox' ||
+      name === 'story_app_companion_report_result' ||
+      name === 'story_app_cancel_submission';
+    if (updateFlowLockedRef.current && !isAllowedDuringUpdateLock) {
+      const msg = '插件更新进行中，请等待更新完成或重启后再执行写操作';
+      setStatusMsg(msg);
+      if (options?.throwOnError) throw new Error(msg);
+      return undefined;
+    }
     const caps = app.getHostCapabilities();
     if (caps) {
       setHostCanMessage(Boolean(caps.message));
@@ -2264,6 +2305,8 @@ export function AppView() {
         if (name === 'story_app_bootstrap' || name === 'story_app_replace_worldbook' || name === 'story_app_save_worldinfo' || name.includes('lorebook') || name.startsWith('story_app_import_') || name.startsWith('story_app_delete_')) {
           worldbookCacheRef.current.clear();
         }
+        const prevCardId = latestDataForProxyRef.current?.config.activeCardId;
+        const prevSlot = latestDataForProxyRef.current?.activeChatSlot;
         const merged: BootstrapData = {
           ...sc,
           updateInfo: sc.updateInfo ?? latestDataForProxyRef.current?.updateInfo,
@@ -2279,9 +2322,14 @@ export function AppView() {
           setNewOrigins(previous => [...new Set([...previous, ...added])]);
         }
         const latestId = sc.storyTurns?.[sc.storyTurns.length - 1]?.turnId ?? null;
+        const scopeChanged =
+          (prevCardId !== undefined && sc.config.activeCardId !== prevCardId) ||
+          (prevSlot !== undefined && sc.activeChatSlot !== prevSlot);
         if (
-          name === 'story_app_bootstrap' ||
           name === 'story_app_rollback_turn' ||
+          name === 'story_app_swipe_reply' ||
+          scopeChanged ||
+          (!latestId && Boolean(pendingBaseLastTurnIdRef.current)) ||
           (latestId && latestId !== pendingBaseLastTurnIdRef.current)
         ) {
           setPendingSend(null);
@@ -2654,6 +2702,8 @@ export function AppView() {
       return false;
     }
     sendingRef.current = true;
+    const startCardId = swipeBase?.config.activeCardId ?? latestDataForProxyRef.current?.config.activeCardId;
+    const startSlot = swipeBase?.activeChatSlot ?? latestDataForProxyRef.current?.activeChatSlot ?? 'default';
     const useDirector = Boolean(data?.config.directorMode);
     const useStateless = !useDirector && Boolean(data?.config.statelessPerTurn);
     composerTextRef.current = '';
@@ -2697,6 +2747,15 @@ export function AppView() {
         } catch {
           injectedPrompts = [];
         }
+      }
+      const curAfterPrepare = latestDataForProxyRef.current;
+      if (
+        startCardId &&
+        curAfterPrepare &&
+        (curAfterPrepare.config.activeCardId !== startCardId ||
+          (curAfterPrepare.activeChatSlot ?? 'default') !== startSlot)
+      ) {
+        throw new Error('角色卡或存档已切换，已取消发送');
       }
       setStatusMsg(
         useDirector
@@ -3420,7 +3479,8 @@ export function AppView() {
   }
 
   async function handleForkBranch() {
-    await callTool('story_app_prepare_fork', {});
+    const ok = await callTool('story_app_prepare_fork', {});
+    if (!ok) return;
     const app = appRef.current;
     if (app && canMessage) {
       try {
@@ -4731,7 +4791,7 @@ export function AppView() {
     const observer = new MutationObserver(sync);
     observer.observe(el, { childList: true, subtree: true, characterData: true });
     return () => observer.disconnect();
-  }, [hostMountEnabled, tab]);
+  }, [hostMountEnabled, tab, hasRealChatData, companionNeedsPair]);
 
   const cardRegexRevision = activeCard?.regexRevision;
 
@@ -4874,8 +4934,17 @@ export function AppView() {
 
   const handleSelectGreeting = useCallback(
     async (targetIdx: number) => {
-      if (!Number.isFinite(targetIdx) || selectingGreeting.current) return;
+      if (
+        !Number.isFinite(targetIdx) ||
+        selectingGreeting.current ||
+        swiping.current ||
+        Boolean(imPendingRef.current) ||
+        updateFlowLockedRef.current
+      ) {
+        return;
+      }
       const curData = latestDataForProxyRef.current;
+      if (curData?.pendingSwipe) return;
       const curCard = curData?.config.activeCardId
         ? curData.cards.find((c) => c.id === curData.config.activeCardId) ?? null
         : null;
@@ -4903,6 +4972,16 @@ export function AppView() {
             row0.swipe_id = wrapped;
             row0.mes = nextOpening;
             row0.message = nextOpening;
+          } else {
+            chatBufferRef.current[0] = {
+              name: curCard.name,
+              is_user: false,
+              is_system: false,
+              mes: nextOpening,
+              message: nextOpening,
+              swipe_id: wrapped,
+              swipes: greetings.slice(),
+            };
           }
           const updatedCard =
             ok.cards.find((c) => c.id === ok.config.activeCardId) ?? {
@@ -5410,14 +5489,22 @@ export function AppView() {
     }
   }
   const compatMesTextRef = useRef<HTMLDivElement | null>(null);
+  const compatProbeSigRef = useRef<string>('');
   const [compatMesTextHasExternalUi, setCompatMesTextHasExternalUi] = useState(false);
 
   useEffect(() => {
-    if (!panelScope) return;
+    if (!panelScope) {
+      compatProbeSigRef.current = '';
+      return;
+    }
     const host = compatMesTextRef.current;
     if (!host) return;
+    const urls = extractLatestImageUrls(panelNarrative);
+    const sig = JSON.stringify([panelScope, urls]);
+    if (compatProbeSigRef.current === sig) return;
+    compatProbeSigRef.current = sig;
     host.querySelectorAll('img[data-tavern-probe-img="1"]').forEach((node) => node.remove());
-    for (const url of extractLatestImageUrls(panelNarrative)) {
+    for (const url of urls) {
       const img = document.createElement('img');
       img.dataset.tavernProbeImg = '1';
       img.loading = 'lazy';
@@ -5434,13 +5521,17 @@ export function AppView() {
     const host = compatMesTextRef.current;
     if (!host) return;
     const checkExternalUi = () =>
-      Array.from(host.children).some((el) => el.getAttribute('data-tavern-probe-img') !== '1');
+      Array.from(host.childNodes).some((node) => {
+        if (node.nodeType === 1) return (node as Element).getAttribute('data-tavern-probe-img') !== '1';
+        if (node.nodeType === 3) return Boolean(node.textContent && node.textContent.trim().length > 0);
+        return false;
+      });
     setCompatMesTextHasExternalUi(checkExternalUi());
     if (typeof MutationObserver === 'undefined') return;
     const observer = new MutationObserver(() => {
       setCompatMesTextHasExternalUi(checkExternalUi());
     });
-    observer.observe(host, { childList: true });
+    observer.observe(host, { childList: true, characterData: true, subtree: true });
     return () => observer.disconnect();
   }, [panelScope]);
 
@@ -5457,6 +5548,8 @@ export function AppView() {
 
   async function swipeReply(direction: -1 | 1) {
     if (!data || swiping.current || pendingSend || sendingRef.current || updateFlowLocked) return;
+    const restoreFocus = typeof document !== 'undefined' && document.activeElement === composerRef.current;
+    let triggeredGeneration = false;
     swiping.current = true;
     setRollingBack(true);
     try {
@@ -5470,6 +5563,7 @@ export function AppView() {
       });
       if (!result?.swipe?.changed) return;
       if (result.swipe.prompt) {
+        triggeredGeneration = true;
         // A single trusted ArrowRight requests one new candidate, never a background retry.
         await sendTextToChat(result.swipe.prompt, undefined, result);
       } else {
@@ -5479,6 +5573,11 @@ export function AppView() {
     } finally {
       swiping.current = false;
       setRollingBack(false);
+      if (restoreFocus && !triggeredGeneration && typeof window !== 'undefined') {
+        window.requestAnimationFrame(() => {
+          if (!document.querySelector('dialog[open]')) composerRef.current?.focus();
+        });
+      }
     }
   }
 
@@ -6020,7 +6119,11 @@ export function AppView() {
         if (dismissedVersionWarning) return null;
         const manifestVersion = data.versionInfo?.manifestVersion;
         const runtimeVersion = data.versionInfo?.runtimeVersion;
-        const hasMismatch = Boolean(
+        const completedPendingRestart =
+          updateInstall.status === 'completed' &&
+          Boolean(updateInstall.version) &&
+          manifestVersion === updateInstall.version;
+        const hasMismatch = !completedPendingRestart && Boolean(
           (manifestVersion && manifestVersion !== UI_VERSION) ||
           (manifestVersion && runtimeVersion && manifestVersion !== runtimeVersion) ||
           (runtimeVersion && runtimeVersion !== UI_VERSION),
@@ -6073,7 +6176,8 @@ export function AppView() {
       <UpdateProgressNotice
         install={updateInstall}
         updateInfo={data.updateInfo}
-        pendingSend={Boolean(pendingSend) || updateSubmitting}
+        pendingSend={Boolean(pendingSend)}
+        submitting={updateSubmitting}
         companionMode={companionMode}
         onInstallReady={() => {
           void installDownloadedUpdate();
@@ -6195,7 +6299,11 @@ export function AppView() {
             {/* Keep #chat > .mes[mesid="0"] .mes_text alive & visible in chat even when hiddenFloors > 0. */}
             {(showOpeningChrome || panelScope) && (
               <div
-                className={showOpeningChrome ? 'story-paper' : 'st-compat-opening-shell'}
+                className={
+                  showOpeningChrome
+                    ? 'story-paper'
+                    : `st-compat-opening-shell${compatMesTextHasExternalUi ? ' has-external-ui' : ''}`
+                }
                 style={tab === 'chat' ? undefined : { display: 'none' }}
               >
                 {showOpeningChrome && activeCard && (
@@ -6592,6 +6700,25 @@ export function AppView() {
           </div>
         );
       })()}
+      {hostMountEnabled && (
+        <div
+          ref={extMenuRef}
+          id="extensionsMenu"
+          hidden={tab !== 'chat' || !extMenuOpen || !extMenuHasItems}
+          style={{
+            display: tab === 'chat' && extMenuOpen && extMenuHasItems ? 'flex' : 'none',
+            flexDirection: 'column',
+            gap: 4,
+            padding: '6px 8px',
+            marginBottom: 4,
+            borderRadius: 6,
+            border: '1px solid var(--border, rgba(128,128,128,.25))',
+            background: 'var(--bg-card, rgba(0,0,0,.06))',
+            maxHeight: 220,
+            overflowY: 'auto',
+          }}
+        />
+      )}
       {tab === 'chat' && (
         <>
           <div id="send_form" className={`composer-dock${companionMode && mobileToolsOpen ? ' cm-tools-open' : ''}`}>
@@ -6625,24 +6752,10 @@ export function AppView() {
                 ));
               })}
             </div>
-            {hostMountEnabled && (
-              <div
-                ref={extMenuRef}
-                id="extensionsMenu"
-                hidden={!extMenuOpen || !extMenuHasItems}
-                style={{
-                  display: extMenuOpen && extMenuHasItems ? 'flex' : 'none',
-                  flexDirection: 'column',
-                  gap: 4,
-                  padding: '6px 8px',
-                  marginBottom: 4,
-                  borderRadius: 6,
-                  border: '1px solid var(--border, rgba(128,128,128,.25))',
-                  background: 'var(--bg-card, rgba(0,0,0,.06))',
-                  maxHeight: 220,
-                  overflowY: 'auto',
-                }}
-              />
+            {companionMode && data.pendingSwipe && !pendingSend && !rollingBack && canMessage && !updateFlowLocked && (
+              <div style={{ marginBottom: 4 }}>
+                <button className="btn btn-xs" onClick={() => void swipeReply(-1)}>← 恢复原回复</button>
+              </div>
             )}
             {generationReceipt?.scope === proxyScope && (
               <details className="muted">
@@ -6715,7 +6828,7 @@ export function AppView() {
                     className="input composer-tool-select"
                     style={{ minWidth: 96 }}
                     value={data.activeChatSlot || 'default'}
-                    disabled={Boolean(pendingSend)}
+                    disabled={Boolean(pendingSend) || updateFlowLocked}
                     onChange={(e) =>
                       callTool('story_app_switch_chat_slot', { slotId: e.target.value }).then(() =>
                         setStatusMsg('已切换至选定存档'),
@@ -6733,7 +6846,7 @@ export function AppView() {
                 {activeCard && (
                   <button
                     className="btn composer-tool-btn"
-                    disabled={Boolean(pendingSend)}
+                    disabled={Boolean(pendingSend) || updateFlowLocked}
                     onClick={async () => {
                       await callTool('story_app_new_chat_slot', {});
                       setStatusMsg('已开启新存档（旧记录完好保留，随时可在下拉栏切回）');
@@ -6867,9 +6980,9 @@ export function AppView() {
                 cards={data.cards}
                 avatarRefresh={cardAvatarRefresh}
                 activeId={data.config.activeCardId}
-                activateDisabled={regexBusy || Boolean(pendingSend)}
-                deleteDisabled={regexBusy}
-                replaceDisabled={regexBusy || Boolean(pendingSend)}
+                activateDisabled={regexBusy || Boolean(pendingSend) || updateFlowLocked}
+                deleteDisabled={regexBusy || Boolean(pendingSend) || updateFlowLocked}
+                replaceDisabled={regexBusy || Boolean(pendingSend) || updateFlowLocked}
                 loadAvatars={loadCardAvatars}
                 requestFavorites={requestCardFavorites}
                 onSelect={(id) => void callTool('story_app_update_config', { activeCardId: id })}
@@ -8483,7 +8596,8 @@ export function AppView() {
                   checking={updateChecking}
                   statusText={updateStatusText}
                   install={updateInstall}
-                  pendingSend={Boolean(pendingSend) || updateSubmitting}
+                  pendingSend={Boolean(pendingSend)}
+                  submitting={updateSubmitting}
                   companionMode={companionMode}
                   onChannelChange={(nextChannel) => {
                     void (async () => {
@@ -8756,10 +8870,10 @@ export function AppView() {
                     <strong>多周目存档管理（{activeCard.name}）</strong>
                     <button
                       className="btn btn-xs btn-primary"
-                      disabled={Boolean(pendingSend)}
+                      disabled={Boolean(pendingSend) || updateFlowLocked}
                       onClick={async () => {
-                        await callTool('story_app_new_chat_slot', {});
-                        setStatusMsg('已开启新周目（旧周目记录完好保留）');
+                        const ok = await callTool('story_app_new_chat_slot', {});
+                        if (ok) setStatusMsg('已开启新周目（旧周目记录完好保留）');
                       }}
                     >
                       + 开启新周目
@@ -8777,7 +8891,7 @@ export function AppView() {
                           {!isCurrent && (
                             <button
                               className="btn btn-xs"
-                              disabled={Boolean(pendingSend)}
+                              disabled={Boolean(pendingSend) || updateFlowLocked}
                               onClick={() =>
                                 callTool('story_app_switch_chat_slot', { slotId: slot.slotId })
                               }
@@ -8788,6 +8902,7 @@ export function AppView() {
                           {slot.slotId !== 'default' && (
                             <button
                               className="btn btn-xs btn-danger"
+                              disabled={Boolean(pendingSend) || updateFlowLocked}
                               onClick={() =>
                                 callTool('story_app_delete_chat_slot', { slotId: slot.slotId })
                               }
