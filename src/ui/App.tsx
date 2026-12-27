@@ -1024,7 +1024,9 @@ export function AppView() {
   const scopedPersistTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const sendBtnRef = useRef<HTMLButtonElement | null>(null);
   const composerTextRef = useRef<string>('');
+  const composerGuardRef = useRef({ playerEdit: false, rollingBack: false });
   const [data, setData] = useState<BootstrapData | null>(null);
   const [extMenuOpen, setExtMenuOpen] = useState(false);
   const [extMenuHasItems, setExtMenuHasItems] = useState(false);
@@ -3051,6 +3053,47 @@ export function AppView() {
     }
   }
   sendTextToChatRef.current = sendTextToChat;
+  composerGuardRef.current = { playerEdit: Boolean(playerEdit), rollingBack: Boolean(rollingBack) };
+
+  // When a card desk/overlay parks #send_form outside React's #root (e.g. #onb-desk on document.body),
+  // React 18's root-level event delegation never receives bubbling input/keydown/click events from it.
+  // Bind direct native listeners so typing, card script `box.dispatchEvent(new Event('input'))`, Enter,
+  // and clicking #send_but continue to work seamlessly while parked.
+  const hasBootstrappedData = Boolean(data);
+  useEffect(() => {
+    const ta = composerRef.current;
+    const btn = sendBtnRef.current;
+    if (!ta && !btn) return;
+    const onInput = () => {
+      if (!ta) return;
+      if (ta.value !== composerTextRef.current) {
+        composerTextRef.current = ta.value;
+        setComposerText(ta.value);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!ta || ta.closest('#root')) return;
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        if (composerGuardRef.current.playerEdit || composerGuardRef.current.rollingBack) return;
+        setMobileToolsOpen(false);
+        void sendTextToChatRef.current?.(ta.value);
+      }
+    };
+    const onClick = () => {
+      if (!btn || btn.closest('#root')) return;
+      setMobileToolsOpen(false);
+      void sendTextToChatRef.current?.(composerRef.current?.value ?? composerTextRef.current);
+    };
+    ta?.addEventListener('input', onInput);
+    ta?.addEventListener('keydown', onKeyDown);
+    btn?.addEventListener('click', onClick);
+    return () => {
+      ta?.removeEventListener('input', onInput);
+      ta?.removeEventListener('keydown', onKeyDown);
+      btn?.removeEventListener('click', onClick);
+    };
+  }, [tab, renderPausedInThisWindow, hasBootstrappedData]);
 
   // Consume the explicit submit once, after scripts and the send handler see the rolled-back history.
   useEffect(() => {
@@ -7436,6 +7479,7 @@ export function AppView() {
               />
               <button
                 id="send_but"
+                ref={sendBtnRef}
                 className="btn btn-primary composer-send"
                 disabled={!canMessage || Boolean(pendingSend) || Boolean(playerEdit) || rollingBack || updateFlowLocked}
                 style={companionMode ? { opacity: composerText.trim() ? 1 : 0.65 } : undefined}
