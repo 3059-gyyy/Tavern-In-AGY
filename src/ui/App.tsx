@@ -4326,8 +4326,9 @@ export function AppView() {
       delete nextChat[ROW_EXTRAS_CHAT_KEY];
     }
     scopedVarsRef.current.chat = nextChat;
-    window.postMessage({ type: 'tavern:updateScopedVars', widgetId: '', scope: 'chat', data: nextChat }, '*');
+    window.postMessage({ type: 'tavern:updateScopedVars', widgetId: '', scope: 'chat', data: nextChat, immediate: true }, '*');
   };
+  const flushPendingScopedVarsRef = useRef<() => void>(() => {});
   const readContext = () => {
     const chatId = data?.activeChatSlot || 'default';
     const name1 = data?.config.userName || 'User';
@@ -4442,11 +4443,13 @@ export function AppView() {
       rowTarget: (row: typeof chatBuffer[number]) => chatView.targets[chatBuffer.indexOf(row)],
       rowExtras, persistRowExtras, extensionSettings, extensionNames, saveSettingsDebounced, onlineStatus: 'connected',
       saveChat: async () => {
+        flushPendingScopedVarsRef.current();
         await persistExtensionSettingsNow();
         await syncChatZeroSwipeIfMutated();
         return true;
       },
       saveChatConditional: async () => {
+        flushPendingScopedVarsRef.current();
         await persistExtensionSettingsNow();
         await syncChatZeroSwipeIfMutated();
         return true;
@@ -5381,6 +5384,7 @@ export function AppView() {
       persistScopedBucket(bucketKey, entry);
     }
   }, [persistScopedBucket]);
+  flushPendingScopedVarsRef.current = flushPendingScopedVars;
 
   // Sync initial / slot-switched scopedVariables from backend into memory & live iframes
   const activeScopedContextKey = data
@@ -5468,15 +5472,24 @@ export function AppView() {
         return;
       }
 
-      scopedPendingRef.current.set(bucketKey, {
+      const entry = {
         scope,
         scriptId,
         data: nextData,
         json: serialized,
         target: { ...scopedTargetRef.current },
-      });
+      };
       const prevTimer = scopedPersistTimersRef.current.get(bucketKey);
-      if (prevTimer) clearTimeout(prevTimer);
+      if (prevTimer) {
+        clearTimeout(prevTimer);
+        scopedPersistTimersRef.current.delete(bucketKey);
+      }
+      if (msg.immediate === true) {
+        scopedPendingRef.current.delete(bucketKey);
+        persistScopedBucket(bucketKey, entry);
+        return;
+      }
+      scopedPendingRef.current.set(bucketKey, entry);
       const timer = setTimeout(() => {
         scopedPersistTimersRef.current.delete(bucketKey);
         const pending = scopedPendingRef.current.get(bucketKey);
