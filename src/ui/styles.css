@@ -97,11 +97,28 @@ body {
 .chat-stream > .story-paper,
 .chat-stream > .user-bubble,
 .chat-stream > .st-compat-chat-host,
-.chat-stream > .st-compat-opening-shell {
+.chat-stream > .st-compat-opening-shell,
+.st-chat-flow > .story-paper,
+.st-chat-flow > .user-bubble,
+.st-chat-flow > .st-compat-opening-shell {
   width: 100%;
   max-width: var(--reading-max-width);
   margin-left: auto;
   margin-right: auto;
+}
+
+.st-chat-park-anchor,
+.st-send-form-park-anchor {
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.st-chat-flow {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 
 .st-opening-body {
@@ -123,7 +140,7 @@ body {
   background: transparent;
 }
 
-.st-compat-opening-shell:not(.has-external-ui):not(:has(.mes_text > :not([data-tavern-probe-img="1"]), #chat > :not(.mes), .mes > :not(.mes_block), .mes_block > :not(.mes_text))) {
+.st-compat-opening-shell:not(.has-external-ui):not(:has(.mes_text > :not([data-tavern-probe-img="1"]), .mes_block > :not(.mes_text))) {
   display: none;
 }
 
@@ -134,27 +151,31 @@ body {
   padding: 0;
 }
 
-.st-compat-chat-host .mes,
-.st-compat-chat-host .mes_block,
-.st-compat-chat-host .mes_text {
+.st-compat-chat-host .st-compat-opening-shell,
+.st-compat-chat-host .st-compat-opening-shell .mes_block,
+.st-compat-chat-host .st-compat-opening-shell .mes_text {
   width: 100%;
   min-width: 0;
   margin: 0;
   padding: 0;
 }
 
-.st-compat-chat-host:not(:has(.mes_text > :not([data-tavern-probe-img="1"]))) {
-  margin: 0;
-  padding: 0;
-  min-height: 0;
-}
-
-.st-compat-chat-host:has(.mes_text > :not([data-tavern-probe-img="1"])):not(:last-child) {
-  margin-bottom: 8px;
-}
-
 .st-compat-chat-host [data-tavern-probe-img="1"] {
   display: none !important;
+}
+
+#onb-desk .story-paper {
+  background: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+  max-width: none !important;
+}
+
+#onb-desk .user-bubble {
+  background: rgba(91, 68, 37, 0.08) !important;
+  border-color: rgba(91, 68, 37, 0.25) !important;
+  color: #2b2318 !important;
+  max-width: none !important;
 }
 
 .user-bubble {

@@ -380,4 +380,33 @@ describe('floor and swipe variables', () => {
     expect(frame.getChatMessages(0)[0].swipes_data).toEqual([{}, {}]);
     expect(message(2).stat_data.hp).toBe(20);
   });
+
+  it('persists opening message_id 0 helper extras after turns exist and hides internal __tavern_row_extras__ from chat scope', () => {
+    const chat = [
+      { mes: 'Opening', variables: [{ stat_data: { hp: 5 } }] },
+      { mes: 'User move', is_user: true },
+      { mes: 'Reply', variables: [{ stat_data: { hp: 20 } }] },
+    ];
+    const { frame, message, writes } = runFrame({
+      helperRuntime: true,
+      statData: { hp: 20 },
+      scopedVariables: { chat: { userFlag: 1, __tavern_row_extras__: { '["opening",null,0]': { tw_old_names_setup: { 已立教: true } } } } },
+      storyTurns: [{ index: 1, turnId: 'turn-1', narrative: 'Reply', statData: { hp: 20 } }],
+    }, chat);
+
+    // Chat scope hides internal __tavern_row_extras__
+    expect(frame.getVariables({ type: 'chat' })).toEqual({ userFlag: 1 });
+    expect(frame.getAllVariables()).not.toHaveProperty('__tavern_row_extras__');
+
+    // Updating opening (message_id: 0) extras via Mvu.replaceMvuData succeeds even when turn 1 (message_id: 2) is active
+    const updated = frame.Mvu.replaceMvuData(
+      { stat_data: { hp: 5 }, tw_old_names_setup: { 已立教: true, 教名: '旧名' } },
+      { type: 'message', message_id: 0 },
+    );
+    expect(updated.tw_old_names_setup).toEqual({ 已立教: true, 教名: '旧名' });
+    expect(message(0).tw_old_names_setup).toEqual({ 已立教: true, 教名: '旧名' });
+    // Active turn STAT is untouched and no stat_data write was emitted for message 0
+    expect(frame.getVariables().stat_data.hp).toBe(20);
+    expect(writes()).toEqual([]);
+  });
 });

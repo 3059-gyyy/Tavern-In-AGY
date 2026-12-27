@@ -4299,7 +4299,35 @@ export function AppView() {
     })();
   }, [data, persistExtensionSettingsNow]);
   const extensionSettings = extensionSettingsRef.current;
+  const ROW_EXTRAS_CHAT_KEY = '__tavern_row_extras__';
   const rowExtras = useMemo(() => new Map<string | object, Record<string, unknown>>(), [cardKey, slotKey]);
+  const persistedRowExtras = data?.scopedVariables?.chat?.[ROW_EXTRAS_CHAT_KEY];
+  if (persistedRowExtras && typeof persistedRowExtras === 'object' && !Array.isArray(persistedRowExtras)) {
+    for (const [k, v] of Object.entries(persistedRowExtras as Record<string, unknown>)) {
+      if (!rowExtras.has(k) && v && typeof v === 'object' && !Array.isArray(v)) {
+        rowExtras.set(k, structuredClone(v) as Record<string, unknown>);
+      }
+    }
+  }
+  const persistRowExtras = () => {
+    const serialized: Record<string, Record<string, unknown>> = {};
+    for (const [k, v] of rowExtras.entries()) {
+      if (typeof k === 'string' && v && typeof v === 'object' && !Array.isArray(v)) {
+        serialized[k] = structuredClone(v);
+      }
+    }
+    const prevChat = scopedVarsRef.current.chat && typeof scopedVarsRef.current.chat === 'object'
+      ? scopedVarsRef.current.chat
+      : {};
+    const nextChat: Record<string, unknown> = { ...prevChat };
+    if (Object.keys(serialized).length > 0) {
+      nextChat[ROW_EXTRAS_CHAT_KEY] = serialized;
+    } else {
+      delete nextChat[ROW_EXTRAS_CHAT_KEY];
+    }
+    scopedVarsRef.current.chat = nextChat;
+    window.postMessage({ type: 'tavern:updateScopedVars', widgetId: '', scope: 'chat', data: nextChat }, '*');
+  };
   const readContext = () => {
     const chatId = data?.activeChatSlot || 'default';
     const name1 = data?.config.userName || 'User';
@@ -4412,7 +4440,7 @@ export function AppView() {
         }
       },
       rowTarget: (row: typeof chatBuffer[number]) => chatView.targets[chatBuffer.indexOf(row)],
-      rowExtras, extensionSettings, extensionNames, saveSettingsDebounced, onlineStatus: 'connected',
+      rowExtras, persistRowExtras, extensionSettings, extensionNames, saveSettingsDebounced, onlineStatus: 'connected',
       saveChat: async () => {
         await persistExtensionSettingsNow();
         await syncChatZeroSwipeIfMutated();
@@ -4443,6 +4471,10 @@ export function AppView() {
       replaceChatVariables: (value: Record<string, unknown>, scope: { cardId?: string; chatSlot: string }) => {
         if (scope.cardId !== cardKey || scope.chatSlot !== slotKey) throw new Error('聊天存档已切换');
         const nextData = value && typeof value === 'object' && !Array.isArray(value) ? structuredClone(value) : {};
+        const prevRowExtras = scopedVarsRef.current.chat?.[ROW_EXTRAS_CHAT_KEY];
+        if (prevRowExtras !== undefined && !Object.prototype.hasOwnProperty.call(nextData, ROW_EXTRAS_CHAT_KEY)) {
+          nextData[ROW_EXTRAS_CHAT_KEY] = prevRowExtras;
+        }
         scopedVarsRef.current.chat = nextData;
         window.postMessage({ type: 'tavern:updateScopedVars', widgetId: '', scope: 'chat', data: nextData }, '*');
       },
@@ -5780,7 +5812,7 @@ export function AppView() {
     if (!panelScope) return;
     const host = compatMesTextRef.current;
     if (!host) return;
-    const chatRoot = host.closest('#chat') ?? host;
+    const openingMesBlock = host.closest('.mes_block') ?? host;
     const hasExternalInMesText = (el: Element) =>
       Array.from(el.childNodes).some((node) => {
         if (node.nodeType === 1) return (node as Element).getAttribute('data-tavern-probe-img') !== '1';
@@ -5789,14 +5821,10 @@ export function AppView() {
       });
     const checkExternalUi = () => {
       if (hasExternalInMesText(host)) return true;
-      for (const mesBlock of Array.from(chatRoot.querySelectorAll('.mes_block'))) {
-        for (const child of Array.from(mesBlock.children)) {
-          if (child.classList.contains('mes_text')) {
-            if (child !== host && hasExternalInMesText(child)) return true;
-          } else {
-            return true;
-          }
-        }
+      for (const child of Array.from(openingMesBlock.children)) {
+        if (child === host) continue;
+        // When opening chrome is hidden, any non-host child inside opening .mes_block is external UI (e.g. .onb-book / .onb-host).
+        if (!child.classList.contains('mes_text')) return true;
       }
       return false;
     };
@@ -5805,7 +5833,7 @@ export function AppView() {
     const observer = new MutationObserver(() => {
       setCompatMesTextHasExternalUi(checkExternalUi());
     });
-    observer.observe(chatRoot, { childList: true, characterData: true, subtree: true });
+    observer.observe(openingMesBlock, { childList: true, characterData: true, subtree: true });
     return () => observer.disconnect();
   }, [panelScope]);
 
@@ -6791,481 +6819,473 @@ export function AppView() {
               </button>
             )}
 
-            {/* Keep #chat > .mes[mesid="0"] .mes_text alive & visible in chat even when hiddenFloors > 0. */}
-            {(showOpeningChrome || panelScope) && (
-              <div
-                className={
-                  showOpeningChrome
-                    ? 'story-paper'
-                    : `st-compat-opening-shell${compatMesTextHasExternalUi ? ' has-external-ui' : ''}`
-                }
-                style={tab === 'chat' ? undefined : { display: 'none' }}
-              >
-                {showOpeningChrome && activeCard && (
-                  <div className="row">
-                    <span className="muted">#0 · 开场白 · {activeCard.name}</span>
-                    <div className="floor-actions floor-actions-visible">
-                      <span className="badge">
-                        {allOpeningGreetings.length > 1
-                          ? `Opening ${openingGreetingIdx + 1}/${allOpeningGreetings.length}`
-                          : 'Opening'}
-                      </span>
-                      {!editingOpening ? (
+            {/* Keep #chat > .mes[mesid="0"] .mes_text alive & visible in chat even when hiddenFloors > 0,
+                and host visible story turns inside #chat so card desk/overlay scripts that park("#chat", ...)
+                display the real story narrative on their parchment/reader surface. */}
+            <div className="st-chat-park-anchor">
+              <div key={panelScope || 'chat-root'} id="chat" className="st-compat-chat-host st-chat-flow">
+                {(showOpeningChrome || panelScope) && (
+                  <div
+                    className={
+                      showOpeningChrome
+                        ? 'mes story-paper'
+                        : `mes st-compat-opening-shell${compatMesTextHasExternalUi ? ' has-external-ui' : ''}`
+                    }
+                    style={tab === 'chat' ? undefined : { display: 'none' }}
+                    {...{ mesid: '0', is_user: 'false', is_system: 'false', ch_name: activeCard?.name ?? '' }}
+                  >
+                    {showOpeningChrome && activeCard && (
+                      <div className="row">
+                        <span className="muted">#0 · 开场白 · {activeCard.name}</span>
+                        <div className="floor-actions floor-actions-visible">
+                          <span className="badge">
+                            {allOpeningGreetings.length > 1
+                              ? `Opening ${openingGreetingIdx + 1}/${allOpeningGreetings.length}`
+                              : 'Opening'}
+                          </span>
+                          {!editingOpening ? (
+                            <button
+                              className="pencil-btn"
+                              title="编辑本层开场白正文"
+                              onClick={() => {
+                                setEditingOpening(true);
+                                setEditingOpeningDraft(currentOpeningText);
+                              }}
+                            >
+                              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                <path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
+                                <path d="m15 5 4 4" />
+                              </svg>
+                            </button>
+                          ) : (
+                            <>
+                              <button
+                                className="btn btn-xs btn-primary"
+                                onClick={async () => {
+                                  const ok = await callTool('story_app_edit_greeting', {
+                                    index: openingGreetingIdx,
+                                    content: editingOpeningDraft,
+                                  });
+                                  if (ok) {
+                                    setEditingOpening(false);
+                                    setStatusMsg('已保存开场白修改');
+                                    emitHostEvent(ST_EVENT_TYPES.MESSAGE_EDITED, [0]);
+                                    emitHostEvent(ST_EVENT_TYPES.MESSAGE_UPDATED, [0]);
+                                  }
+                                }}
+                              >
+                                保存
+                              </button>
+                              <button
+                                className="btn btn-xs"
+                                onClick={() => setEditingOpening(false)}
+                              >
+                                取消
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="mes_block st-opening-body">
+                      <div ref={compatMesTextRef} className="mes_text" />
+
+                      {showOpeningChrome && activeCard && (
+                        editingOpening ? (
+                          <textarea
+                            className="textarea"
+                            style={{ minHeight: 140 }}
+                            value={editingOpeningDraft}
+                            onChange={(e) => setEditingOpeningDraft(e.target.value)}
+                          />
+                        ) : allStoryTurns.length > 0 && !showSavedOpening ? (
+                          <button className="btn btn-xs" onClick={() => setShowSavedOpening(true)}>展开开场白</button>
+                        ) : hidePlaceholderOpening ? null : (
+                          <FloorRenderer
+                            cardContext={floorCardContext}
+                            onApiProxy={handleApiProxy}
+                            onHelperControl={handleHelperControl}
+                            onExportFile={handleExportFile}
+                            key={`opening-${activeCard.id}-${openingGreetingIdx}`}
+                            narrative={displayOpeningText
+                              .replace(/\{\{char\}\}|<char>/gi, activeCard.name)
+                              .replace(/\{\{user\}\}|<user>/gi, data.config.userName || 'User')}
+                            messageId={0}
+                            depth={allStoryTurns.length}
+                            regexScripts={data.activeDisplayRegexScripts ?? []}
+                            enableRegex={enableRegexBeautify}
+                            proseBeautifierScripts={activeProseBeautifierScripts}
+                            unknownTagMode={unknownTagMode}
+                            charName={activeCard.name}
+                            userName={data.config.userName || 'User'}
+                            statData={data.statData ?? {}}
+                            scopedVariables={activeScopedVars}
+                            storyTurns={turnsWithCachedStat}
+                            greetings={allOpeningGreetings}
+                            activeGreetingIndex={openingGreetingIdx}
+                            worldbookNames={frontend?.worldbookNames}
+                            charWorldbookName={activeCard.charWorldbookName || frontend?.charWorldbookName}
+                            onSendMessage={sendTextToChat}
+                            onSetInput={(txt) => {
+                              composerTextRef.current = txt;
+                              setComposerText(txt);
+                              setStatusMsg('已将选项填入下方输入框');
+                            }}
+                            onUpdateStatData={handleSilentStatUpdate}
+                            onGetWorldbook={handleGetWorldbook}
+                            onReplaceWorldbook={handleReplaceWorldbook}
+                            onMutateMessages={handleMutateMessages}
+                            onSelectGreeting={handleSelectGreeting}
+                          />
+                        )
+                      )}
+                    </div>
+
+                    {showOpeningChrome && allOpeningGreetings.length > 1 && (
+                      <div className="greeting-swipe-bar">
                         <button
-                          className="pencil-btn"
-                          title="编辑本层开场白正文"
-                          onClick={() => {
-                            setEditingOpening(true);
-                            setEditingOpeningDraft(currentOpeningText);
-                          }}
+                          className="btn btn-xs"
+                          title="上一个开场白"
+                          onClick={() => void handleSelectGreeting(openingGreetingIdx - 1)}
                         >
-                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                            <path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
-                            <path d="m15 5 4 4" />
-                          </svg>
+                          ‹
                         </button>
-                      ) : (
-                        <>
-                          <button
-                            className="btn btn-xs btn-primary"
-                            onClick={async () => {
-                              const ok = await callTool('story_app_edit_greeting', {
-                                index: openingGreetingIdx,
-                                content: editingOpeningDraft,
-                              });
-                              if (ok) {
-                                setEditingOpening(false);
-                                setStatusMsg('已保存开场白修改');
-                                emitHostEvent(ST_EVENT_TYPES.MESSAGE_EDITED, [0]);
-                                emitHostEvent(ST_EVENT_TYPES.MESSAGE_UPDATED, [0]);
+                        {jumpingGreeting ? (
+                          <form
+                            style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              const n = parseInt(jumpGreetingInput, 10);
+                              if (Number.isFinite(n) && n >= 1 && n <= allOpeningGreetings.length) {
+                                void handleSelectGreeting(n - 1);
+                              } else {
+                                setJumpingGreeting(false);
                               }
                             }}
                           >
-                            保存
-                          </button>
+                            <input
+                              type="number"
+                              className="input"
+                              style={{ width: 54, height: 22, padding: '1px 5px', fontSize: 11, textAlign: 'center' }}
+                              min={1}
+                              max={allOpeningGreetings.length}
+                              autoFocus
+                              value={jumpGreetingInput}
+                              onChange={(e) => setJumpGreetingInput(e.target.value)}
+                              onBlur={() => setJumpingGreeting(false)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Escape') setJumpingGreeting(false);
+                              }}
+                            />
+                            <span className="muted">/ {allOpeningGreetings.length}</span>
+                          </form>
+                        ) : (
                           <button
-                            className="btn btn-xs"
-                            onClick={() => setEditingOpening(false)}
+                            className="greeting-counter-btn"
+                            title="点击输入序号直接跳转到指定开场白"
+                            onClick={() => {
+                              setJumpGreetingInput(String(openingGreetingIdx + 1));
+                              setJumpingGreeting(true);
+                            }}
                           >
-                            取消
+                            {openingGreetingIdx + 1}/{allOpeningGreetings.length}
                           </button>
-                        </>
-                      )}
-                    </div>
+                        )}
+                        <button
+                          className="btn btn-xs"
+                          title="下一个开场白"
+                          onClick={() => void handleSelectGreeting(openingGreetingIdx + 1)}
+                        >
+                          ›
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )}
 
-                <div className="st-opening-body">
-                  {panelScope && (() => {
-                    let latestAssistantMesId = 0;
-                    for (let i = storedChat.length - 1; i >= 0; i--) {
-                      const row = storedChat[i];
-                      if (row && !row.is_user && !row.is_system) {
-                        latestAssistantMesId = i;
-                        break;
-                      }
-                    }
-                    return (
-                    <div key={panelScope} id="chat" className="st-compat-chat-host">
-                      <div
-                        className="mes"
-                        {...{ mesid: '0', is_user: 'false', is_system: 'false', ch_name: activeCard?.name ?? '' }}
-                      >
-                        <div className="mes_block">
-                          <div ref={compatMesTextRef} className="mes_text" />
-                        </div>
-                      </div>
-                      {latestAssistantMesId > 0 && (
+                {tab === 'chat' && (
+                  <>
+
+                {visible.fullEntries.map(({ turn: t, includeUserFull }, idx, arr) => {
+                  const isEditing = editingNarrativeId === t.turnId;
+                  const editingPlayer = playerEdit?.turnId === t.turnId;
+                  const later = arr.length - idx - 1;
+                  const depth = arr.length - 1 - idx;
+                  const userDisplayName = t.userName || data.config.legacyUserName || data.config.userName || 'User';
+                  const displayRegexList = data.activeDisplayRegexScripts ?? [];
+                  const userText = t.userMessage ?? '';
+                  const userMesId = storedChat.findIndex(
+                    (row) => row.is_user && (row as { tavernTurnIndex?: number }).tavernTurnIndex === t.index,
+                  );
+                  const assistantMesId = storedChat.findIndex(
+                    (row) => !row.is_user && !row.is_system && (row as { tavernTurnIndex?: number }).tavernTurnIndex === t.index,
+                  );
+                  const userRegexHit =
+                    includeUserFull &&
+                    enableRegexBeautify &&
+                    userText.length > 0 &&
+                    userDisplayRegexScripts.length > 0 &&
+                    applyRegexScripts(userText, userDisplayRegexScripts, {
+                      placement: 1,
+                      target: 'display',
+                      depth,
+                      macroCtx: {
+                        char: activeCard?.name ?? '角色',
+                        user: userDisplayName,
+                        vars: {},
+                        statData: floorStatMap.get(t.turnId) ?? data.statData ?? {},
+                      },
+                    }) !== userText;
+                  return (
+                    <React.Fragment key={t.turnId}>
+                      {includeUserFull && (editingPlayer && playerEdit ? (
                         <div
-                          key={`compat-latest-mes-${latestAssistantMesId}`}
-                          className="mes"
-                          {...{
-                            mesid: String(latestAssistantMesId),
-                            is_user: 'false',
-                            is_system: 'false',
-                            ch_name: activeCard?.name ?? '',
-                          }}
+                          className="mes user-bubble"
+                          ref={playerEditor}
+                          {...(userMesId >= 0 ? { mesid: String(userMesId), is_user: 'true', is_system: 'false', ch_name: userDisplayName } : {})}
                         >
+                          <div className="muted">{userDisplayName} · 第 #{t.index} 楼</div>
+                          <textarea
+                            className="textarea" aria-label="我的发言" autoFocus rows={5}
+                            value={playerEdit.text} disabled={rollingBack}
+                            onChange={e => setPlayerEdit({ ...playerEdit, text: e.target.value, confirm: false })}
+                            onKeyDown={e => {
+                              if (e.key === 'Escape' && !e.nativeEvent.isComposing) setPlayerEdit(null);
+                            }}
+                          />
+                          {playerEdit.confirm && (
+                            <div role="alert">将撤回本楼和后续 {later} 楼，确认后立即重新生成。</div>
+                          )}
+                          <div className="row">
+                            <span className="muted">
+                              {composerText.trim() ? '请先保存或清空底部草稿。' : '重Roll 会撤回原回复，使用当前玩家身份发送。'}
+                            </span>
+                            <div className="floor-actions floor-actions-visible">
+                              <button className="btn btn-xs" disabled={rollingBack} onClick={() => setPlayerEdit(null)}>取消</button>
+                              <button className="btn btn-xs btn-primary"
+                                disabled={!canMessage || rollingBack || Boolean(pendingSend) || updateFlowLocked || Boolean(data.pendingSwipe) || !playerEdit.text.trim() || Boolean(composerText.trim())}
+                                onClick={() => void submitPlayerEdit(t, later)}>
+                                {playerEdit.confirm ? '确认重Roll' : '修改并重Roll'}
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      ) : (
+                        <div
+                          className={canMessage ? 'mes user-bubble editable-player-message' : 'mes user-bubble'}
+                          {...(userMesId >= 0 ? { mesid: String(userMesId), is_user: 'true', is_system: 'false', ch_name: userDisplayName } : {})}
+                        >
+                          {canMessage && (
+                            <button className="pencil-btn" title="编辑我的发言" aria-label="编辑我的发言"
+                              disabled={rollingBack || Boolean(pendingSend) || Boolean(editingTurnId) || editingOpening || Boolean(data.pendingSwipe) || updateFlowLocked}
+                              onClick={() => setPlayerEdit({
+                                turnId: t.turnId, original: userText, text: userText,
+                                lastTurnId: data.storyTurns.at(-1)?.turnId ?? t.turnId, confirm: false,
+                              })}>
+                              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                <path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
+                                <path d="m15 5 4 4" />
+                              </svg>
+                            </button>
+                          )}
+                          <span className="muted">{userDisplayName}：</span>
+                          {userRegexHit ? (
+                            <FloorRenderer
+                              cardContext={floorCardContext}
+                              onApiProxy={handleApiProxy}
+                              onHelperControl={handleHelperControl}
+                              onExportFile={handleExportFile}
+                              narrative={userText}
+                              placement={1}
+                              messageId={t.index}
+                              depth={depth}
+                              regexScripts={displayRegexList}
+                              enableRegex={enableRegexBeautify}
+                              allowSandboxIframe={depth < Math.min(10, recent.fullEntries.length)}
+                              widgetsReady
+                              unknownTagMode="keep"
+                              charName={activeCard?.name ?? '角色'}
+                              userName={userDisplayName}
+                              statData={floorStatMap.get(t.turnId) ?? data.statData ?? {}}
+                              scopedVariables={activeScopedVars}
+                              storyTurns={turnsWithCachedStat}
+                              worldbookNames={frontend?.worldbookNames}
+                              charWorldbookName={activeCard?.charWorldbookName || frontend?.charWorldbookName}
+                              onSendMessage={sendTextToChat}
+                              onSetInput={(txt) => {
+                                composerTextRef.current = txt;
+                                setComposerText(txt);
+                                setStatusMsg('已将内容填入下方输入框');
+                              }}
+                              onUpdateStatData={handleSilentStatUpdate}
+                              onGetWorldbook={handleGetWorldbook}
+                              onReplaceWorldbook={handleReplaceWorldbook}
+                              onMutateMessages={handleMutateMessages}
+                              onNotice={setHelperNotice}
+                            />
+                          ) : (
+                            t.userMessage
+                          )}
+                        </div>
+                      ))}
+                      {!t.userOnly && (
+                        <div
+                          className="mes story-paper"
+                          {...(assistantMesId >= 0 ? { mesid: String(assistantMesId), is_user: 'false', is_system: 'false', ch_name: activeCard?.name ?? '' } : {})}
+                        >
+                          <div className="row">
+                            <span className="muted">
+                              #{t.index} · {activeCard?.name ?? '角色'}
+                              {t.statsSnapshot?.location ? ` · ${t.statsSnapshot.location}` : ''}
+                            </span>
+                            <div className="floor-actions floor-actions-visible">
+                              {!isEditing ? (
+                                <button
+                                  className="pencil-btn"
+                                  title="编辑本层正文"
+                                  disabled={Boolean(playerEdit) || rollingBack || updateFlowLocked}
+                                  onClick={() => {
+                                    setEditingTurnId(t.turnId);
+                                    setEditingDraft(t.displayNarrative ?? t.narrative);
+                                  }}
+                                >
+                                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                    <path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
+                                    <path d="m15 5 4 4" />
+                                  </svg>
+                                </button>
+                              ) : (
+                                <>
+                                  <button
+                                    className="btn btn-xs btn-primary"
+                                    onClick={async () => {
+                                      const ok = await callTool('story_app_edit_turn', {
+                                        turnId: t.turnId,
+                                        narrative: editingDraft,
+                                      });
+                                      if (ok) {
+                                        setEditingTurnId(null);
+                                        setStatusMsg(`已保存第 #${t.index} 楼修改`);
+                                        const msgIdx = storedChat.findIndex(
+                                          (row) => !row.is_user && (row as { tavernTurnIndex?: number }).tavernTurnIndex === t.index,
+                                        );
+                                        const messageId = msgIdx >= 0 ? msgIdx : Math.max(0, storedChat.length - 1);
+                                        emitHostEvent(ST_EVENT_TYPES.MESSAGE_EDITED, [messageId]);
+                                        emitHostEvent(ST_EVENT_TYPES.MESSAGE_UPDATED, [messageId]);
+                                      }
+                                    }}
+                                  >
+                                    保存
+                                  </button>
+                                  <button
+                                    className="btn btn-xs"
+                                    onClick={() => setEditingTurnId(null)}
+                                  >
+                                    取消
+                                  </button>
+                                </>
+                              )}
+                              <ReaderMenu kind="floor" inline={companionMode} title="楼层操作">
+                                <button
+                                  className="btn btn-xs"
+                                  disabled={Boolean(playerEdit) || rollingBack || updateFlowLocked}
+                                  onClick={async () => {
+                                    const ok = await callTool('story_app_rollback_turn', {
+                                      turnId: t.turnId,
+                                      inclusive: true,
+                                    });
+                                    if (ok) setStatusMsg(`已保留至第 #${t.index} 楼（可点分支续写）`);
+                                  }}
+                                >
+                                  保留至此
+                                </button>
+                                <button
+                                  className="btn btn-xs btn-danger"
+                                  disabled={!canMessage || rollingBack || Boolean(pendingSend) || Boolean(playerEdit) || updateFlowLocked}
+                                  title={canMessage ? '撤回本楼及后续楼层，把本楼原指令填回输入框' : '在已绑定对话的可写酒馆中重发'}
+                                  onClick={() => prepareReplay(t)}
+                                >
+                                  重Roll
+                                </button>
+                              </ReaderMenu>
+                            </div>
+                          </div>
                           <div className="mes_block">
-                            <div className="mes_text" />
+                            <div className="mes_text">
+                              {isEditing ? (
+                                <textarea
+                                  className="textarea"
+                                  style={{ minHeight: 110 }}
+                                  value={editingDraft}
+                                  onChange={(e) => setEditingDraft(e.target.value)}
+                                />
+                              ) : (
+                                <StoryFloor
+                                  cardContext={floorCardContext}
+                                  turnId={t.turnId}
+                                  loadSnapshot={loadFloorSnapshot}
+                                  onApiProxy={handleApiProxy}
+                                  onHelperControl={handleHelperControl}
+                                  onExportFile={handleExportFile}
+                                  narrative={t.narrative}
+                                  displayNarrative={t.displayNarrative}
+                                  messageId={t.index}
+                                  depth={depth}
+                                  regexScripts={data.activeDisplayRegexScripts ?? []}
+                                  enableRegex={enableRegexBeautify}
+                                  proseBeautifierScripts={activeProseBeautifierScripts}
+                                  allowSandboxIframe={depth < Math.min(10, recent.fullEntries.length)}
+                                  unknownTagMode={unknownTagMode}
+                                  memorySummary={t.memorySummary}
+                                  memorySummaryDisplayMode={data.config.memoryPlugin?.summaryDisplayMode ?? 'fold'}
+                                  charName={activeCard?.name ?? '角色'}
+                                  userName={t.userName || data.config.legacyUserName || data.config.userName || 'User'}
+                                  statData={floorStatMap.get(t.turnId) ?? data.statData ?? {}}
+                                  scopedVariables={activeScopedVars}
+                                  storyTurns={turnsWithCachedStat}
+                                  worldbookNames={frontend?.worldbookNames}
+                                  charWorldbookName={activeCard?.charWorldbookName || frontend?.charWorldbookName}
+                                  onSendMessage={sendTextToChat}
+                                  onSetInput={(txt) => {
+                                    composerTextRef.current = txt;
+                                    setComposerText(txt);
+                                    setStatusMsg('已将选项填入下方输入框');
+                                  }}
+                                  onUpdateStatData={handleSilentStatUpdate}
+                                  onGetWorldbook={handleGetWorldbook}
+                                  onReplaceWorldbook={handleReplaceWorldbook}
+                                  onMutateMessages={handleMutateMessages}
+                                  onNotice={setHelperNotice}
+                                />
+                              )}
+                            </div>
                           </div>
                         </div>
                       )}
+                    </React.Fragment>
+                  );
+                })}
+
+                {pendingSend && (
+                  <>
+                    <div className="user-bubble">
+                      <span className="muted">{data.config.userName || 'User'}：</span>
+                      {pendingSend}
                     </div>
-                    );
-                  })()}
-
-                  {showOpeningChrome && activeCard && (
-                    editingOpening ? (
-                      <textarea
-                        className="textarea"
-                        style={{ minHeight: 140 }}
-                        value={editingOpeningDraft}
-                        onChange={(e) => setEditingOpeningDraft(e.target.value)}
-                      />
-                    ) : allStoryTurns.length > 0 && !showSavedOpening ? (
-                      <button className="btn btn-xs" onClick={() => setShowSavedOpening(true)}>展开开场白</button>
-                    ) : hidePlaceholderOpening ? null : (
-                      <FloorRenderer
-                        cardContext={floorCardContext}
-                        onApiProxy={handleApiProxy}
-                        onHelperControl={handleHelperControl}
-                        onExportFile={handleExportFile}
-                        key={`opening-${activeCard.id}-${openingGreetingIdx}`}
-                        narrative={displayOpeningText
-                          .replace(/\{\{char\}\}|<char>/gi, activeCard.name)
-                          .replace(/\{\{user\}\}|<user>/gi, data.config.userName || 'User')}
-                        messageId={0}
-                        depth={allStoryTurns.length}
-                        regexScripts={data.activeDisplayRegexScripts ?? []}
-                        enableRegex={enableRegexBeautify}
-                        proseBeautifierScripts={activeProseBeautifierScripts}
-                        unknownTagMode={unknownTagMode}
-                        charName={activeCard.name}
-                        userName={data.config.userName || 'User'}
-                        statData={data.statData ?? {}}
-                        scopedVariables={activeScopedVars}
-                        storyTurns={turnsWithCachedStat}
-                        greetings={allOpeningGreetings}
-                        activeGreetingIndex={openingGreetingIdx}
-                        worldbookNames={frontend?.worldbookNames}
-                        charWorldbookName={activeCard.charWorldbookName || frontend?.charWorldbookName}
-                        onSendMessage={sendTextToChat}
-                        onSetInput={(txt) => {
-                          composerTextRef.current = txt;
-                          setComposerText(txt);
-                          setStatusMsg('已将选项填入下方输入框');
-                        }}
-                        onUpdateStatData={handleSilentStatUpdate}
-                        onGetWorldbook={handleGetWorldbook}
-                        onReplaceWorldbook={handleReplaceWorldbook}
-                        onMutateMessages={handleMutateMessages}
-                        onSelectGreeting={handleSelectGreeting}
-                      />
-                    )
-                  )}
-                </div>
-
-                {showOpeningChrome && allOpeningGreetings.length > 1 && (
-                  <div className="greeting-swipe-bar">
-                    <button
-                      className="btn btn-xs"
-                      title="上一个开场白"
-                      onClick={() => void handleSelectGreeting(openingGreetingIdx - 1)}
-                    >
-                      ‹
-                    </button>
-                    {jumpingGreeting ? (
-                      <form
-                        style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
-                        onSubmit={(e) => {
-                          e.preventDefault();
-                          const n = parseInt(jumpGreetingInput, 10);
-                          if (Number.isFinite(n) && n >= 1 && n <= allOpeningGreetings.length) {
-                            void handleSelectGreeting(n - 1);
-                          } else {
-                            setJumpingGreeting(false);
-                          }
-                        }}
-                      >
-                        <input
-                          type="number"
-                          className="input"
-                          style={{ width: 54, height: 22, padding: '1px 5px', fontSize: 11, textAlign: 'center' }}
-                          min={1}
-                          max={allOpeningGreetings.length}
-                          autoFocus
-                          value={jumpGreetingInput}
-                          onChange={(e) => setJumpGreetingInput(e.target.value)}
-                          onBlur={() => setJumpingGreeting(false)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Escape') setJumpingGreeting(false);
-                          }}
-                        />
-                        <span className="muted">/ {allOpeningGreetings.length}</span>
-                      </form>
-                    ) : (
-                      <button
-                        className="greeting-counter-btn"
-                        title="点击输入序号直接跳转到指定开场白"
-                        onClick={() => {
-                          setJumpGreetingInput(String(openingGreetingIdx + 1));
-                          setJumpingGreeting(true);
-                        }}
-                      >
-                        {openingGreetingIdx + 1}/{allOpeningGreetings.length}
+                    <div className="story-paper">
+                      <div className="muted">🕯️ {activeCard?.name ?? '角色'} 正在落笔构思中……（若主界面已回复完，可点右上角「刷新」）</div>
+                      <button className="btn btn-xs" type="button" onClick={() => void restorePendingInput()}>
+                        {submissionIdRef.current ? '取消等待并恢复输入' : '结束侧栏等待'}
                       </button>
-                    )}
-                    <button
-                      className="btn btn-xs"
-                      title="下一个开场白"
-                      onClick={() => void handleSelectGreeting(openingGreetingIdx + 1)}
-                    >
-                      ›
-                    </button>
-                  </div>
+                    </div>
+                  </>
+                )}
+
+                  </>
                 )}
               </div>
-            )}
-
-            {tab === 'chat' && (
-              <>
-
-            {visible.fullEntries.map(({ turn: t, includeUserFull }, idx, arr) => {
-              const isEditing = editingNarrativeId === t.turnId;
-              const editingPlayer = playerEdit?.turnId === t.turnId;
-              const later = arr.length - idx - 1;
-              const depth = arr.length - 1 - idx;
-              const userDisplayName = t.userName || data.config.legacyUserName || data.config.userName || 'User';
-              const displayRegexList = data.activeDisplayRegexScripts ?? [];
-              const userText = t.userMessage ?? '';
-              const userRegexHit =
-                includeUserFull &&
-                enableRegexBeautify &&
-                userText.length > 0 &&
-                userDisplayRegexScripts.length > 0 &&
-                applyRegexScripts(userText, userDisplayRegexScripts, {
-                  placement: 1,
-                  target: 'display',
-                  depth,
-                  macroCtx: {
-                    char: activeCard?.name ?? '角色',
-                    user: userDisplayName,
-                    vars: {},
-                    statData: floorStatMap.get(t.turnId) ?? data.statData ?? {},
-                  },
-                }) !== userText;
-              return (
-                <React.Fragment key={t.turnId}>
-                  {includeUserFull && (editingPlayer && playerEdit ? (
-                    <div className="user-bubble" ref={playerEditor}>
-                      <div className="muted">{userDisplayName} · 第 #{t.index} 楼</div>
-                      <textarea
-                        className="textarea" aria-label="我的发言" autoFocus rows={5}
-                        value={playerEdit.text} disabled={rollingBack}
-                        onChange={e => setPlayerEdit({ ...playerEdit, text: e.target.value, confirm: false })}
-                        onKeyDown={e => {
-                          if (e.key === 'Escape' && !e.nativeEvent.isComposing) setPlayerEdit(null);
-                        }}
-                      />
-                      {playerEdit.confirm && (
-                        <div role="alert">将撤回本楼和后续 {later} 楼，确认后立即重新生成。</div>
-                      )}
-                      <div className="row">
-                        <span className="muted">
-                          {composerText.trim() ? '请先保存或清空底部草稿。' : '重Roll 会撤回原回复，使用当前玩家身份发送。'}
-                        </span>
-                        <div className="floor-actions floor-actions-visible">
-                          <button className="btn btn-xs" disabled={rollingBack} onClick={() => setPlayerEdit(null)}>取消</button>
-                          <button className="btn btn-xs btn-primary"
-                            disabled={!canMessage || rollingBack || Boolean(pendingSend) || updateFlowLocked || Boolean(data.pendingSwipe) || !playerEdit.text.trim() || Boolean(composerText.trim())}
-                            onClick={() => void submitPlayerEdit(t, later)}>
-                            {playerEdit.confirm ? '确认重Roll' : '修改并重Roll'}
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className={canMessage ? 'user-bubble editable-player-message' : 'user-bubble'}>
-                      {canMessage && (
-                        <button className="pencil-btn" title="编辑我的发言" aria-label="编辑我的发言"
-                          disabled={rollingBack || Boolean(pendingSend) || Boolean(editingTurnId) || editingOpening || Boolean(data.pendingSwipe) || updateFlowLocked}
-                          onClick={() => setPlayerEdit({
-                            turnId: t.turnId, original: userText, text: userText,
-                            lastTurnId: data.storyTurns.at(-1)?.turnId ?? t.turnId, confirm: false,
-                          })}>
-                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                            <path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
-                            <path d="m15 5 4 4" />
-                          </svg>
-                        </button>
-                      )}
-                      <span className="muted">{userDisplayName}：</span>
-                      {userRegexHit ? (
-                        <FloorRenderer
-                          cardContext={floorCardContext}
-                          onApiProxy={handleApiProxy}
-                          onHelperControl={handleHelperControl}
-                          onExportFile={handleExportFile}
-                          narrative={userText}
-                          placement={1}
-                          messageId={t.index}
-                          depth={depth}
-                          regexScripts={displayRegexList}
-                          enableRegex={enableRegexBeautify}
-                          allowSandboxIframe={depth < Math.min(10, recent.fullEntries.length)}
-                          widgetsReady
-                          unknownTagMode="keep"
-                          charName={activeCard?.name ?? '角色'}
-                          userName={userDisplayName}
-                          statData={floorStatMap.get(t.turnId) ?? data.statData ?? {}}
-                          scopedVariables={activeScopedVars}
-                          storyTurns={turnsWithCachedStat}
-                          worldbookNames={frontend?.worldbookNames}
-                          charWorldbookName={activeCard?.charWorldbookName || frontend?.charWorldbookName}
-                          onSendMessage={sendTextToChat}
-                          onSetInput={(txt) => {
-                            composerTextRef.current = txt;
-                            setComposerText(txt);
-                            setStatusMsg('已将内容填入下方输入框');
-                          }}
-                          onUpdateStatData={handleSilentStatUpdate}
-                          onGetWorldbook={handleGetWorldbook}
-                          onReplaceWorldbook={handleReplaceWorldbook}
-                          onMutateMessages={handleMutateMessages}
-                          onNotice={setHelperNotice}
-                        />
-                      ) : (
-                        t.userMessage
-                      )}
-                    </div>
-                  ))}
-                  {!t.userOnly && <div className="story-paper">
-                    <div className="row">
-                      <span className="muted">
-                        #{t.index} · {activeCard?.name ?? '角色'}
-                        {t.statsSnapshot?.location ? ` · ${t.statsSnapshot.location}` : ''}
-                      </span>
-                      <div className="floor-actions floor-actions-visible">
-                        {!isEditing ? (
-                          <button
-                            className="pencil-btn"
-                            title="编辑本层正文"
-                            disabled={Boolean(playerEdit) || rollingBack || updateFlowLocked}
-                            onClick={() => {
-                              setEditingTurnId(t.turnId);
-                              setEditingDraft(t.displayNarrative ?? t.narrative);
-                            }}
-                          >
-                            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                              <path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
-                              <path d="m15 5 4 4" />
-                            </svg>
-                          </button>
-                        ) : (
-                          <>
-                            <button
-                              className="btn btn-xs btn-primary"
-                              onClick={async () => {
-                                const ok = await callTool('story_app_edit_turn', {
-                                  turnId: t.turnId,
-                                  narrative: editingDraft,
-                                });
-                                if (ok) {
-                                  setEditingTurnId(null);
-                                  setStatusMsg(`已保存第 #${t.index} 楼修改`);
-                                  const msgIdx = storedChat.findIndex(
-                                    (row) => !row.is_user && (row as { tavernTurnIndex?: number }).tavernTurnIndex === t.index,
-                                  );
-                                  const messageId = msgIdx >= 0 ? msgIdx : Math.max(0, storedChat.length - 1);
-                                  emitHostEvent(ST_EVENT_TYPES.MESSAGE_EDITED, [messageId]);
-                                  emitHostEvent(ST_EVENT_TYPES.MESSAGE_UPDATED, [messageId]);
-                                }
-                              }}
-                            >
-                              保存
-                            </button>
-                            <button
-                              className="btn btn-xs"
-                              onClick={() => setEditingTurnId(null)}
-                            >
-                              取消
-                            </button>
-                          </>
-                        )}
-                        <ReaderMenu kind="floor" inline={companionMode} title="楼层操作">
-                          <button
-                            className="btn btn-xs"
-                            disabled={Boolean(playerEdit) || rollingBack || updateFlowLocked}
-                            onClick={async () => {
-                              const ok = await callTool('story_app_rollback_turn', {
-                                turnId: t.turnId,
-                                inclusive: true,
-                              });
-                              if (ok) setStatusMsg(`已保留至第 #${t.index} 楼（可点分支续写）`);
-                            }}
-                          >
-                            保留至此
-                          </button>
-                          <button
-                            className="btn btn-xs btn-danger"
-                            disabled={!canMessage || rollingBack || Boolean(pendingSend) || Boolean(playerEdit) || updateFlowLocked}
-                            title={canMessage ? '撤回本楼及后续楼层，把本楼原指令填回输入框' : '在已绑定对话的可写酒馆中重发'}
-                            onClick={() => prepareReplay(t)}
-                          >
-                            重Roll
-                          </button>
-                        </ReaderMenu>
-                      </div>
-                    </div>
-                    {isEditing ? (
-                      <textarea
-                        className="textarea"
-                        style={{ minHeight: 110 }}
-                        value={editingDraft}
-                        onChange={(e) => setEditingDraft(e.target.value)}
-                      />
-                    ) : (
-                      <StoryFloor
-                        cardContext={floorCardContext}
-                        turnId={t.turnId}
-                        loadSnapshot={loadFloorSnapshot}
-                        onApiProxy={handleApiProxy}
-                        onHelperControl={handleHelperControl}
-                        onExportFile={handleExportFile}
-                        narrative={t.narrative}
-                        displayNarrative={t.displayNarrative}
-                        messageId={t.index}
-                        depth={depth}
-                        regexScripts={data.activeDisplayRegexScripts ?? []}
-                        enableRegex={enableRegexBeautify}
-                        proseBeautifierScripts={activeProseBeautifierScripts}
-                        allowSandboxIframe={depth < Math.min(10, recent.fullEntries.length)}
-                        unknownTagMode={unknownTagMode}
-                        memorySummary={t.memorySummary}
-                        memorySummaryDisplayMode={data.config.memoryPlugin?.summaryDisplayMode ?? 'fold'}
-                        charName={activeCard?.name ?? '角色'}
-                        userName={t.userName || data.config.legacyUserName || data.config.userName || 'User'}
-                        statData={floorStatMap.get(t.turnId) ?? data.statData ?? {}}
-                        scopedVariables={activeScopedVars}
-                        storyTurns={turnsWithCachedStat}
-                        worldbookNames={frontend?.worldbookNames}
-                        charWorldbookName={activeCard?.charWorldbookName || frontend?.charWorldbookName}
-                        onSendMessage={sendTextToChat}
-                        onSetInput={(txt) => {
-                          composerTextRef.current = txt;
-                          setComposerText(txt);
-                          setStatusMsg('已将选项填入下方输入框');
-                        }}
-                        onUpdateStatData={handleSilentStatUpdate}
-                        onGetWorldbook={handleGetWorldbook}
-                        onReplaceWorldbook={handleReplaceWorldbook}
-                        onMutateMessages={handleMutateMessages}
-                        onNotice={setHelperNotice}
-                      />
-                    )}
-                  </div>}
-                </React.Fragment>
-              );
-            })}
-
-            {pendingSend && (
-              <>
-                <div className="user-bubble">
-                  <span className="muted">{data.config.userName || 'User'}：</span>
-                  {pendingSend}
-                </div>
-                <div className="story-paper">
-                  <div className="muted">🕯️ {activeCard?.name ?? '角色'} 正在落笔构思中……（若主界面已回复完，可点右上角「刷新」）</div>
-                  <button className="btn btn-xs" type="button" onClick={() => void restorePendingInput()}>
-                    {submissionIdRef.current ? '取消等待并恢复输入' : '结束侧栏等待'}
-                  </button>
-                </div>
-              </>
-            )}
-
-              </>
-            )}
+            </div>
             {tab === 'chat' && <div ref={chatEndRef} />}
           </div>
         );
@@ -7290,7 +7310,7 @@ export function AppView() {
         />
       )}
       {tab === 'chat' && !renderPausedInThisWindow && (
-        <>
+        <div className="st-send-form-park-anchor">
           <div id="send_form" className={mobileCompanionMode
             ? `composer-dock${mobileToolsOpen ? ' cm-tools-open' : ''}`
             : 'composer-dock desktop-composer'}>
@@ -7543,7 +7563,7 @@ export function AppView() {
               {!mobileCompanionMode && <div className="composer-status" title={statusMsg}>{statusMsg}</div>}
             </div>
           </div>
-        </>
+        </div>
       )}
       {mobileCompanionMode && <CompanionMobileToast message={statusMsg} />}
 

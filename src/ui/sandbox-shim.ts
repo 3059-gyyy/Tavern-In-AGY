@@ -2447,6 +2447,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   }
   // #19 message-level fields are transient. Scope to this chat, stable turn and swipe,
   // never to an index alone (rollback can reuse an index for a different turn).
+  const ROW_EXTRAS_CHAT_KEY = '__tavern_row_extras__';
   const localExtras = new Map();
   const wrapperKeys = new Set(['stat_data', 'display_data', 'delta_data', 'initialized_lorebooks', 'schema']);
   function extrasKey(row){
@@ -2461,6 +2462,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     extras.delete(key);
     if (Object.keys(data).length) extras.set(key, cloneDeep(data));
     if (extras.size > 256) extras.delete(extras.keys().next().value);
+    try { parentContext()?.persistRowExtras?.(); } catch {}
   }
   function saveMessageExtras(option, value){
     if (option?.type === 'message' && value?.stat_data && typeof value.stat_data === 'object') {
@@ -2543,9 +2545,19 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       pushScopedVarUpdate('script', cleaned, resolvedKey);
       return cloneDeep(cleaned);
     }
+    if (target.kind === 'chat') {
+      const existingRowExtras = SCOPED_VARS.chat && typeof SCOPED_VARS.chat === 'object'
+        ? SCOPED_VARS.chat[ROW_EXTRAS_CHAT_KEY]
+        : undefined;
+      if (existingRowExtras !== undefined && !Object.prototype.hasOwnProperty.call(cleaned, ROW_EXTRAS_CHAT_KEY)) {
+        cleaned[ROW_EXTRAS_CHAT_KEY] = existingRowExtras;
+      }
+    }
     SCOPED_VARS[target.kind] = cleaned;
     pushScopedVarUpdate(target.kind, cleaned, undefined);
-    return cloneDeep(cleaned);
+    const visible = cloneDeep(cleaned);
+    if (target.kind === 'chat' && visible && typeof visible === 'object') delete visible[ROW_EXTRAS_CHAT_KEY];
+    return visible;
   }
   function getVariables(option){
     if (option?.type === 'message') {
@@ -2556,6 +2568,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     }
     const target = readScopeTarget(option);
     const snap = cloneDeep(target.data || {});
+    if (target.kind === 'chat' && snap && typeof snap === 'object') {
+      delete snap[ROW_EXTRAS_CHAT_KEY];
+    }
     if (target.kind === 'message') {
       return Object.assign({ stat_data: snap }, snap);
     }
@@ -2563,12 +2578,14 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   }
   function getAllVariables(){
     const statSnap = cloneDeep(STAT);
+    const chatSnap = cloneDeep(SCOPED_VARS.chat);
+    if (chatSnap && typeof chatSnap === 'object') delete chatSnap[ROW_EXTRAS_CHAT_KEY];
     return Object.assign(
       {},
       cloneDeep(SCOPED_VARS.global),
       cloneDeep(SCOPED_VARS.preset),
       cloneDeep(SCOPED_VARS.character),
-      cloneDeep(SCOPED_VARS.chat),
+      chatSnap,
       statSnap,
       { stat_data: statSnap },
     );
@@ -4666,6 +4683,20 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       return makeMvuSnapshot(STAT);
     },
     replaceMvuData: function(next, option){
+      if (option?.type === 'message' && next && typeof next === 'object') {
+        const { row, rows, fromHost } = resolveMessage(option.message_id);
+        const active = rows.findLast(r => !r.is_user && !r.is_system);
+        const isOpeningRow = Boolean(row && row === rows[0] && !row.is_user && !row.is_system);
+        const hasExtraKeys = Object.keys(next).some(k => !reservedKey(k) && !wrapperKeys.has(k));
+        if (isOpeningRow && row !== active && hasExtraKeys) {
+          if (option.swipe_id !== undefined && option.swipe_id !== 'current' && option.swipe_id !== (row.swipe_id ?? 0)) {
+            throw new Error('Only the current swipe can update MVU variables');
+          }
+          storeExtras(row, next);
+          const vars = messageVariables(row, fromHost)[row.swipe_id ?? 0] ?? {};
+          return Object.assign(makeMvuSnapshot(vars.stat_data), cloneDeep(vars));
+        }
+      }
       requireWritableMessage(option);
       const prevSnap = makeMvuSnapshot(STAT);
       const unwrapped = (next && typeof next === 'object' && next.stat_data && typeof next.stat_data === 'object') ? next.stat_data : next;
