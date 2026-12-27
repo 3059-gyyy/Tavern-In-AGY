@@ -612,9 +612,7 @@ export function handlePreInvocation(
     // Content fingerprint of the story material: editing the card, the preset or a lorebook (or
     // changing the active lorebook set) retires the lease instead of leaving the writer on old text.
     const leasePreset = config.activePresetId ? storage.getPreset(config.activePresetId) : null;
-    const leaseLorebooks = (config.activeLorebookIds ?? [])
-      .map((id) => storage.getLorebook(id))
-      .filter((b): b is Lorebook => b !== null);
+    const leaseLorebooks = storage.getMountedExternalLorebooks({ config, card, storyKey: leaseStoryKey });
     const leaseContentKey = computeLeaseContentKey({ card, preset: leasePreset, lorebooks: leaseLorebooks });
     const existingStoryTurns = (() => {
       try {
@@ -830,12 +828,9 @@ export function handlePreInvocation(
   }
 
   const preset = config.activePresetId ? storage.getPreset(config.activePresetId) : null;
-  const lorebooks: Lorebook[] = config.activeLorebookIds
-    .map((id) => storage.getLorebook(id))
-    .filter((b): b is Lorebook => b !== null);
-
   const activeSlot = config.activeChatSlots?.[card.id] || 'default';
   const storyKey = resolveStoryKey(card.id, activeSlot);
+  const lorebooks: Lorebook[] = storage.getMountedExternalLorebooks({ config, card, storyKey });
   const chatAnalysisLorebook = analyzerEnabled
     ? storage.getChatAnalysisLorebook(storyKey)
     : null;
@@ -1059,9 +1054,7 @@ async function warmupEjsIfNeeded(storage: TavernStorage): Promise<void> {
   const card = storage.getCard(config.activeCardId);
   if (!card) return;
   const preset = config.activePresetId ? storage.getPreset(config.activePresetId) : null;
-  const lorebooks: Lorebook[] = config.activeLorebookIds
-    .map((id) => storage.getLorebook(id))
-    .filter((b): b is Lorebook => b !== null);
+  const lorebooks: Lorebook[] = storage.getMountedExternalLorebooks({ config, card });
   const session = storage.getSession('default');
   const extraTexts = [
     config.userPersona,

@@ -54,9 +54,7 @@ function syncSessionAfterStoryChange(storage: TavernStorage, storyLog: StoryLogS
     const card = storage.getCard(config.activeCardId);
     if (card) {
       const greetingIdx = config.activeGreetingIndices?.[storyKey] ?? 0;
-      const activeLorebooks = (config.activeLorebookIds ?? [])
-        .map((id) => storage.getLorebook(id))
-        .filter((b): b is Lorebook => b !== null);
+      const activeLorebooks = storage.getMountedExternalLorebooks({ config, card, storyKey });
       const books = [...(card.embeddedLorebook ? [card.embeddedLorebook] : []), ...activeLorebooks];
       const fromBooks = extractInitVarFromLorebooks(books, config.userName || 'User', card.name);
       const greetings = [card.firstMessage, ...(card.alternateGreetings ?? [])];

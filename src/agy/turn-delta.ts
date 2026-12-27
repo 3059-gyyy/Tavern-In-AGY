@@ -262,9 +262,7 @@ function collectLorebooks(
   storyKey: string,
   recalledCodes?: string[],
 ): { books: Lorebook[]; tableDbLorebook: Lorebook | null; chatAnalysisLorebook: Lorebook | null } {
-  const activeLorebooks = (config.activeLorebookIds ?? [])
-    .map((id) => storage.getLorebook(id))
-    .filter((b): b is Lorebook => b !== null);
+  const activeLorebooks = storage.getMountedExternalLorebooks({ config, card, storyKey });
   const analyzerEnabled = resolvePeriodicAnalyzerConfig(config.periodicAnalyzer).enabled;
   const chatAnalysisLorebook = analyzerEnabled
     ? storage.getChatAnalysisLorebook(storyKey)

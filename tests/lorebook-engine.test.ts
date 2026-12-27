@@ -1,6 +1,10 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, it, expect } from 'vitest';
 import { parseLorebookJson, scanLorebooks } from '../src/core/lorebook-engine.js';
 import { assembleSessionStart } from '../src/core/prompt-assembler.js';
+import { TavernStorage } from '../src/core/storage.js';
 import type { CharacterCard, Preset, SessionRuntime, TavernConfig } from '../src/core/types.js';
 
 describe('lorebook-engine', () => {
@@ -379,5 +383,70 @@ describe('lorebook-engine', () => {
     expect(msg.indexOf('INCHAT_D3_STYLE')).toBeLessThan(msg.indexOf('INCHAT_D0_START'));
     expect(msg).toContain('INCHAT_D0_START\nINCHAT_D0_TRIGGERED\nINCHAT_D0_END');
     expect(msg.indexOf('INCHAT_D0_END')).toBeLessThan(msg.indexOf('PRESET_POST_RULE'));
+  });
+
+  it('mounts global, character-linked standalone (world/extra_worlds), and chat-bound (chatLorebookIdsByStoryKey) lorebooks deduplicated in order', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tavern-lore-mount-'));
+    try {
+      const storage = new TavernStorage(tmpRoot);
+      const globalBook = storage.saveLorebook(parseLorebookJson({ name: 'GlobalBook', entries: [] }, 'GlobalBook'));
+      const charPrimary = storage.saveLorebook(parseLorebookJson({ name: 'CharStandalonePrimary', entries: [] }, 'CharStandalonePrimary'));
+      const charExtra = storage.saveLorebook(parseLorebookJson({ name: 'CharExtraBook', entries: [] }, 'CharExtraBook'));
+      const chatBound = storage.saveLorebook(parseLorebookJson({ name: 'CustomGodChatBook', entries: [] }, 'CustomGodChatBook'));
+      const otherSlotBound = storage.saveLorebook(parseLorebookJson({ name: 'OtherSlotBook', entries: [] }, 'OtherSlotBook'));
+
+      const embedded = parseLorebookJson({ name: 'EmbeddedSameName', entries: [] }, 'EmbeddedSameName');
+      const card: CharacterCard = {
+        id: 'old-names-test',
+        name: '旧名之下',
+        description: '',
+        personality: '',
+        scenario: '',
+        firstMessage: '',
+        messageExample: '',
+        systemPrompt: '',
+        postHistoryInstructions: '',
+        creatorNotes: '',
+        tags: [],
+        embeddedLorebook: embedded,
+        customExtensions: {
+          world: 'CharStandalonePrimary',
+          extra_worlds: ['EmbeddedSameName', 'CharExtraBook', 'GlobalBook'],
+        },
+        importedAt: new Date().toISOString(),
+      };
+      storage.saveCard(card);
+      storage.saveConfig({
+        activeCardId: card.id,
+        activeLorebookIds: [globalBook.id],
+        activeChatSlots: { [card.id]: 'slot2' },
+        chatLorebookIdsByStoryKey: {
+          [`${card.id}__slot_slot2`]: chatBound.id,
+          [card.id]: otherSlotBound.id,
+        },
+      });
+
+      const mountedSlot2 = storage.getMountedExternalLorebooks({ card });
+      expect(mountedSlot2.map((b) => b.name)).toEqual([
+        'GlobalBook',
+        'CharStandalonePrimary',
+        'CharExtraBook',
+        'CustomGodChatBook',
+      ]);
+
+      const mountedDefault = storage.getMountedExternalLorebooks({ card, storyKey: card.id });
+      expect(mountedDefault.map((b) => b.name)).toEqual([
+        'GlobalBook',
+        'CharStandalonePrimary',
+        'CharExtraBook',
+        'OtherSlotBook',
+      ]);
+
+      // Deleting chat-bound lorebook cleans up chatLorebookIdsByStoryKey
+      storage.deleteLorebook(chatBound.id);
+      expect(storage.getConfig().chatLorebookIdsByStoryKey?.[`${card.id}__slot_slot2`]).toBeUndefined();
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

@@ -2909,7 +2909,7 @@ export function AppView() {
         ) {
           setStatusMsg('正在本机浏览器运行卡片战前脚本与副模型解析...');
           try {
-            browserInjectedPrompts = await runtimeRef.current.prepareGeneration(text, 'normal');
+            browserInjectedPrompts = await runtimeRef.current.prepareGeneration(text, swipeBase ? 'swipe' : 'normal');
           } catch {
             browserInjectedPrompts = [];
           }

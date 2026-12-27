@@ -246,9 +246,7 @@ export function getBackgroundDispatchBudget(storage: TavernStorage): {
 
 function getActiveExternalLorebooks(storage: TavernStorage): Lorebook[] {
   const config = storage.getConfig();
-  return config.activeLorebookIds
-    .map((id) => storage.getLorebook(id))
-    .filter((b): b is Lorebook => b !== null);
+  return storage.getMountedExternalLorebooks({ config });
 }
 
 function loadOrCreateState(

@@ -788,12 +788,100 @@ export class TavernStorage {
       this.invalidateCache(p);
     }
     const cfg = this.getConfig();
+    const patch: Partial<TavernConfig> = {};
     if (cfg.activeLorebookIds.includes(id)) {
-      this.saveConfig({
-        activeLorebookIds: cfg.activeLorebookIds.filter((x) => x !== id),
-      });
+      patch.activeLorebookIds = cfg.activeLorebookIds.filter((x) => x !== id);
+    }
+    if (cfg.chatLorebookIdsByStoryKey) {
+      const nextMap = { ...cfg.chatLorebookIdsByStoryKey };
+      let changed = false;
+      for (const [k, v] of Object.entries(nextMap)) {
+        if (v === id) {
+          delete nextMap[k];
+          changed = true;
+        }
+      }
+      if (changed) patch.chatLorebookIdsByStoryKey = nextMap;
+    }
+    if (Object.keys(patch).length > 0) {
+      this.saveConfig(patch);
     }
     return true;
+  }
+
+  /**
+   * Resolves all mounted external/standalone lorebooks for the active story context in
+   * SillyTavern priority order (deduplicated by `book.id`):
+   * 1. Global active worldbooks (`config.activeLorebookIds`)
+   * 2. Character-linked standalone worldbooks (`card.customExtensions.world` & `extra_worlds`,
+   *    skipping names matching `card.embeddedLorebook`, which is mounted separately)
+   * 3. Chat-bound worldbook (`config.chatLorebookIdsByStoryKey[storyKey]`, bound via
+   *    `TavernHelper.rebindChatWorldbook` / `getOrCreateChatWorldbook`)
+   */
+  getMountedExternalLorebooks(opts?: {
+    config?: TavernConfig;
+    card?: CharacterCard | null;
+    storyKey?: string;
+  }): Lorebook[] {
+    const cfg = opts?.config ?? this.getConfig();
+    const card =
+      opts?.card !== undefined
+        ? opts.card
+        : cfg.activeCardId
+          ? this.getCard(cfg.activeCardId)
+          : null;
+    const baseId = card?.id || cfg.activeCardId || 'default';
+    const slotId = cfg.activeChatSlots?.[baseId];
+    const effectiveStoryKey =
+      opts?.storyKey ||
+      (!slotId || slotId === 'default' ? baseId : `${baseId}__slot_${slotId}`);
+
+    const seen = new Set<string>();
+    const result: Lorebook[] = [];
+    const pushBook = (book: Lorebook | null | undefined) => {
+      if (!book || seen.has(book.id)) return;
+      seen.add(book.id);
+      result.push(book);
+    };
+
+    for (const id of cfg.activeLorebookIds ?? []) {
+      pushBook(this.getLorebook(id));
+    }
+
+    let allBooksCache: Lorebook[] | null = null;
+    const findStandaloneByNameOrId = (ref: string | undefined | null): Lorebook | null => {
+      const trimmed = typeof ref === 'string' ? ref.trim() : '';
+      if (!trimmed) return null;
+      const direct = this.getLorebook(trimmed);
+      if (direct) return direct;
+      if (!allBooksCache) allBooksCache = this.listLorebooks();
+      return allBooksCache.find((b) => b.id === trimmed || b.name === trimmed) ?? null;
+    };
+
+    if (card?.customExtensions && typeof card.customExtensions === 'object') {
+      const ext = card.customExtensions as Record<string, unknown>;
+      const embeddedName = card.embeddedLorebook?.name?.trim();
+      const embeddedId = card.embeddedLorebook?.id?.trim();
+      const primaryWorld = typeof ext.world === 'string' ? ext.world.trim() : '';
+      if (primaryWorld && primaryWorld !== embeddedName && primaryWorld !== embeddedId) {
+        pushBook(findStandaloneByNameOrId(primaryWorld));
+      }
+      if (Array.isArray(ext.extra_worlds)) {
+        for (const rawName of ext.extra_worlds) {
+          const w = typeof rawName === 'string' ? rawName.trim() : '';
+          if (w && w !== embeddedName && w !== embeddedId) {
+            pushBook(findStandaloneByNameOrId(w));
+          }
+        }
+      }
+    }
+
+    const chatBoundRef = cfg.chatLorebookIdsByStoryKey?.[effectiveStoryKey];
+    if (chatBoundRef) {
+      pushBook(findStandaloneByNameOrId(chatBoundRef));
+    }
+
+    return result;
   }
 
   // --- Session Runtime ---

@@ -67,9 +67,7 @@ export function handleSessionStart(
   }
 
   const preset = config.activePresetId ? storage.getPreset(config.activePresetId) : null;
-  const lorebooks: Lorebook[] = config.activeLorebookIds
-    .map((id) => storage.getLorebook(id))
-    .filter((b): b is Lorebook => b !== null);
+  const lorebooks: Lorebook[] = storage.getMountedExternalLorebooks({ config, card });
 
   const convId = payload.conversationId || 'default';
   const session = storage.getSession(convId);
@@ -479,9 +477,7 @@ async function warmupEjsIfNeeded(storage: TavernStorage): Promise<void> {
   const card = storage.getCard(config.activeCardId);
   if (!card) return;
   const preset = config.activePresetId ? storage.getPreset(config.activePresetId) : null;
-  const lorebooks: Lorebook[] = config.activeLorebookIds
-    .map((id) => storage.getLorebook(id))
-    .filter((b): b is Lorebook => b !== null);
+  const lorebooks: Lorebook[] = storage.getMountedExternalLorebooks({ config, card });
   const session = storage.getSession('default');
   const extraTexts = [
     config.userPersona,

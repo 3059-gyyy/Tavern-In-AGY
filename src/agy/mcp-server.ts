@@ -663,9 +663,7 @@ async function ensureEjsReadyForTurnDelta(storyKey: string): Promise<void> {
   if (!config.activeCardId) return;
   const card = storage.getCard(config.activeCardId);
   const preset = config.activePresetId ? storage.getPreset(config.activePresetId) : null;
-  const lorebooks: Lorebook[] = (config.activeLorebookIds ?? [])
-    .map((id) => storage.getLorebook(id))
-    .filter((b): b is Lorebook => b !== null);
+  const lorebooks: Lorebook[] = storage.getMountedExternalLorebooks({ config, card, storyKey });
   const chatAnalysis = storage.getChatAnalysisLorebook(storyKey);
   if (chatAnalysis) lorebooks.push(chatAnalysis);
   const session = storage.getSession(DEFAULT_SESSION_ID);
@@ -1049,9 +1047,7 @@ function syncSessionToStoryKey(config: TavernConfig, storyKey: string): void {
       const card = storage.getCard(config.activeCardId);
       if (card) {
         const greetingIdx = config.activeGreetingIndices?.[storyKey] ?? 0;
-        const activeLorebooks = (config.activeLorebookIds ?? [])
-          .map((id) => storage.getLorebook(id))
-          .filter((b): b is Lorebook => b !== null);
+        const activeLorebooks = storage.getMountedExternalLorebooks({ config, card, storyKey });
         const { base } = resolveCardBaseInitVar(card, config.userName || 'User', greetingIdx, activeLorebooks);
         if (Object.keys(base).some((k) => !(k in (session.statData ?? {})))) {
           session.statData = mergeInitVarDefaults(base, session.statData ?? {});
@@ -1061,9 +1057,7 @@ function syncSessionToStoryKey(config: TavernConfig, storyKey: string): void {
   } else if (config.activeCardId) {
     const card = storage.getCard(config.activeCardId);
     const greetingIdx = config.activeGreetingIndices?.[storyKey] ?? 0;
-    const activeLorebooks = (config.activeLorebookIds ?? [])
-      .map((id) => storage.getLorebook(id))
-      .filter((b): b is Lorebook => b !== null);
+    const activeLorebooks = storage.getMountedExternalLorebooks({ config, card, storyKey });
     session.statData = card
       ? initCardMvuIfEmpty(card, config.userName || 'User', greetingIdx, activeLorebooks)
       : {};
@@ -1239,9 +1233,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
         activeOpening.includes('<%') &&
         loadedEjsEngine?.isEjsSandboxReady()
       ) {
-        const activeLorebooks = (config.activeLorebookIds ?? [])
-          .map((id) => storage.getLorebook(id))
-          .filter((b): b is Lorebook => b !== null);
+        const activeLorebooks = storage.getMountedExternalLorebooks({ config, card: c, storyKey });
         const booksForEjs = [
           ...(c.embeddedLorebook ? [c.embeddedLorebook] : []),
           ...activeLorebooks,
@@ -1979,9 +1971,8 @@ server.registerTool(
     await ensureHeavySubsystems();
     const config = storage.getConfig();
     const card = config.activeCardId ? storage.getCard(config.activeCardId) : null;
-    const books: Lorebook[] = config.activeLorebookIds
-      .map((id) => storage.getLorebook(id))
-      .filter((b): b is Lorebook => b !== null);
+    const activeStoryKey = getActiveStoryKey(config);
+    const books: Lorebook[] = storage.getMountedExternalLorebooks({ config, card, storyKey: activeStoryKey });
     if (card && resolvePeriodicAnalyzerConfig(config.periodicAnalyzer).enabled) {
       const chatAnalysisBook = storage.getChatAnalysisLorebook(getActiveStoryKey(config));
       if (chatAnalysisBook) books.push(chatAnalysisBook);

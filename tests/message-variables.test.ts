@@ -409,4 +409,31 @@ describe('floor and swipe variables', () => {
     expect(frame.getVariables().stat_data.hp).toBe(20);
     expect(writes()).toEqual([]);
   });
+
+  it('allows non-active assistant floors to persist helper extra keys via Mvu.replaceMvuData without mutating active STAT', () => {
+    const chat = [
+      { mes: 'Opening', variables: [{ stat_data: { hp: 5 } }] },
+      { mes: 'User 1', is_user: true },
+      { mes: 'Reply 1', variables: [{ stat_data: { hp: 10 } }] },
+      { mes: 'User 2', is_user: true },
+      { mes: 'Reply 2', variables: [{ stat_data: { hp: 20 } }] },
+    ];
+    const { frame, message, writes } = runFrame({
+      helperRuntime: true,
+      statData: { hp: 20 },
+      storyTurns: [
+        { index: 1, turnId: 'turn-1', narrative: 'Reply 1', statData: { hp: 10 } },
+        { index: 2, turnId: 'turn-2', narrative: 'Reply 2', statData: { hp: 20 } },
+      ],
+    }, chat);
+
+    const updated = frame.Mvu.replaceMvuData(
+      { stat_data: { hp: 10 }, tw_old_names: { telegram: 'polished' } },
+      { type: 'message', message_id: 2 },
+    );
+    expect(updated.tw_old_names).toEqual({ telegram: 'polished' });
+    expect(message(2).tw_old_names).toEqual({ telegram: 'polished' });
+    expect(frame.getVariables().stat_data.hp).toBe(20);
+    expect(writes()).toEqual([]);
+  });
 });

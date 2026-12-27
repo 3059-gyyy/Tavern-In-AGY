@@ -896,9 +896,7 @@ export async function runManualTableDbUpdate(
  */
 function getPlannerLorebooks(storage: TavernStorage, card: CharacterCard, storyKey: string): Lorebook[] {
   const config = storage.getConfig();
-  const external = config.activeLorebookIds
-    .map((id) => storage.getLorebook(id))
-    .filter((b): b is Lorebook => b !== null);
+  const external = storage.getMountedExternalLorebooks({ config, card, storyKey });
   const chatLorebook = resolvePeriodicAnalyzerConfig(config.periodicAnalyzer).enabled
     ? storage.getChatAnalysisLorebook(storyKey)
     : null;

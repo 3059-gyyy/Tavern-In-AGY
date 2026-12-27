@@ -4686,9 +4686,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       if (option?.type === 'message' && next && typeof next === 'object') {
         const { row, rows, fromHost } = resolveMessage(option.message_id);
         const active = rows.findLast(r => !r.is_user && !r.is_system);
-        const isOpeningRow = Boolean(row && row === rows[0] && !row.is_user && !row.is_system);
+        const isAssistantRow = Boolean(row && !row.is_user && !row.is_system);
         const hasExtraKeys = Object.keys(next).some(k => !reservedKey(k) && !wrapperKeys.has(k));
-        if (isOpeningRow && row !== active && hasExtraKeys) {
+        if (isAssistantRow && row !== active && hasExtraKeys) {
           if (option.swipe_id !== undefined && option.swipe_id !== 'current' && option.swipe_id !== (row.swipe_id ?? 0)) {
             throw new Error('Only the current swipe can update MVU variables');
           }
