@@ -36,8 +36,9 @@ const actions: SettingsActions = {
   appRef: { current: null }, setData: vi.fn(), callTool: vi.fn(), setStatusMsg: vi.fn(),
 };
 
-function renderMemory(memorySubTab: MemoryTab) {
+function renderMemory(memorySubTab: MemoryTab, memoryPlugin?: BootstrapData['config']['memoryPlugin']) {
   const data = bootstrap();
+  if (memoryPlugin) data.config.memoryPlugin = memoryPlugin;
   return renderToStaticMarkup(createElement(function Panel() {
     const drafts = useSettingsDrafts(data);
     return createElement(MemoryPanel, {
@@ -48,6 +49,20 @@ function renderMemory(memorySubTab: MemoryTab) {
 }
 
 describe('memory settings', () => {
+  it('keeps the window and reader controls when the preset provides the summary', () => {
+    const standard = renderMemory('window');
+    const preset = renderMemory('window', {
+      enabled: true, recentFullFloors: 8, usePresetSummary: true, summaryLengthHint: 300, customPrompt: 'draft',
+    });
+    expect(preset).toContain('沿用预设小总结');
+    for (const title of ['小总结目标字数', '自定义摘要提示词']) {
+      expect(standard).toContain(title);
+      expect(preset).not.toContain(title);
+    }
+    expect(preset).toContain('完整正文保留楼层数');
+    expect(preset).toContain('正文阅读器内显示方式');
+  });
+
   it('renders a single shared executor and analyzer before the first sheet, only in the database view', () => {
     const html = renderMemory('table_db');
     const overview = html.indexOf('结构化记忆数据库（shujuku 模板兼容）');

@@ -34,7 +34,7 @@ export function SummarySettings({ memCfg, turns, drafts, actions }: SummarySetti
           <div>
             <strong>🧠 滑动窗口与逐楼小总结（第一层记忆）</strong>
             <div className="muted" style={{ marginTop: 2 }}>
-              发送上下文时仅最新 {memCfg.recentFullFloors} 楼喂完整正文，更早楼层每轮一行小总结。写手每轮在正文末尾附带小总结；结构化数据库是独立的第二层，不替代这一层。
+              重建上下文时，最近 {memCfg.recentFullFloors} 楼保留完整正文，更早的对话每轮用一条小总结代替。第二层结构化数据库可独立开启。
             </div>
           </div>
           <label className="st-switch" title="滑动窗口记忆开关">
@@ -117,7 +117,30 @@ export function SummarySettings({ memCfg, turns, drafts, actions }: SummarySetti
           ))}
         </div>
 
-        <div className="row" style={{ alignItems: 'center', marginBottom: 8, paddingTop: 8, borderTop: '1px solid var(--border)' }}>
+        <div className="row" style={{ paddingTop: 8, borderTop: '1px solid var(--border)' }}>
+          <div style={{ overflowWrap: 'anywhere' }}>
+            <strong>沿用预设小总结</strong>
+            <div className="muted">
+              {memCfg.usePresetSummary ? (
+                <>
+                  直接读取 <code>&lt;memory_summary&gt;</code>、<code>&lt;wave_summary&gt;</code> 或独立的 <code>&lt;summary&gt;</code>。
+                  缺少小总结时，超出窗口的楼层改用自动摘录。
+                </>
+              ) : '如果预设已要求输出小总结，开启此项可避免写手重复总结。'}
+            </div>
+          </div>
+          <label className="st-switch" title="沿用预设小总结">
+            <input
+              type="checkbox"
+              aria-label="沿用预设小总结"
+              checked={Boolean(memCfg.usePresetSummary)}
+              onChange={(e) => void patchMemory({ usePresetSummary: e.currentTarget.checked })}
+            />
+            <span className="st-slider" />
+          </label>
+        </div>
+
+        {!memCfg.usePresetSummary && <div className="row" style={{ alignItems: 'center', marginBottom: 8, paddingTop: 8, borderTop: '1px solid var(--border)' }}>
           <div>
             <strong>小总结目标字数</strong>
             <div className="muted">提示词中建议模型每轮总结的字数（默认 200 字）</div>
@@ -158,12 +181,12 @@ export function SummarySettings({ memCfg, turns, drafts, actions }: SummarySetti
               }}
             />
           </div>
-        </div>
+        </div>}
 
         <div className="row" style={{ alignItems: 'center', paddingTop: 8, borderTop: '1px solid var(--border)' }}>
           <div>
             <strong>正文阅读器内显示方式</strong>
-            <div className="muted">控制每楼末尾 <code>&lt;memory_summary&gt;</code> 在正文区的展示</div>
+            <div className="muted">只控制楼末的记忆摘要条。预设写入正文的摘要仍可能显示。</div>
           </div>
           <div className="row-actions" style={{ gap: 6 }}>
             <button
@@ -176,12 +199,12 @@ export function SummarySettings({ memCfg, turns, drafts, actions }: SummarySetti
               className={`btn btn-xs ${memCfg.summaryDisplayMode === 'hide' ? 'btn-primary' : ''}`}
               onClick={() => patchMemory({ summaryDisplayMode: 'hide' })}
             >
-              正文内隐藏
+              隐藏摘要条
             </button>
           </div>
         </div>
 
-        <div style={{ marginTop: 10, paddingTop: 10, borderTop: '1px solid var(--border)' }}>
+        {!memCfg.usePresetSummary && <div style={{ marginTop: 10, paddingTop: 10, borderTop: '1px solid var(--border)' }}>
           <div className="row" style={{ alignItems: 'center', marginBottom: 4 }}>
             <strong>自定义摘要提示词（可选）</strong>
             <button
@@ -203,7 +226,7 @@ export function SummarySettings({ memCfg, turns, drafts, actions }: SummarySetti
             value={memoryPromptDraft}
             onChange={(e) => setMemoryPromptDraft(e.target.value)}
           />
-        </div>
+        </div>}
       </div>
 
       <div className="card-box">
