@@ -184,7 +184,13 @@ export function AppView() {
     }));
   }, []);
   const [statusMsg, setStatusMsg] = useState<string>('正在连接 TavernInAGY 本地引擎...');
-  const fullscreenSettings = usePanelFullscreen(appRef, companionMode, setStatusMsg);
+  const fullscreenSettings = usePanelFullscreen(
+    appRef,
+    companionMode,
+    setStatusMsg,
+    data?.config.panelFullscreenShortcut,
+    (panelFullscreenShortcut) => callTool('story_app_update_config', { panelFullscreenShortcut }),
+  );
   const [helperNotice, setHelperNotice] = useState('');
   const noticeDialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
