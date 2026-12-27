@@ -823,6 +823,8 @@ export interface TavernConfig {
   proseLineHeight?: number;
   /** Panel width percentage. Older profiles store a pixel limit, with 0 for full width. */
   maxReadingWidth?: number | typeof READING_WIDTH_PERCENTAGES[number];
+  /** Windows panel fullscreen toggle shortcut (e.g. 'Alt+Shift+F', 'F9', or '' to disable) */
+  panelFullscreenShortcut?: string;
   /** Persistent toggle for ST display regex beautification */
   enableRegexBeautify?: boolean;
   /** Fallback handling ONLY for leftover custom XML tags not consumed by any preset/card regex */
@@ -1318,6 +1320,7 @@ export function createDefaultConfig(): TavernConfig {
     proseFontSize: 14,
     proseLineHeight: 1.7,
     maxReadingWidth: 0,
+    panelFullscreenShortcut: '',
     enableRegexBeautify: true,
     unknownTagMode: 'fold',
     authorsNote: '',

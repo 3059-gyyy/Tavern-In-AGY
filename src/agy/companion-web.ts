@@ -73,6 +73,7 @@ const RESTRICTED_CONFIG_KEYS = new Set<string>([
   'managedExtensions',
   'updateChannel',
   'autoCheckUpdates',
+  'panelFullscreenShortcut',
 ]);
 
 interface CompanionSecretRecord {
