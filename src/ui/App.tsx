@@ -23,6 +23,7 @@ import type {
 import { UserPersonas, type PersonaSnapshot } from './UserPersonas';
 import { CharacterCardLibrary } from './CharacterCardLibrary';
 import { ImBridgeSettings, type ImBridgeStatusSummary } from './ImBridgeSettings';
+import { usePanelFullscreen } from './PanelFullscreen';
 import { CompanionWebSettings } from './CompanionWebSettings';
 import { CompanionMobileHeader, CompanionMobileToast } from './CompanionMobileChrome';
 import {
@@ -1056,6 +1057,7 @@ export function AppView() {
     }));
   }, []);
   const [statusMsg, setStatusMsg] = useState<string>('正在连接 TavernInAGY 本地引擎...');
+  const fullscreenSettings = usePanelFullscreen(appRef, companionMode, setStatusMsg);
   const [helperNotice, setHelperNotice] = useState('');
   const noticeDialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
@@ -8630,6 +8632,7 @@ export function AppView() {
 
               {stateSubTab === 'appearance' && (
                 <>
+              {fullscreenSettings}
               <div className="card-box">
                 <div className="row">
                   <strong>外观与页面尺寸</strong>
