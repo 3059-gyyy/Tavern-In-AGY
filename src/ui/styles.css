@@ -178,6 +178,11 @@ body {
   max-width: none !important;
 }
 
+#onb-desk #send_form .composer-toolbar,
+#onb-desk #send_form #qr--bar {
+  display: none !important;
+}
+
 .user-bubble {
   padding: 8px 12px;
   background: var(--ink-player-bg, rgba(184, 163, 131, 0.08));
