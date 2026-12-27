@@ -675,71 +675,65 @@ function extractHtmlTitle(html: string): string | undefined {
   return undefined;
 }
 
+const VOID_TAGS = new Set('area base br col embed hr img input link meta param source track wbr'.split(' '));
+const WIDGET_CONTAINER = /^(?:div|section|aside|article|table|nav|header|footer|blockquote|details|svg|form|main|p|ul|ol|pre|figure|textarea)$/;
+
+// 只记录原文边界。按空行拆完再拼会改变脚本模板字符串、pre 和 textarea 的内容。
+function scanWidgetMarkup(html: string, findProse = false) {
+  const tags = /<!--|<(\/?)([a-z][\w:-]*)(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>/gi;
+  const stack: string[] = [];
+  let styled = false;
+  let visible = false;
+  let boundary = -1;
+  let match: RegExpExecArray | null;
+  while ((match = tags.exec(html))) {
+    if (match[0] === '<!--') {
+      const end = html.indexOf('-->', tags.lastIndex);
+      if (end < 0) return { open: true, boundary: -1 };
+      tags.lastIndex = end + 3;
+      continue;
+    }
+    const tag = match[2].toLowerCase();
+    if (match[1]) {
+      const index = stack.lastIndexOf(tag);
+      if (index < 0) continue;
+      stack.length = index;
+    } else if (tag === 'script' || tag === 'style' || tag === 'textarea' || tag === 'title') {
+      // 原始文本中的 HTML 字符串不参与嵌套判断。后置脚本仍需与它操作的 DOM 共用 iframe。
+      if (tag === 'style' && boundary >= 0) break;
+      if (tag === 'script') boundary = -1;
+      if (tag === 'style') styled = true;
+      if (tag === 'textarea') visible = true;
+      const close = new RegExp('</' + tag + '\\s*>', 'ig');
+      close.lastIndex = tags.lastIndex;
+      if (!close.exec(html)) return { open: true, boundary: -1 };
+      tags.lastIndex = close.lastIndex;
+    } else if (!VOID_TAGS.has(tag) && !match[0].endsWith('/>')) {
+      if (WIDGET_CONTAINER.test(tag)) visible = true;
+      if (STANDARD_HTML_TAGS.has(tag) || tag.includes('-')) stack.push(tag);
+      continue;
+    }
+    if (findProse && styled && visible && !stack.length && boundary < 0) {
+      const gap = /[ \t]*\r?\n[ \t]*\r?\n\s*(?=[^\s<])/y;
+      gap.lastIndex = tags.lastIndex;
+      if (gap.test(html)) boundary = tags.lastIndex;
+    }
+  }
+  return { open: stack.length > 0, boundary };
+}
+
 function hasUnclosedContainerTag(fragment: string): boolean {
-  for (const tag of ['script', 'style']) {
-    const opens = (fragment.match(new RegExp(`<${tag}\\b[^>]*>`, 'gi')) ?? []).length;
-    const closes = (fragment.match(new RegExp(`<\\/${tag}\\s*>`, 'gi')) ?? []).length;
-    if (opens > closes) return true;
-  }
-  // Ignore HTML-like strings inside closed <script>/<style> blocks when checking container balance.
-  const withoutRawBlocks = fragment
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, '')
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, '');
-  const tags = [
-    'div',
-    'section',
-    'article',
-    'aside',
-    'blockquote',
-    'table',
-    'details',
-    'svg',
-    'form',
-    'ul',
-    'ol',
-    'nav',
-    'header',
-    'footer',
-    'main',
-  ];
-  for (const tag of tags) {
-    const opens = (withoutRawBlocks.match(new RegExp(`<${tag}\\b[^>]*>`, 'gi')) ?? []).length;
-    const closes = (withoutRawBlocks.match(new RegExp(`<\\/${tag}\\s*>`, 'gi')) ?? []).length;
-    if (opens > closes) return true;
-  }
-  return false;
+  return scanWidgetMarkup(fragment).open;
 }
 
 function splitTrailingProseFromWidget(htmlPart: string): { widgetHtml: string; trailing: string } {
-  if (/(?:<!doctype\s+html|<html\b)/i.test(htmlPart)) {
+  if (!/<style\b/i.test(htmlPart) || /(?:<!doctype\s+html|<html\b)/i.test(htmlPart)) {
     return { widgetHtml: htmlPart, trailing: '' };
   }
-  const rawParas = htmlPart.split(/\n{2,}/);
-  const merged: string[] = [];
-  for (const p of rawParas) {
-    const trimmed = p.trim();
-    if (!trimmed) continue;
-    if (merged.length > 0 && hasUnclosedContainerTag(merged[merged.length - 1])) {
-      merged[merged.length - 1] += `\n\n${trimmed}`;
-    } else {
-      merged.push(trimmed);
-    }
-  }
-  const blockTagRe = /<(?:!doctype|html|style|script|div|section|aside|article|table|nav|header|footer|blockquote|details|svg|hr)\b/i;
-  const visibleContainerRe = /<(?:div|section|aside|article|table|nav|header|footer|blockquote|details|svg|form|main|p|ul|ol)\b/i;
-  for (let i = 1; i < merged.length; i += 1) {
-    const block = merged[i];
-    if (!block.startsWith('<') && !blockTagRe.test(block)) {
-      const prefix = merged.slice(0, i).join('\n\n');
-      if (visibleContainerRe.test(prefix) && !hasUnclosedContainerTag(prefix)) {
-        return {
-          widgetHtml: prefix,
-          trailing: merged.slice(i).join('\n\n'),
-        };
-      }
-    }
-  }
-  return { widgetHtml: htmlPart, trailing: '' };
+  const { boundary } = scanWidgetMarkup(htmlPart, true);
+  return boundary < 0
+    ? { widgetHtml: htmlPart, trailing: '' }
+    : { widgetHtml: htmlPart.slice(0, boundary), trailing: htmlPart.slice(boundary).trimStart() };
 }
 
 function looksLikeHtmlFenceBody(body: string): boolean {
@@ -944,30 +938,18 @@ function pushInlineHtmlOrText(segments: FloorSegment[], para: string): void {
 }
 
 function pushTextOrHtml(segments: FloorSegment[], chunk: string): void {
-  if (needsSandboxWidget(chunk)) {
+  while (needsSandboxWidget(chunk)) {
     // Preserve leading plain prose before the first styled/interactive HTML block so prose stays Warm Ink Serif
     const firstHtmlTag = chunk.search(/<(?:!doctype|html|style|script|div|section|aside|article|table|nav|header|footer|blockquote)\b/i);
     if (firstHtmlTag > 0) {
       const leading = chunk.slice(0, firstHtmlTag).trim();
-      const htmlPart = chunk.slice(firstHtmlTag).trim();
-      if (leading) {
-        pushTextOrHtml(segments, leading);
-      }
-      if (htmlPart) {
-        const { widgetHtml, trailing } = splitTrailingProseFromWidget(htmlPart);
-        segments.push({ kind: 'widget', html: widgetHtml, title: extractHtmlTitle(widgetHtml) });
-        if (trailing) {
-          pushTextOrHtml(segments, trailing);
-        }
-      }
-      return;
+      if (leading) pushTextOrHtml(segments, leading);
+      chunk = chunk.slice(firstHtmlTag).trim();
     }
     const { widgetHtml, trailing } = splitTrailingProseFromWidget(chunk);
     segments.push({ kind: 'widget', html: widgetHtml, title: extractHtmlTitle(widgetHtml) });
-    if (trailing) {
-      pushTextOrHtml(segments, trailing);
-    }
-    return;
+    if (!trailing) return;
+    chunk = trailing;
   }
   // If chunk contains inline lightweight HTML wrapper tags like <div style=...>, <table>, or inline
   // styled beautifier tags (<span style=...>, <img src=...>, <font color=...>), split on blank lines

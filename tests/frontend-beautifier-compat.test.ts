@@ -256,6 +256,34 @@ describe('Frontend & beautifier rendering compatibility fixes', () => {
     expect(segs[4].kind === 'text' && segs[4].content).toBe('结尾正文。');
   });
 
+  it.each(['p', 'pre', 'textarea', 'figure', 'span'])('keeps blank lines inside a styled %s intact', tag => {
+    const widget = '<style>' + '.box{color:red}'.repeat(180) + '</style><div>Title</div>' +
+      '<' + tag + '>first\n\n    second</' + tag + '>';
+    expect(splitFloorSegments(widget + '\n\nafter')).toEqual([
+      { kind: 'widget', html: widget }, { kind: 'text', content: 'after' },
+    ]);
+  });
+
+  it('slices styled widgets at CRLF whitespace without rewriting scripts, comments or CSS', () => {
+    const widget = [
+      '<style>.x::after { content: "<div>"; }\n\n   .y { color:red }</style>',
+      '<div title="a > b">box</div><!-- <section> -->',
+      '<script>const text = `<div>\n\n    keep indent`;</script>',
+    ].join('\r\n');
+    expect(splitFloorSegments(widget + '\r\n \t\r\n正文')).toEqual([
+      { kind: 'widget', html: widget }, { kind: 'text', content: '正文' },
+    ]);
+  });
+
+  it('keeps a script with its DOM when top-level text precedes it', () => {
+    const widget = '<style>.box{color:red}</style><div>box</div>\n\ncaption\n\n<script>init()</script>';
+    expect(splitFloorSegments(widget + '\n\nafter')).toEqual([
+      { kind: 'widget', html: widget }, { kind: 'text', content: 'after' },
+    ]);
+    const interactive = '<div onclick="toggle()">box</div>\n\ncaption';
+    expect(splitFloorSegments(interactive)).toEqual([{ kind: 'widget', html: interactive }]);
+  });
+
   it('does not split blank lines inside an open HTML container or inside a full HTML document', () => {
     const bigCss = `.card{color:#fff;${'margin:2px;'.repeat(240)}}`;
     const openDivWithBlank = [
