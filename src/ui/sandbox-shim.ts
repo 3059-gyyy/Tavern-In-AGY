@@ -717,7 +717,7 @@ export function sanitizeHelperScriptForInlineStage(content: string, resolver = '
       if (match.index < cursor) continue;
       const token = match[0].trimStart();
       if (token.length === 1) {
-        depth += '([{'.includes(token) ? 1 : -1;
+        depth = '([{'.includes(token) ? depth + 1 : Math.max(0, depth - 1);
         continue;
       }
       // Resolve literal imports of bundled modules, including inside async functions.
@@ -735,9 +735,18 @@ export function sanitizeHelperScriptForInlineStage(content: string, resolver = '
           }
         }
       }
-      if (depth !== 0) continue;
       const index = match.index + match[0].length - token.length;
       const isImport = code.startsWith('import', index);
+      if (depth !== 0) {
+        if (!isImport) continue;
+        // Static ES `import ... from '...'` can only exist at statement boundaries; allow rewriting
+        // even if stripLiteral mis-tracked bracket depth on an earlier regex/template literal.
+        const before = code.slice(0, index);
+        const trimmedBefore = before.trimEnd();
+        const prevChar = trimmedBefore.slice(-1);
+        const hasLineBreak = /[\r\n]/.test(before.slice(trimmedBefore.length));
+        if (prevChar && prevChar !== ';' && prevChar !== '}' && !hasLineBreak) continue;
+      }
       const pattern = isImport ? staticImport : exportPrefix;
       pattern.lastIndex = index;
       const statement = pattern.exec(code);

@@ -4,7 +4,7 @@ import { describe, it, expect } from 'vitest';
 import { z as zod4 } from 'zod4';
 import { readableMvuData } from '../src/core/mvu-data.js';
 import { applyMvuUpdates, extractInitVarFromLorebooks, extractInitVarFromText, getByDotPath, setByDotPath, unsetByDotPath } from '../src/core/mvu-engine.js';
-import { buildProseBeautifierSrcDoc, buildSandboxedSrcDoc, isProseBeautifierScript } from '../src/ui/sandbox-shim.js';
+import { buildHelperScriptsStageHtml, buildProseBeautifierSrcDoc, buildSandboxedSrcDoc, isProseBeautifierScript } from '../src/ui/sandbox-shim.js';
 import { renderEjsTemplate } from '../src/core/ejs-engine.js';
 import { evaluateMacros } from '../src/core/macro-engine.js';
 import { parseCharacterCardJson, parseCharacterCardPng } from '../src/core/card-parser.js';
@@ -467,5 +467,17 @@ describe('Synthetic MVU + EJS + Extension Card Integration', () => {
     expect(helperHtml).toContain("type: 'tavern:alert'");
     expect(helperHtml).toContain('window.parent.requestAnimationFrame.bind(window.parent)');
     expect(helperHtml).toContain('installSafeStorageFallback');
+  });
+
+  it('rewrites minified static imports even after regex literals that drift stripLiteral bracket depth', () => {
+    const minifiedScript =
+      'var 填=(文,字段2)=>文.replace(/\\{([^}]+)\\}/gu,(_,k)=>字段2[k]);' +
+      'import{registerMvuSchema}from"https://testingcf.jsdelivr.net/gh/StageDog/tavern_resource/dist/util/mvu_zod.js";' +
+      'console.log(typeof registerMvuSchema);';
+    const stageHtml = buildHelperScriptsStageHtml([
+      { id: 'old-names-main', name: '旧名之下 主脚本', content: minifiedScript, enabled: true },
+    ]);
+    expect(stageHtml).not.toContain('import{registerMvuSchema}');
+    expect(stageHtml).toContain('__tavernImport("mvu_zod", "registerMvuSchema")');
   });
 });
