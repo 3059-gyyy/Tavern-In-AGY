@@ -1,0 +1,151 @@
+import React, { type Dispatch, type RefObject, type SetStateAction } from 'react';
+import type { TavernHelperScriptButton } from '../../core/types';
+import type { MvuZodRuntimeHandle } from '../MvuZodRuntimeHost';
+import type { CardFrontendPayload } from '../TavernFrontendHost';
+import { ReaderToolbar, type ToolbarProps } from './ReaderToolbar';
+import type { ReaderControls } from './reader-controls';
+
+interface ReaderComposerProps {
+  controls: ReaderControls;
+  readOnly: boolean;
+  companionMode: boolean;
+  mobileToolsOpen: boolean;
+  setMobileToolsOpen: Dispatch<SetStateAction<boolean>>;
+  draft: {
+    composerRef: RefObject<HTMLTextAreaElement | null>;
+    composerTextRef: RefObject<string>;
+    composerText: string;
+    setComposerText: (value: string) => void;
+    sendTextToChat: (text: string) => void;
+  };
+  shortcuts: {
+    hostMountEnabled: boolean;
+    extMenuOpen: boolean;
+    extMenuHasItems: boolean;
+    setExtMenuOpen: Dispatch<SetStateAction<boolean>>;
+    helperScripts?: CardFrontendPayload['helperScripts'];
+    buttonOverrides: ReadonlyMap<string, TavernHelperScriptButton[]>;
+    runtimeReady: boolean;
+    sendingRef: RefObject<boolean>;
+    runtimeRef: RefObject<MvuZodRuntimeHandle | null>;
+  };
+  generationReceipt?: { status?: number; time: string; excerpt: string };
+  toolbar: ToolbarProps;
+  onRestore: () => void;
+}
+
+export function ReaderComposer({
+  controls, readOnly, companionMode, mobileToolsOpen, setMobileToolsOpen, draft, shortcuts,
+  generationReceipt, toolbar, onRestore,
+}: ReaderComposerProps) {
+  const { canMessage, waiting } = controls;
+  const { composerRef, composerTextRef, composerText, setComposerText, sendTextToChat } = draft;
+  const {
+    hostMountEnabled, extMenuOpen, extMenuHasItems, setExtMenuOpen, helperScripts, buttonOverrides,
+    runtimeReady, sendingRef, runtimeRef,
+  } = shortcuts;
+
+  function sendDraft() {
+    // 卡片脚本能通过 #send_textarea 写入后立刻点击 #send_but，React 此时可能尚未更新。
+    setMobileToolsOpen(false);
+    sendTextToChat(composerRef.current?.value ?? composerTextRef.current);
+  }
+
+  return (
+    <div id="send_form" className={companionMode
+      ? `composer-dock${mobileToolsOpen ? ' cm-tools-open' : ''}`
+      : 'composer-dock desktop-composer'}>
+      <div id="qr--bar" className="script-shortcuts">
+        {hostMountEnabled && (
+          <button
+            type="button"
+            id="extensionsMenuButton"
+            className="btn btn-xs"
+            title="打开宿主扩展菜单 (#extensionsMenu)"
+            aria-expanded={extMenuOpen}
+            hidden={!extMenuHasItems}
+            style={extMenuHasItems ? undefined : { display: 'none' }}
+            onClick={() => setExtMenuOpen((v) => !v)}
+          >
+            🧩 扩展菜单
+          </button>
+        )}
+        {helperScripts?.flatMap(script => {
+          if (!script.enabled || script.button?.enabled === false || !script.id) return [];
+          const id = script.id;
+          return (buttonOverrides.get(id) ?? script.button?.buttons ?? []).filter(button => button.visible).map((button, index) => (
+            <button key={JSON.stringify([id, button.name, index])} className="btn btn-xs" title={script.name}
+              disabled={!runtimeReady || waiting || sendingRef.current}
+              onClick={() => {
+                if (!runtimeReady || waiting || sendingRef.current) return;
+                runtimeRef.current?.clickButton(id, button.name);
+              }}>
+              {button.name}
+            </button>
+          ));
+        })}
+      </div>
+      {controls.showRestore && (
+        <div style={{ marginBottom: 4 }}>
+          <button className="btn btn-xs" onClick={onRestore}>← 恢复原回复</button>
+        </div>
+      )}
+      {generationReceipt && (
+        <details className="muted">
+          <summary>最近一次副模型返回 · {generationReceipt.status ? `HTTP ${generationReceipt.status}` : '转发工具未返回'} · {generationReceipt.time}</summary>
+          <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{generationReceipt.excerpt || '没有可显示的模型回复正文。'}</div>
+        </details>
+      )}
+      <div className="composer-row">
+        {companionMode && (
+          <button
+            type="button"
+            className={`cm-tools-toggle ${mobileToolsOpen ? 'is-open' : ''}`}
+            onClick={() => setMobileToolsOpen((v) => !v)}
+            title={mobileToolsOpen ? '收起工具栏' : '展开存档 / 重Roll / 模式工具栏'}
+            aria-label={mobileToolsOpen ? '收起工具栏' : '展开工具栏'}
+            aria-expanded={mobileToolsOpen}
+          >
+            {mobileToolsOpen ? '✕' : '⚙'}
+          </button>
+        )}
+        <textarea
+          id="send_textarea"
+          ref={composerRef}
+          className="composer-input"
+          rows={1}
+          placeholder={
+            canMessage
+              ? companionMode ? '输入对话或行动...' : '输入对话或行动…'
+              : readOnly
+                ? '只读预览中，重开面板并点「载入酒馆」即可编辑'
+                : '请从已有对话打开酒馆侧栏以发送消息'
+          }
+          value={composerText}
+          disabled={controls.blockDraft}
+          onChange={(e) => {
+            composerTextRef.current = e.target.value;
+            setComposerText(e.target.value);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              if (controls.blockEnter) return;
+              sendDraft();
+            }
+          }}
+        />
+        <button
+          id="send_but"
+          className="btn btn-primary composer-send"
+          disabled={controls.blockSend}
+          style={companionMode ? { opacity: composerText.trim() ? 1 : 0.65 } : undefined}
+          onClick={sendDraft}
+        >
+          发送
+        </button>
+      </div>
+      <ReaderToolbar {...toolbar} companionMode={companionMode} controls={controls} onRestore={onRestore} />
+    </div>
+  );
+}

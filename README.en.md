@@ -224,8 +224,10 @@ node ~/.gemini/config/plugins/tavern-in-agy/scripts/uninstall.mjs
 
 ## 🧪 Development & Testing
 
+For AI-assisted changes, have your coding assistant read the [contributor guide](./AGENTS.md) first. It maps features to entry points, state ownership and regression tests.
+
 ```bash
-npm run typecheck   # Strict TypeScript check
+npm run typecheck   # Type-check the backend and sidebar
 npm test            # Run full Vitest suite
 npm run build       # Build backend TypeScript + single-file UI bundle
 npm run install:plugin
@@ -234,7 +236,8 @@ npm run install:plugin
 Additional documentation (currently in Chinese):
 - [Install / Update / Uninstall Guide (with Agent prompt)](./docs/INSTALL_AGENT.md)
 - [Development Guide](./DEVELOPMENT.md)
-- [Architecture Design](./docs/DESIGN.md)
+- [Architecture and extension points](./ARCHITECTURE.md)
+- [Original design](./docs/DESIGN.md)
 - [Progress Snapshot](./PROGRESS.md)
 
 ---

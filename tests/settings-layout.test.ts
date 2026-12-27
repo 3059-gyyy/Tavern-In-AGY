@@ -1,67 +1,123 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { describe, expect, it, vi } from 'vitest';
+import { createDefaultConfig, createDefaultState, resolvePlotPlannerConfig, resolveTableDatabaseConfig } from '../src/core/types';
+import { buildDefaultTableSheets } from '../src/core/table-db-defaults';
+import type { AppClient, BootstrapData } from '../src/ui/app-model';
+import { MemoryPanel, type MemoryTab } from '../src/ui/settings/MemoryPanel';
+import { SettingsTabs } from '../src/ui/settings/SettingsTabs';
+import { AppearanceSettings } from '../src/ui/settings/AppearanceSettings';
+import { RuntimeSettings } from '../src/ui/settings/RuntimeSettings';
+import { createMemoryActions } from '../src/ui/settings/memory-actions';
+import { useSettingsDrafts, type SettingsActions } from '../src/ui/settings/useSettingsDrafts';
 
 const root = path.resolve(__dirname, '..');
 const appSrc = fs.readFileSync(path.join(root, 'src', 'ui', 'App.tsx'), 'utf8');
 const tableDbSrc = fs.readFileSync(path.join(root, 'src', 'ui', 'TableDatabaseSettings.tsx'), 'utf8');
 
-describe('settings layout: analyzer merged into 记忆 → 结构化数据库', () => {
-  it('renders PeriodicAnalyzerSettings only from the table_db branch of the memory tab', () => {
-    // One JSX usage in the whole file: the node defined inside the memory tab IIFE.
-    const usages = appSrc.match(/<PeriodicAnalyzerSettings\b/g) ?? [];
-    expect(usages).toHaveLength(1);
-    const defIdx = appSrc.indexOf('<PeriodicAnalyzerSettings');
-    const memoryTabIdx = appSrc.indexOf("tab === 'memory' && (() => {");
-    const stateTabIdx = appSrc.indexOf("tab === 'state' && (");
-    expect(memoryTabIdx).toBeGreaterThan(-1);
-    expect(defIdx).toBeGreaterThan(memoryTabIdx);
-    expect(defIdx).toBeLessThan(stateTabIdx);
-    // Handed to TableDatabaseSettings only for the table_db sub-tab, via the afterOverview slot.
-    expect(appSrc).toContain("afterOverview={memorySubTab === 'table_db' ? analyzerSettingsNode : undefined}");
+function bootstrap(): BootstrapData {
+  return {
+    config: createDefaultConfig(),
+    cards: [], presets: [], lorebooks: [], latestOptions: [], storyTurns: [],
+    sessionState: createDefaultState(), dataDir: '',
+    tableDbStatus: {
+      config: resolveTableDatabaseConfig(), plotPlanner: resolvePlotPlannerConfig(),
+      sharedExecutor: 'subagent', sharedSubagentModel: 'flash', sharedExternalApi: { url: '', model: '' },
+      plotPlannerEffectivelyActive: false, directorMode: true, hasExternalApiKey: false, storyKey: 'test',
+      templateName: 'Test', effectiveBoundaryOrdinal: 0, hasDataRows: false, sheets: buildDefaultTableSheets(),
+      lastProcessedOrdinalBySheet: {}, lockedRowsBySheet: {}, snapshotOrdinals: [], logs: [], pendingTableDbJobs: 0,
+    },
+  };
+}
+
+const actions: SettingsActions = {
+  appRef: { current: null }, setData: vi.fn(), callTool: vi.fn(), setStatusMsg: vi.fn(),
+};
+
+function renderMemory(memorySubTab: MemoryTab) {
+  const data = bootstrap();
+  return renderToStaticMarkup(createElement(function Panel() {
+    const drafts = useSettingsDrafts(data);
+    return createElement(MemoryPanel, {
+      data, memorySubTab, drafts: drafts.memory, setMemorySubTab: vi.fn(),
+      actions, pendingSend: false, updateFlowLocked: false,
+    });
+  }));
+}
+
+describe('memory settings', () => {
+  it('renders a single shared executor and analyzer before the first sheet, only in the database view', () => {
+    const html = renderMemory('table_db');
+    const overview = html.indexOf('结构化记忆数据库（shujuku 模板兼容）');
+    const executor = html.indexOf('子智能体档位');
+    const analyzer = html.indexOf('周期档案分析（兼容 RUBY v3 配置）');
+    const editor = html.indexOf(buildDefaultTableSheets()[0].name);
+    expect(overview).toBeGreaterThan(-1);
+    expect(executor).toBeGreaterThan(overview);
+    expect(analyzer).toBeGreaterThan(executor);
+    expect(editor).toBeGreaterThan(analyzer);
+    expect(html.match(/value="external_api"/g)).toHaveLength(1);
+    expect(html.match(/子智能体档位/g)).toHaveLength(1);
+    expect(html).toContain('value="flash_lite"');
+    expect(html.slice(analyzer, editor)).toContain('共享后台执行器');
+    for (const tab of ['window', 'plot_planner'] as const) {
+      expect(renderMemory(tab)).not.toContain('周期档案分析（兼容 RUBY v3 配置）');
+    }
   });
 
-  it('TableDatabaseSettings renders the merged card between the overview and the sheet editor', () => {
-    const afterIdx = tableDbSrc.indexOf('{afterOverview}');
-    expect(afterIdx).toBeGreaterThan(-1);
-    expect(afterIdx).toBeLessThan(tableDbSrc.indexOf('Multi-sheet tabs & interactive table editor'));
+  it('refreshes both statuses on entry and keeps the other status on a single table refresh', async () => {
+    const initial = bootstrap();
+    const tableDbStatus = { ...initial.tableDbStatus!, templateName: 'A' };
+    const analyzerStatus = { storyKey: 'original' };
+    const callServerTool = vi.fn().mockResolvedValueOnce({ structuredContent: { tableDbStatus, analyzerStatus } })
+      .mockResolvedValueOnce({ structuredContent: { tableDbStatus: { ...tableDbStatus, templateName: 'B' },
+        analyzerStatus: { storyKey: 'stale' } } });
+    let current: BootstrapData | null = initial;
+    const memory = createMemoryActions({
+      appRef: { current: { callServerTool } as unknown as AppClient },
+      setData: change => { current = typeof change === 'function' ? change(current) : change; },
+      setStatusMsg: vi.fn(),
+    }, false, false);
+    await memory.refreshTable(true);
+    expect(callServerTool.mock.calls[0][0]).toMatchObject({
+      name: 'story_app_call', arguments: { action: 'story_app_get_table_db_status' },
+    });
+    expect(current).toMatchObject({ tableDbStatus, analyzerStatus });
+    await memory.table.onRefresh();
+    expect(current).toMatchObject({ tableDbStatus: { templateName: 'B' }, analyzerStatus });
+    expect(current?.config).toBe(initial.config);
   });
 
-  it('fetches both table DB and analyzer status when the table_db tab is opened', () => {
-    const tableDbBtnIdx = appSrc.indexOf("setMemorySubTab('table_db')");
-    expect(tableDbBtnIdx).toBeGreaterThan(-1);
-    const after = appSrc.slice(tableDbBtnIdx, tableDbBtnIdx + 1400);
-    expect(after).toContain("story_app_get_table_db_status");
-    expect(after).toContain('analyzerStatus');
-  });
-});
-
-describe('settings layout: shared executor controls live in the database card', () => {
-  const analyzerSrc = fs.readFileSync(path.join(root, 'src', 'ui', 'PeriodicAnalyzerSettings.tsx'), 'utf8');
-
-  it('renders the executor / tier selection as executorSection of the database overview card', () => {
-    expect(appSrc).toContain("executorSection={memorySubTab === 'table_db' ? executorSettingsNode : undefined}");
-    expect(appSrc).toContain('<SharedExecutorSettings');
-    const execIdx = tableDbSrc.indexOf('{executorSection}');
-    const afterIdx = tableDbSrc.indexOf('{afterOverview}');
-    expect(execIdx).toBeGreaterThan(-1);
-    expect(execIdx).toBeLessThan(afterIdx);
-    // The executor slot belongs to the overview card, i.e. before the sheet editor / merged analyzer card.
-    expect(execIdx).toBeLessThan(tableDbSrc.indexOf('Multi-sheet tabs & interactive table editor'));
+  it.each([[true, false], [false, true]])('blocks manual fill and analysis during sending or updates (%s, %s)', async (sending, updating) => {
+    const callServerTool = vi.fn();
+    const setStatusMsg = vi.fn();
+    const memory = createMemoryActions({
+      appRef: { current: { callServerTool } as unknown as AppClient },
+      setData: vi.fn(), setStatusMsg,
+    }, sending, updating);
+    await memory.table.onRunFill();
+    await memory.analyzer.onRunTasks({});
+    expect(callServerTool).not.toHaveBeenCalled();
+    expect(setStatusMsg).toHaveBeenCalledTimes(2);
+    expect(setStatusMsg).toHaveBeenCalledWith(expect.stringContaining(sending ? '正在落笔' : '插件更新'));
   });
 
-  it('keeps the executor selects in SharedExecutorSettings and only a pointer in the analyzer card', () => {
-    const mainIdx = analyzerSrc.indexOf('export function PeriodicAnalyzerSettings(');
-    expect(mainIdx).toBeGreaterThan(-1);
-    const sharedSrc = analyzerSrc.slice(0, mainIdx);
-    const mainSrc = analyzerSrc.slice(mainIdx);
-    expect(sharedSrc).toContain('export function SharedExecutorSettings(');
-    expect(sharedSrc).toContain('value="external_api"');
-    expect(sharedSrc).toContain('flash_lite');
-    expect(mainSrc).not.toContain('分析执行器');
-    expect(mainSrc).not.toContain('子智能体档位');
-    expect(mainSrc).not.toContain("value={cfg.executor}");
-    expect(mainSrc).toContain('共享后台执行器');
+  it('forwards a queued analyzer trigger once and keeps the manual fallback when the host rejects it', async () => {
+    const callServerTool = vi.fn().mockResolvedValue({ structuredContent: {
+      result: { ok: true, mode: 'subagent', triggerPlaceholder: 'start-job' },
+    } });
+    const sendMessage = vi.fn().mockRejectedValue(new Error('unavailable'));
+    const setStatusMsg = vi.fn();
+    const memory = createMemoryActions({
+      appRef: { current: { callServerTool, sendMessage } as unknown as AppClient },
+      setData: vi.fn(), setStatusMsg,
+    }, false, false);
+    await memory.analyzer.onRunTasks({ runAll: true });
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    expect(sendMessage).toHaveBeenCalledWith({ role: 'user', content: [{ type: 'text', text: 'start-job' }] });
+    expect(setStatusMsg).toHaveBeenCalledWith(expect.stringContaining('请在主对话发送：start-job'));
   });
 });
 
@@ -119,57 +175,75 @@ describe('settings layout: executor rows and themed text inputs', () => {
       expect(checkboxes.length).toBeGreaterThan(0);
       expect(src.match(/<span className="st-slider" \/>/g)?.length ?? 0).toBe(checkboxes.length);
     }
-    // 记忆 → 滑动窗口与摘要: the old big toggle button was replaced by a st-switch in the card header.
-    expect(appSrc).not.toContain('窗口开关：已开启');
-    expect(appSrc).toContain('title="滑动窗口记忆开关"');
-    const windowIdx = appSrc.indexOf('🧠 滑动窗口与逐楼小总结（第一层记忆）');
-    expect(windowIdx).toBeGreaterThan(-1);
-    expect(appSrc.slice(windowIdx, windowIdx + 1200)).toContain('className="st-switch"');
+    const window = renderMemory('window');
+    expect(window).not.toContain('窗口开关：已开启');
+    expect(window).toContain('滑动窗口与逐楼小总结（第一层记忆）');
+    expect(window).toContain('<label class="st-switch" title="滑动窗口记忆开关">');
   });
 });
 
-describe('settings layout: 状态与设置 uses top sub-tabs like 记忆', () => {
-  it('defines the seven functional groups and switches on stateSubTab', () => {
-    expect(appSrc).toContain(
-      "const [stateSubTab, setStateSubTab] = useState<'overview' | 'appearance' | 'text' | 'runtime' | 'extensions' | 'connect' | 'about'>('overview')",
-    );
-    const stateTabSrc = appSrc.slice(appSrc.indexOf("tab === 'state' && ("));
-    for (const group of ['overview', 'appearance', 'text', 'runtime', 'extensions', 'connect', 'about']) {
-      expect(stateTabSrc).toContain(`setStateSubTab('${group}')`);
-      expect(stateTabSrc).toContain(`stateSubTab === '${group}' && (`);
-    }
-    for (const label of ['📊 状态总览', '🎨 外观与阅读', '🧹 文本处理', '🧠 运行与存档', '🧩 扩展与插件', '🔌 外部连接', '🔄 关于与更新']) {
-      expect(stateTabSrc).toContain(label);
+describe('settings tabs', () => {
+  it('keeps desktop-only operations out of the companion tab bar', () => {
+    for (const companionMode of [true, false]) {
+      const html = renderToStaticMarkup(createElement(SettingsTabs, {
+        stateSubTab: 'overview', setStateSubTab: vi.fn(), companionMode, hostMountEnabled: true, config: {},
+      }));
+      expect(html.match(/<button/g)).toHaveLength(companionMode ? 5 : 7);
+      for (const label of ['状态总览', '外观与阅读', '文本处理', '运行与存档', '外部连接']) {
+        expect(html).toContain(label);
+      }
+      for (const label of ['扩展与插件', '关于与更新']) expect(html.includes(label)).toBe(!companionMode);
     }
   });
 
-  it('keeps each remaining settings card inside exactly one group', () => {
-    const stateTabSrc = appSrc.slice(appSrc.indexOf("tab === 'state' && ("));
-    const groupBlocks: Record<string, string> = {};
-    const markers = ['overview', 'text', 'extensions', 'connect', 'about', 'appearance', 'runtime'];
-    const starts = markers.map((g) => stateTabSrc.indexOf(`stateSubTab === '${g}' && (`));
-    for (let i = 0; i < markers.length; i++) {
-      const start = starts[i];
-      const end = i + 1 < starts.length ? starts[i + 1] : stateTabSrc.length;
-      expect(start).toBeGreaterThan(-1);
-      groupBlocks[markers[i]] = stateTabSrc.slice(start, end);
+  it('routes each group to its own settings implementation', () => {
+    const views: Record<string, string> = {
+      overview: 'SettingsOverview', text: 'TextSettings', extensions: 'ExtensionSettings',
+      connect: 'ConnectionSettings', about: 'UpdateAboutCard', appearance: 'AppearanceSettings', runtime: 'RuntimeSettings',
+    };
+    for (const [key, view] of Object.entries(views)) {
+      const branch = new RegExp(`stateSubTab === '${key}' && \\(?\\s*<${view}\\b`);
+      expect(branch.test(appSrc), view).toBe(true);
     }
-    expect(groupBlocks.overview).toContain('<TavernFrontendHost');
-    expect(groupBlocks.overview).toContain('基础状态栏');
-    expect(groupBlocks.text).toContain('<SensitiveFilterSettings');
-    expect(groupBlocks.text).toContain('<PromptPaddingSettings');
-    expect(groupBlocks.extensions).toContain('扩展与宿主挂载总开关');
-    expect(groupBlocks.extensions).toContain('allowHostDomHelperMount');
-    expect(groupBlocks.extensions).toContain('<ManagedExtensionsSettings');
-    expect(appSrc).toContain('hidden={!extMenuHasItems}');
-    expect(groupBlocks.connect).toContain('<ImBridgeSettings');
-    expect(groupBlocks.connect).toContain('allowExternalApiProxy');
-    expect(groupBlocks.connect).not.toContain('<ManagedExtensionsSettings');
-    expect(groupBlocks.about).toContain('<UpdateAboutCard');
-    expect(groupBlocks.appearance).toContain('外观与页面尺寸');
-    expect(groupBlocks.appearance).toContain("Author&apos;s Note");
-    expect(groupBlocks.appearance).toContain('剧情渲染与世界书设置');
-    expect(groupBlocks.runtime).toContain('运行架构（单窗口导演模式）');
-    expect(groupBlocks.runtime).toContain('多周目存档管理');
+    const settings = (name: string) => fs.readFileSync(path.join(root, 'src/ui/settings', name + '.tsx'), 'utf8');
+    expect(appSrc).toContain('<TavernFrontendHost');
+    expect(settings('SettingsOverview')).toContain('基础状态栏');
+    expect(settings('TextSettings')).toContain('<SensitiveFilterSettings');
+    expect(settings('TextSettings')).toContain('<PromptPaddingSettings');
+    expect(settings('ExtensionSettings')).toContain('扩展与宿主挂载总开关');
+    expect(settings('ExtensionSettings')).toContain('allowHostDomHelperMount');
+    expect(settings('ExtensionSettings')).toContain('<ManagedExtensionsSettings');
+    expect(settings('ConnectionSettings')).toContain('<ImBridgeSettings');
+    expect(settings('ConnectionSettings')).toContain('allowExternalApiProxy');
+    expect(settings('ConnectionSettings')).not.toContain('<ManagedExtensionsSettings');
+  });
+
+  it.each([860, '70%'] as const)('keeps reading controls and a selected reading width of %s', width => {
+    const data = bootstrap();
+    data.config.maxReadingWidth = width;
+    const html = renderToStaticMarkup(createElement(function Panel() {
+      const drafts = useSettingsDrafts(data);
+      return createElement(AppearanceSettings, {
+        config: data.config, drafts: drafts.appearance, visibleFloorLimit: 10, updateFlowLocked: false,
+        callTool: vi.fn(), fullscreenSettings: null,
+      });
+    }));
+    expect(html).toContain('外观与页面尺寸');
+    expect(html).toContain('作者注释');
+    expect(html).toContain('剧情渲染与世界书设置');
+    expect(html).toContain(typeof width === 'number' ? '原设置（860px）' : 'value="70%" selected=""');
+    expect(html.match(/data-swatch=/g)).toHaveLength(3);
+  });
+
+  it('renders the writer and playthrough controls together, locking slot changes while updating', () => {
+    const data = bootstrap();
+    data.chatSlots = [{ slotId: 'default', storyKey: 'test', label: '原存档', turnCount: 0, updatedAt: 'now' }];
+    const html = renderToStaticMarkup(createElement(RuntimeSettings, {
+      data, activeCard: { name: '角色' }, actions, pendingSend: false, updateFlowLocked: true,
+      writerSwitchLocked: false, handleSelectDirectorSubagent: vi.fn(),
+    }));
+    expect(html).toContain('运行架构（单窗口导演模式）');
+    expect(html).toContain('多周目存档管理');
+    expect(html).toMatch(/<button[^>]* disabled=""[^>]*>\+ 开启新周目/);
   });
 });

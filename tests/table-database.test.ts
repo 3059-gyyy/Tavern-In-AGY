@@ -51,6 +51,7 @@ import {
   evaluatePostCommitBackgroundWork,
   popAndBuildNextSubagentJob,
 } from '../src/agy/analyzer-runner.js';
+import { enqueueStoryWork } from '../src/agy/background-api-utils.js';
 import { handlePreInvocation } from '../src/agy/hook-pre-invocation.js';
 import { handleSessionStart } from '../src/agy/hook-session-start.js';
 import {
@@ -1043,8 +1044,9 @@ describe('All 8 (TableDB, QRF, RUBY) Combinations, Ordering & Zero-Footprint Aud
       expect(evalRes.tableDbCount).toBeGreaterThanOrEqual(1);
       expect(evalRes.rubyCount).toBe(1);
 
-      // Wait briefly for the serialized background HTTP chain to finish
-      await new Promise((r) => setTimeout(r, 250));
+      // TableDB and RUBY are already queued for this story. Wait for both writes,
+      // since observing the last HTTP request alone does not mean its result was saved.
+      await enqueueStoryWork(card.id, async () => undefined);
       // 1) QRF, 2) TableDB group A (uninitialized sheets 1..2), 3) TableDB group B (chronicle 2..2), 4) RUBY
       expect(calls.length).toBe(4);
       expect(calls[0].system).toContain('剧情导演');

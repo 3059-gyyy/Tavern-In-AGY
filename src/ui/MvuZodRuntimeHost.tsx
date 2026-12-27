@@ -212,6 +212,8 @@ export function MvuZodRuntimeHost({
           reply(false);
           return;
         }
+        // 独立 /trigger 省略参数，让宿主读实时草稿。用户清空后不能再发送旧文本。
+        // 同链 /setinput A || /trigger 则直接传 A，避免等 UI 刷新。见 helper-message-writeback.test.ts。
         if (msg.triggerComposer === true && onSendMessage) {
           void onSendMessage().then(reply, () => reply(false));
         } else if (action?.action === 'send' && onSendMessage) {

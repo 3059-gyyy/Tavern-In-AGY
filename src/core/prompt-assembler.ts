@@ -144,6 +144,8 @@ export interface SessionStartBundle {
   triggeredLorebookKeys: string[];
 }
 
+// SessionStart 和 PreInvocation 都可能走到这里。增添注入内容前先确定它属于开局还是每轮，
+// 再核对 assemblePreInvocation，避免同一段世界书或脚本提示在一轮内出现两次。
 export function assembleSessionStart(params: {
   config: TavernConfig;
   card: CharacterCard;

@@ -1,0 +1,205 @@
+import React, { type Ref } from 'react';
+import { FloorRenderer } from '../FloorRenderer';
+import { EditIcon } from './EditIcon';
+import type { FloorView } from './floor-view';
+
+export interface OpeningProps {
+  visible: boolean;
+  showOpeningChrome: boolean;
+  panelScope?: string;
+  compatMesTextRef: Ref<HTMLDivElement>;
+  compatMesTextHasExternalUi: boolean;
+  allOpeningGreetings: string[];
+  openingGreetingIdx: number;
+  onSelectGreeting: (index: number) => void;
+}
+
+export function OpeningFloor({
+  view, visible, showOpeningChrome, panelScope, compatMesTextRef, compatMesTextHasExternalUi,
+  allOpeningGreetings, openingGreetingIdx, onSelectGreeting,
+}: OpeningProps & { view: FloorView }) {
+  const { data, activeCard, edits, renderer, callTool, setStatusMsg, onEdited, onFill } = view;
+  const {
+    editingOpening, setEditingOpening, editingOpeningDraft, setEditingOpeningDraft,
+    showSavedOpening, setShowSavedOpening, jumpingGreeting, setJumpingGreeting,
+    jumpGreetingInput, setJumpGreetingInput,
+  } = edits;
+  // 卡片脚本会在 #chat .mes_text 中挂自己的界面。离开正文或收起旧楼层时保留该 DOM，
+  // 只在 panelScope 改变时重建，避免同一张卡切回正文后脚本失效。
+  if (!showOpeningChrome && !panelScope) return null;
+  const turnCount = renderer.storyTurns?.length ?? 0;
+  const currentOpeningText = allOpeningGreetings[openingGreetingIdx] || activeCard?.firstMessage || '';
+  const displayOpeningText = activeCard?.renderedOpening ?? currentOpeningText;
+  const hidePlaceholderOpening =
+    compatMesTextHasExternalUi &&
+    openingGreetingIdx === 0 &&
+    (/\[开局占位符\]|请检测是否正确安装酒馆助手/.test(currentOpeningText) ||
+      (currentOpeningText.length < 300 && /占位|酒馆助手/.test(currentOpeningText)));
+  return (
+    <div
+      className={
+        showOpeningChrome
+          ? 'story-paper'
+          : `st-compat-opening-shell${compatMesTextHasExternalUi ? ' has-external-ui' : ''}`
+      }
+      style={visible ? undefined : { display: 'none' }}
+    >
+      {showOpeningChrome && activeCard && (
+        <div className="row">
+          <span className="muted">#0 · 开场白 · {activeCard.name}</span>
+          <div className="floor-actions floor-actions-visible">
+            <span className="badge">
+              {allOpeningGreetings.length > 1
+                ? `Opening ${openingGreetingIdx + 1}/${allOpeningGreetings.length}`
+                : 'Opening'}
+            </span>
+            {!editingOpening ? (
+              <button
+                className="pencil-btn"
+                title="编辑本层开场白正文"
+                onClick={() => {
+                  setEditingOpening(true);
+                  setEditingOpeningDraft(currentOpeningText);
+                }}
+              >
+                <EditIcon />
+              </button>
+            ) : (
+              <>
+                <button
+                  className="btn btn-xs btn-primary"
+                  onClick={async () => {
+                    const ok = await callTool('story_app_edit_greeting', {
+                      index: openingGreetingIdx,
+                      content: editingOpeningDraft,
+                    });
+                    if (ok) {
+                      setEditingOpening(false);
+                      setStatusMsg('已保存开场白修改');
+                      onEdited(0);
+                    }
+                  }}
+                >
+                  保存
+                </button>
+                <button
+                  className="btn btn-xs"
+                  onClick={() => setEditingOpening(false)}
+                >
+                  取消
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      <div className="st-opening-body">
+        {panelScope && (
+          <div key={panelScope} id="chat" className="st-compat-chat-host">
+            <div
+              className="mes"
+              {...{ mesid: '0', is_user: 'false', is_system: 'false', ch_name: activeCard?.name ?? '' }}
+            >
+              <div className="mes_block">
+                <div ref={compatMesTextRef} className="mes_text" />
+              </div>
+            </div>
+          </div>
+        )}
+
+        {showOpeningChrome && activeCard && (
+          editingOpening ? (
+            <textarea
+              className="textarea"
+              style={{ minHeight: 140 }}
+              value={editingOpeningDraft}
+              onChange={(e) => setEditingOpeningDraft(e.target.value)}
+            />
+          ) : turnCount > 0 && !showSavedOpening ? (
+            <button className="btn btn-xs" onClick={() => setShowSavedOpening(true)}>展开开场白</button>
+          ) : hidePlaceholderOpening ? null : (
+            <FloorRenderer
+              key={`opening-${activeCard.id}-${openingGreetingIdx}`}
+              {...renderer}
+              narrative={displayOpeningText
+                .replace(/\{\{char\}\}|<char>/gi, activeCard.name)
+                .replace(/\{\{user\}\}|<user>/gi, data.config.userName || 'User')}
+              messageId={0}
+              depth={turnCount}
+              proseBeautifierScripts={view.proseBeautifierScripts}
+              unknownTagMode={view.unknownTagMode}
+              charName={activeCard.name}
+              userName={data.config.userName || 'User'}
+              statData={data.statData ?? {}}
+              greetings={allOpeningGreetings}
+              activeGreetingIndex={openingGreetingIdx}
+              onSetInput={(txt) => onFill(txt, 'option')}
+              onSelectGreeting={onSelectGreeting}
+            />
+          )
+        )}
+      </div>
+
+      {showOpeningChrome && allOpeningGreetings.length > 1 && (
+        <div className="greeting-swipe-bar">
+          <button
+            className="btn btn-xs"
+            title="上一个开场白"
+            onClick={() => void onSelectGreeting(openingGreetingIdx - 1)}
+          >
+            ‹
+          </button>
+          {jumpingGreeting ? (
+            <form
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+              onSubmit={(e) => {
+                e.preventDefault();
+                const n = parseInt(jumpGreetingInput, 10);
+                if (Number.isFinite(n) && n >= 1 && n <= allOpeningGreetings.length) {
+                  void onSelectGreeting(n - 1);
+                } else {
+                  setJumpingGreeting(false);
+                }
+              }}
+            >
+              <input
+                type="number"
+                className="input"
+                style={{ width: 54, height: 22, padding: '1px 5px', fontSize: 11, textAlign: 'center' }}
+                min={1}
+                max={allOpeningGreetings.length}
+                autoFocus
+                value={jumpGreetingInput}
+                onChange={(e) => setJumpGreetingInput(e.target.value)}
+                onBlur={() => setJumpingGreeting(false)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') setJumpingGreeting(false);
+                }}
+              />
+              <span className="muted">/ {allOpeningGreetings.length}</span>
+            </form>
+          ) : (
+            <button
+              className="greeting-counter-btn"
+              title="点击输入序号直接跳转到指定开场白"
+              onClick={() => {
+                setJumpGreetingInput(String(openingGreetingIdx + 1));
+                setJumpingGreeting(true);
+              }}
+            >
+              {openingGreetingIdx + 1}/{allOpeningGreetings.length}
+            </button>
+          )}
+          <button
+            className="btn btn-xs"
+            title="下一个开场白"
+            onClick={() => void onSelectGreeting(openingGreetingIdx + 1)}
+          >
+            ›
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}

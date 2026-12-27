@@ -435,6 +435,8 @@ export class TavernStorage {
     return { ...createDefaultConfig(), ...(saved ?? {}) };
   }
 
+  // 只传本次变更的字段。这里重新读盘后按顶层键合并，回传整个旧配置会覆盖其他窗口的修改。
+  // 更新嵌套设置时，调用方先合并该设置内需要保留的字段。
   saveConfig(patch: Partial<TavernConfig>): TavernConfig {
     const merged = { ...this.getConfig(), ...patch };
     if (merged.userPersonas && !patch.userPersonas && (patch.userName !== undefined || patch.userPersona !== undefined)) {

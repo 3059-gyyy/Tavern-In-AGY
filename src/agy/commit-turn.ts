@@ -5,7 +5,7 @@ import { readableMvuData } from '../core/mvu-data.js';
 import { closeDanglingCotTags } from '../core/regex-engine.js';
 import { applyRewriteText, compileRewritePlan, createDeterministicRewriteRng } from '../core/rewrite-engine.js';
 import { TavernStorage } from '../core/storage.js';
-import { StoryLogStore, resolveStoryKey, storyTurnText } from '../core/story-log.js';
+import { StoryLogStore, getActiveStoryKey, storyTurnText } from '../core/story-log.js';
 import {
   appendDirectorReceipt,
   ensureDirectorState,
@@ -17,7 +17,6 @@ import {
   type LiveCharacterState,
   type MvuCommand,
   type StoryTurn,
-  type TavernConfig,
 } from '../core/types.js';
 import { readTurnPersona } from '../core/user-personas.js';
 import { evaluatePostCommitBackgroundWork } from './analyzer-runner.js';
@@ -72,12 +71,9 @@ export type CommitStoryTurnResult =
       summaryText: string;
     };
 
-function getActiveStoryKey(config: TavernConfig): string {
-  const cardId = config.activeCardId || 'default';
-  const slotId = config.activeChatSlots?.[cardId] || 'default';
-  return resolveStoryKey(cardId, slotId);
-}
-
+// story_commit_turn 和 Stop 钩子都在这里提交生成结果。两条路径都要生效的规则放在这里或共用函数中。
+// 校验原 turnId 后才能写入。给迟到的回复补上最新编号，可能让旧正文占用重试后的新一轮。
+// 验证两条路径见 stop-hook-commit.test.ts 和 story-turn-integrity.test.ts。
 export async function commitStoryTurn(
   args: CommitStoryTurnInput,
   storage: TavernStorage,

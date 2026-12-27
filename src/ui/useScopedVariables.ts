@@ -1,0 +1,226 @@
+import { useCallback, useEffect, useRef, type RefObject } from 'react';
+import { stableStringify } from './stable-json';
+import { callAppTool } from './app-rpc';
+import type { AppClient, BootstrapData } from './app-model';
+import type { SandboxScopedVariables } from './sandbox-shim';
+
+/**
+ * Hard cap for a single persisted scoped-variable bucket. Protects `sessions/default.json`
+ * from being inflated by base64 blobs, battle logs, or runaway tick state. 256 KB is far above
+ * anything a normal card stores in chat/script scope, and far below anything that would make the
+ * full-file `saveSession` rewrite hurt.
+ */
+const MAX_SCOPED_VARS_JSON_CHARS = 256_000;
+/** Warn once per bucket so a per-tick writer cannot flood the console. */
+const scopedOversizeWarned = new Set<string>();
+
+// 待写数据保留入队时的角色、存档和预设。切档先刷出旧队列，再给当前 iframe 广播新状态。
+export function useScopedVariables(
+  appRef: RefObject<AppClient | null>, data: BootstrapData | null,
+  broadcastScopedVars: (payload: Record<string, unknown>) => void,
+) {
+  const scopedVarsRef = useRef<SandboxScopedVariables>({
+    chat: {},
+    character: {},
+    preset: {},
+    global: {},
+    script: {},
+  });
+  const scopedVarsRevRef = useRef<number>(0);
+  const scopedContextKeyRef = useRef<string>('');
+  const scopedTargetRef = useRef<{ cardId: string; chatSlot: string; presetId: string }>({
+    cardId: 'default',
+    chatSlot: 'default',
+    presetId: 'default',
+  });
+  const scopedPersistedJsonRef = useRef<Map<string, string>>(new Map());
+  const scopedPendingRef = useRef<
+    Map<
+      string,
+      {
+        scope: 'chat' | 'character' | 'preset' | 'global' | 'script';
+        scriptId?: string;
+        data: Record<string, unknown>;
+        json: string;
+        target: { cardId: string; chatSlot: string; presetId: string };
+      }
+    >
+  >(new Map());
+  const scopedPersistTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const persistScopedBucket = useCallback(
+    (
+      bucketKey: string,
+      entry: {
+        scope: 'chat' | 'character' | 'preset' | 'global' | 'script';
+        scriptId?: string;
+        data: Record<string, unknown>;
+        json: string;
+        target: { cardId: string; chatSlot: string; presetId: string };
+      },
+    ) => {
+      const app = appRef.current;
+      if (!app) return;
+      // Oversized payloads are dropped BEFORE they reach the MCP tool: the tool call would be
+      // rejected server-side anyway, but marking it persisted here stops the 1500ms debounce from
+      // retrying (and re-warning) forever while a card keeps ticking.
+      if (entry.json.length > MAX_SCOPED_VARS_JSON_CHARS) {
+        scopedPersistedJsonRef.current.set(bucketKey, entry.json);
+        if (!scopedOversizeWarned.has(bucketKey)) {
+          scopedOversizeWarned.add(bucketKey);
+          console.warn(
+            `[TavernInAGY] scoped variables "${bucketKey}" are ${entry.json.length} chars (limit ${MAX_SCOPED_VARS_JSON_CHARS}); kept in memory only, not persisted.`,
+          );
+        }
+        return;
+      }
+      scopedPersistedJsonRef.current.set(bucketKey, entry.json);
+      callAppTool(app, 'story_app_set_scoped_vars', {
+        scope: entry.scope,
+        ...(entry.scriptId ? { scriptId: entry.scriptId } : {}),
+        cardId: entry.target.cardId,
+        chatSlot: entry.target.chatSlot,
+        presetId: entry.target.presetId,
+        data: entry.data,
+      })
+        .catch(() => {
+          // Allow retry on next mutation if transient IPC failure occurred
+          if (scopedPersistedJsonRef.current.get(bucketKey) === entry.json) {
+            scopedPersistedJsonRef.current.delete(bucketKey);
+          }
+        });
+    },
+    [],
+  );
+
+  const flushPendingScopedVars = useCallback(() => {
+    scopedPersistTimersRef.current.forEach((timer) => clearTimeout(timer));
+    scopedPersistTimersRef.current.clear();
+    const pendingEntries = Array.from(scopedPendingRef.current.entries());
+    scopedPendingRef.current.clear();
+    for (const [bucketKey, entry] of pendingEntries) {
+      if (scopedPersistedJsonRef.current.get(bucketKey) === entry.json) continue;
+      persistScopedBucket(bucketKey, entry);
+    }
+  }, [persistScopedBucket]);
+
+  // Sync initial / slot-switched scopedVariables from backend into memory & live iframes
+  const activeScopedContextKey = data
+    ? `${data.config.activeCardId || 'default'}|${data.activeChatSlot || 'default'}|${data.config.activePresetId || 'default'}`
+    : '';
+  useEffect(() => {
+    if (!data || !data.scopedVariables) return;
+    const contextChanged = scopedContextKeyRef.current !== activeScopedContextKey;
+    if (contextChanged) {
+      if (scopedContextKeyRef.current) {
+        flushPendingScopedVars();
+      }
+      scopedContextKeyRef.current = activeScopedContextKey;
+      scopedTargetRef.current = {
+        cardId: data.config.activeCardId || 'default',
+        chatSlot: data.activeChatSlot || 'default',
+        presetId: data.config.activePresetId || 'default',
+      };
+      scopedPersistedJsonRef.current.clear();
+      const nextScoped: SandboxScopedVariables = {
+        chat: data.scopedVariables.chat ?? {},
+        character: data.scopedVariables.character ?? {},
+        preset: data.scopedVariables.preset ?? {},
+        global: data.scopedVariables.global ?? {},
+        script: data.scopedVariables.script ?? {},
+      };
+      scopedVarsRef.current = nextScoped;
+      const rev = ++scopedVarsRevRef.current;
+      broadcastScopedVars({
+        type: 'tavern:scopedVarsSync',
+        rev,
+        scopedVariables: nextScoped,
+      });
+    }
+  }, [activeScopedContextKey, data, broadcastScopedVars, flushPendingScopedVars]);
+
+  // Global hub: listen to sandbox scoped variable writes, hot-broadcast with origin+rev, and debounce persist
+  useEffect(() => {
+    const validScopes = new Set(['chat', 'character', 'preset', 'global', 'script']);
+    const onMessage = (evt: MessageEvent) => {
+      const msg = evt.data;
+      if (!msg || typeof msg !== 'object' || msg.type !== 'tavern:updateScopedVars') return;
+      if (typeof msg.scope !== 'string' || !validScopes.has(msg.scope)) return;
+      if (!msg.data || typeof msg.data !== 'object' || Array.isArray(msg.data)) return;
+
+      const scope = msg.scope as 'chat' | 'character' | 'preset' | 'global' | 'script';
+      const scriptId = scope === 'script' ? String(msg.scriptId || '__default__') : undefined;
+      const nextData = msg.data as Record<string, unknown>;
+      const originWidgetId = typeof msg.widgetId === 'string' ? msg.widgetId : '';
+
+      // 1. Update in-memory truth immediately
+      const cur = scopedVarsRef.current;
+      if (scope === 'script') {
+        cur.script = { ...(cur.script ?? {}), [scriptId!]: nextData };
+      } else {
+        cur[scope] = nextData;
+      }
+
+      // 2. Hot-broadcast to all mounted iframes with monotonic rev & originWidgetId to prevent loops
+      const rev = ++scopedVarsRevRef.current;
+      broadcastScopedVars({
+        type: 'tavern:scopedVarsSync',
+        originWidgetId,
+        rev,
+        scope,
+        scriptId,
+        data: nextData,
+      });
+
+      // 3. Content deduplication + 1500ms trailing debounce before disk persistence
+      let serialized = '';
+      try {
+        serialized = stableStringify(nextData);
+      } catch {
+        return;
+      }
+      const bucketKey = scope === 'script' ? `script:${scriptId}` : scope;
+      if (scopedPersistedJsonRef.current.get(bucketKey) === serialized) {
+        const existingTimer = scopedPersistTimersRef.current.get(bucketKey);
+        if (existingTimer) {
+          clearTimeout(existingTimer);
+          scopedPersistTimersRef.current.delete(bucketKey);
+        }
+        scopedPendingRef.current.delete(bucketKey);
+        return;
+      }
+
+      scopedPendingRef.current.set(bucketKey, {
+        scope,
+        scriptId,
+        data: nextData,
+        json: serialized,
+        target: { ...scopedTargetRef.current },
+      });
+      const prevTimer = scopedPersistTimersRef.current.get(bucketKey);
+      if (prevTimer) clearTimeout(prevTimer);
+      const timer = setTimeout(() => {
+        scopedPersistTimersRef.current.delete(bucketKey);
+        const pending = scopedPendingRef.current.get(bucketKey);
+        if (!pending) return;
+        scopedPendingRef.current.delete(bucketKey);
+        if (scopedPersistedJsonRef.current.get(bucketKey) === pending.json) return;
+        persistScopedBucket(bucketKey, pending);
+      }, 1500);
+      scopedPersistTimersRef.current.set(bucketKey, timer);
+    };
+
+    const onPageHide = () => flushPendingScopedVars();
+    window.addEventListener('message', onMessage);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      window.removeEventListener('message', onMessage);
+      window.removeEventListener('pagehide', onPageHide);
+      flushPendingScopedVars();
+    };
+  }, [broadcastScopedVars, flushPendingScopedVars, persistScopedBucket]);
+
+  const activeScopedVars = scopedContextKeyRef.current === activeScopedContextKey
+    ? scopedVarsRef.current
+    : (data?.scopedVariables ?? scopedVarsRef.current);
+  return { scopedVarsRef, activeScopedVars };
+}

@@ -222,8 +222,10 @@ node ~/.gemini/config/plugins/tavern-in-agy/scripts/uninstall.mjs
 
 ## 🧪 开发与测试
 
+使用 AI 辅助开发时，先让助手阅读[项目贡献指南](./AGENTS.md)。里面列出了各项功能的入口、状态归属和对应的回归测试。
+
 ```bash
-npm run typecheck   # TypeScript 严格类型检查
+npm run typecheck   # 后端与侧栏 TypeScript 严格类型检查
 npm test            # 运行全部 Vitest 单元测试
 npm run build       # 构建后端 TypeScript 与单文件前端 UI
 npm run install:plugin
@@ -232,7 +234,8 @@ npm run install:plugin
 延伸文档：
 - [安装 / 更新 / 卸载指南（含 Agent 提示词）](./docs/INSTALL_AGENT.md)
 - [开发维护手册](./DEVELOPMENT.md)
-- [架构设计文档](./docs/DESIGN.md)
+- [当前架构与扩展路径](./ARCHITECTURE.md)
+- [初版架构设计](./docs/DESIGN.md)
 - [最新进度快照](./PROGRESS.md)
 
 ---

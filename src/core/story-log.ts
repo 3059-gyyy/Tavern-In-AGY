@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import type { ChatSlotSummary, MemoryPluginConfig, RegexScript, StoryTurn, TableReplySnapshot } from './types.js';
+import type { ChatSlotSummary, MemoryPluginConfig, RegexScript, StoryTurn, TableReplySnapshot, TavernConfig } from './types.js';
 import { applyRegexScripts, stripPromptOptionBlocks } from './regex-engine.js';
 import { renameWithRetry } from './storage.js';
 import { splitMvuNarrative } from './mvu-engine.js';
@@ -39,6 +39,13 @@ export function resolveStoryKey(cardId: string, slotId?: string): string {
   const base = cardId || 'default';
   if (!slotId || slotId === 'default') return base;
   return `${base}__slot_${slotId}`;
+}
+
+// IM、正文提交和面板动作要定位到同一存档。回调已捕获 storyKey 时沿用原值，避免异步完成后写到新档。
+export function getActiveStoryKey(config: Pick<TavernConfig, 'activeCardId' | 'activeChatSlots'>): string {
+  const cardId = config.activeCardId || 'default';
+  const slotId = config.activeChatSlots?.[cardId] || 'default';
+  return resolveStoryKey(cardId, slotId);
 }
 
 export function estimateContextTokens(text: string): number {
@@ -393,6 +400,8 @@ export class StoryLogStore {
     if (next === index) return { changed: false };
     const generate = next === choices.length;
     if (generate && !latest.userMessage?.trim()) throw new Error('缺少原指令，无法重 Roll');
+    // 同一楼的 A、B 共用楼层号。切走时按当前 turnId 保存手改的表格，切回时按目标 turnId 取回。
+    // 验证 A → B → A 后，A 的手改内容和行锁都能恢复。
     let tablesByTurnId = found >= 0 ? saved?.tablesByTurnId : undefined;
     if (currentTables) {
       tablesByTurnId ??= {};
