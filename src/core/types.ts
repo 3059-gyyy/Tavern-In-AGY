@@ -1,3 +1,12 @@
+/**
+ * Copyright 2026 FACK-ANTHROPEEC
+ * Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+ *
+ * Modified by 3059-gyyy (2026):
+ * - Enforced strict 127.0.0.1 loopback-only CompanionWebConfig defaults and clamping (disabled LAN 0.0.0.0 & public tunnels)
+ * - Added desktopHeavyActive status field for seamless Side-Pane Light <-> Local Browser Heavy handoff
+ */
+
 export interface LorebookEntry {
   uid: string;
   /** Original World Info metadata, without duplicating large entry texts. */
@@ -943,6 +952,8 @@ export interface CompanionWebStatusSummary {
   tunnelBinaryReady: boolean;
   tunnelError?: string;
   lastError?: string;
+  /** True when the local desktop browser owns heavy frontend script/iframe rendering (side-pane enters relay standby). */
+  desktopHeavyActive?: boolean;
 }
 
 export const DEFAULT_COMPANION_WEB_PORT = 18765;
@@ -950,7 +961,7 @@ export const DEFAULT_COMPANION_WEB_PORT = 18765;
 export function createDefaultCompanionWebConfig(): CompanionWebConfig {
   return {
     enabled: false,
-    bindMode: 'lan',
+    bindMode: 'loopback',
     port: DEFAULT_COMPANION_WEB_PORT,
     publicTunnel: false,
   };
@@ -964,12 +975,12 @@ export function resolveCompanionWebConfig(partial?: Partial<CompanionWebConfig>)
     typeof rawPort === 'number' && Number.isInteger(rawPort) && rawPort >= 1024 && rawPort <= 65535
       ? rawPort
       : def.port;
-  const bindMode: CompanionBindMode = partial.bindMode === 'loopback' ? 'loopback' : 'lan';
+  // Strict local-only security policy: force 127.0.0.1 loopback and disable public tunnels unconditionally.
   return {
     enabled: Boolean(partial.enabled),
-    bindMode,
+    bindMode: 'loopback',
     port,
-    publicTunnel: Boolean(partial.publicTunnel),
+    publicTunnel: false,
   };
 }
 

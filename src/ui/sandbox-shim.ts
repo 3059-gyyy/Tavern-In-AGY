@@ -1,4 +1,11 @@
 /// <reference types="vite/client" />
+/**
+ * Copyright 2026 FACK-ANTHROPEEC
+ * Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+ *
+ * Modified by 3059-gyyy (2026):
+ * - Added universal window.alert forwarding, hidden-helper rAF parent proxy, and opaque-origin in-memory Storage fallback
+ */
 import { stripLiteral } from 'strip-literal';
 import jquerySource from 'jquery/dist/jquery.min.js?raw';
 import jqueryLicense from 'jquery/LICENSE.txt?raw';
@@ -1097,9 +1104,93 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     }, document.baseURI);
   }
   ${buildSandboxExportBridgeScript()}
+  // Universal sandbox compatibility shims:
+  // 1) Sandboxed iframes omit allow-modals; bridge window.alert to parent host notice banner.
+  window.alert = function(text){
+    try { window.parent.postMessage({ type: 'tavern:alert', widgetId: WID, text: String(text ?? '') }, '*'); } catch(e){}
+  };
+  // 2) Chromium suspends requestAnimationFrame inside display:none background helper iframes;
+  //    proxy rAF/cAF to same-origin visible parent window when available.
   if (${opts.helperRuntime ? 'true' : 'false'}) {
-    window.alert = text => window.parent.postMessage({ type: 'tavern:alert', widgetId: WID, text: String(text) }, '*');
+    try {
+      if (window.parent && window.parent !== window && typeof window.parent.requestAnimationFrame === 'function') {
+        window.requestAnimationFrame = window.parent.requestAnimationFrame.bind(window.parent);
+        if (typeof window.parent.cancelAnimationFrame === 'function') {
+          window.cancelAnimationFrame = window.parent.cancelAnimationFrame.bind(window.parent);
+        }
+      }
+    } catch(e){}
   }
+  // 3) Opaque-origin MCP App webviews throw SecurityError on window.localStorage / sessionStorage;
+  //    install a shared in-memory Storage shim fallback so card/preset settings persist across frames.
+  (function installSafeStorageFallback(){
+    function makeMemoryStorage(sharedMap){
+      const store = sharedMap || new Map();
+      const api = {
+        get length(){ return store.size; },
+        clear(){ store.clear(); },
+        getItem(k){ const key = String(k); return store.has(key) ? store.get(key) : null; },
+        key(i){ const idx = Number(i); if (!Number.isInteger(idx) || idx < 0) return null; return Array.from(store.keys())[idx] ?? null; },
+        removeItem(k){ store.delete(String(k)); },
+        setItem(k, v){ store.set(String(k), String(v)); },
+      };
+      return typeof Proxy === 'function'
+        ? new Proxy(api, {
+            get(target, prop, receiver){
+              if (prop in target || typeof prop === 'symbol') return Reflect.get(target, prop, receiver);
+              return store.has(String(prop)) ? store.get(String(prop)) : undefined;
+            },
+            set(target, prop, value){
+              if (prop in target || typeof prop === 'symbol') return false;
+              store.set(String(prop), String(value));
+              return true;
+            },
+            deleteProperty(target, prop){
+              if (prop in target || typeof prop === 'symbol') return false;
+              store.delete(String(prop));
+              return true;
+            },
+            has(target, prop){
+              return (prop in target) || store.has(String(prop));
+            },
+            ownKeys(){
+              return Array.from(store.keys());
+            },
+            getOwnPropertyDescriptor(target, prop){
+              if (prop in target) return Object.getOwnPropertyDescriptor(target, prop);
+              if (store.has(String(prop))) {
+                return { configurable: true, enumerable: true, writable: true, value: store.get(String(prop)) };
+              }
+              return undefined;
+            },
+          })
+        : api;
+    }
+    function ensureStorage(propName, hostSlot){
+      try {
+        const s = window[propName];
+        if (s && typeof s.getItem === 'function') {
+          const probe = '__tavern_storage_probe__';
+          s.getItem(probe);
+          return;
+        }
+      } catch(e){}
+      let sharedMap = null;
+      try {
+        const host = (window.parent && window.parent !== window && window.parent.document) ? window.parent : window;
+        if (!host[hostSlot]) host[hostSlot] = new Map();
+        sharedMap = host[hostSlot];
+      } catch(e){
+        sharedMap = new Map();
+      }
+      const fallback = makeMemoryStorage(sharedMap);
+      try {
+        Object.defineProperty(window, propName, { configurable: true, enumerable: true, get(){ return fallback; } });
+      } catch(e){}
+    }
+    ensureStorage('localStorage', '__TAVERN_MEM_LOCAL_STORAGE__');
+    ensureStorage('sessionStorage', '__TAVERN_MEM_SESSION_STORAGE__');
+  })();
 
   function reportScriptError(scriptName, err, loc){
     try {

@@ -1,3 +1,11 @@
+/**
+ * Copyright 2026 FACK-ANTHROPEEC
+ * Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+ *
+ * Modified by 3059-gyyy (2026):
+ * - Excluded remote IM bridge sidecar from packaged plugin bundle to enforce strict local-only operation
+ */
+
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -28,7 +36,6 @@ const PLUGIN_COPY_ITEMS = [
   'agents',
   'assets',
   'skills',
-  'sidecars',
 ];
 
 const INSTALLER_COPY_FILES = [

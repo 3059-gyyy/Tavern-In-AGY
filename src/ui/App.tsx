@@ -1,3 +1,13 @@
+/**
+ * Copyright 2026 FACK-ANTHROPEEC
+ * Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+ *
+ * Modified by 3059-gyyy (2026):
+ * - Added seamless Antigravity Side-Pane Light <-> Local Desktop Browser (127.0.0.1) Heavy frontend switching
+ * - Added Side-Pane Relay Standby Mode (unmounts heavy scripts/iframes while keeping /rp message relay online)
+ * - Wired pre-generation injectedPrompts forwarding from Desktop Browser and FloorRenderer onNotice bridge
+ */
+
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { App } from '@modelcontextprotocol/ext-apps';
 import * as zod4 from 'zod4';
@@ -26,9 +36,10 @@ import { CompanionWebSettings } from './CompanionWebSettings';
 import { CompanionMobileHeader, CompanionMobileToast } from './CompanionMobileChrome';
 import {
   CompanionAppClient,
-  consumeHashPairCode,
+  consumeHashPairCredentials,
   getCompanionBootMeta,
   isCompanionWebMode,
+  isDesktopBrowserMode,
 } from './companion-client';
 import type { CompanionWebConfig, CompanionWebStatusSummary } from '../core/types';
 import {
@@ -769,10 +780,19 @@ const scopedOversizeWarned = new Set<string>();
 
 export function AppView() {
   const companionMode = isCompanionWebMode();
+  const desktopBrowserMode = companionMode && isDesktopBrowserMode();
+  const mobileCompanionMode = companionMode && !desktopBrowserMode;
   const appRef = useRef<App | CompanionAppClient | null>(null);
   const [companionDesktopOnline, setCompanionDesktopOnline] = useState<boolean>(
     () => getCompanionBootMeta()?.desktopRelayOnline ?? true,
   );
+  const [desktopHeavyActive, setDesktopHeavyActive] = useState<boolean>(
+    () => Boolean(getCompanionBootMeta()?.desktopHeavyActive),
+  );
+  const [desktopLaunchUrl, setDesktopLaunchUrl] = useState<string | null>(null);
+  const [launchingBrowser, setLaunchingBrowser] = useState<boolean>(false);
+  const [copiedLaunchUrl, setCopiedLaunchUrl] = useState<boolean>(false);
+  const [dismissedHeavyHintCardId, setDismissedHeavyHintCardId] = useState<string>('');
   const [companionNeedsPair, setCompanionNeedsPair] = useState<boolean>(false);
   const [companionPairError, setCompanionPairError] = useState<string>('');
   const [companionPairDraft, setCompanionPairDraft] = useState<string>('');
@@ -1393,6 +1413,17 @@ export function AppView() {
         if (typeof ev.desktopRelayOnline === 'boolean') {
           setCompanionDesktopOnline(ev.desktopRelayOnline);
         }
+        if (typeof ev.desktopHeavyActive === 'boolean') {
+          setDesktopHeavyActive(ev.desktopHeavyActive);
+        }
+        if (ev.type === 'heavy_mode') {
+          if (ev.desktopHeavyActive) {
+            setStatusMsg('本机浏览器重前端已接管渲染');
+          } else {
+            setStatusMsg('Antigravity 侧边栏已收回渲染权，本页脚本与音频已自动静默');
+          }
+          return;
+        }
         if (ev.type === 'send_failed') {
           const prevText = imPendingRef.current;
           companionPendingIdRef.current = null;
@@ -1451,20 +1482,25 @@ export function AppView() {
         if (appRef.current === client) setStatusMsg('已连接电脑 · 端到端加密');
       };
 
-      const hashCode = consumeHashPairCode();
-      if (hashCode) {
-        setStatusMsg('正在通过加密通道完成配对...');
+      const hashCreds = consumeHashPairCredentials();
+      if (hashCreds) {
+        setStatusMsg('正在通过本机加密通道完成握手...');
         void client
-          .pairWithCode(hashCode)
+          .pairWithCode(hashCreds.pairCode, hashCreds.desktopToken)
           .then(async (res) => {
             if (appRef.current !== client) return;
             if (!res.ok) {
-              setCompanionPairError(res.error ?? '扫码配对失败，请核对配对密钥');
+              setCompanionPairError(res.error ?? '本机加密握手失败，请核对配对密钥');
               setCompanionNeedsPair(true);
               return;
             }
             if (typeof res.desktopRelayOnline === 'boolean') {
               setCompanionDesktopOnline(res.desktopRelayOnline);
+            }
+            if (typeof res.desktopHeavyActive === 'boolean') {
+              setDesktopHeavyActive(res.desktopHeavyActive);
+            } else if (hashCreds.desktopToken) {
+              setDesktopHeavyActive(true);
             }
             await startAuthenticated();
           })
@@ -1760,7 +1796,15 @@ export function AppView() {
       canMessage,
   );
   const sendTextToChatRef = useRef<
-    ((text: string, origin?: { source?: 'ui' | 'im'; imTarget?: ImTargetRef; companionId?: string }) => Promise<void>) | null
+    ((
+      text: string,
+      origin?: {
+        source?: 'ui' | 'im';
+        imTarget?: ImTargetRef;
+        companionId?: string;
+        precomputedInjectedPrompts?: ScriptInjectedPrompt[];
+      },
+    ) => Promise<void>) | null
   >(null);
 
   const imPendingRef = useRef(pendingSend);
@@ -1824,13 +1868,22 @@ export function AppView() {
     };
   }, [imRelayActive, relayTokenEpoch]);
 
-  // Companion Web relay loop (desktop sidebar only): keeps desktop relay heartbeat alive,
-  // refreshes tunnel startup status, and forwards turns submitted from the paired mobile PWA.
+  // Local 127.0.0.1 Desktop Browser relay loop (desktop sidebar only): keeps desktop relay heartbeat alive
+  // and forwards turns (plus pre-generation injectedPrompts) submitted from the local browser heavy frontend.
+  const effectiveDesktopHeavyActive = companionMode
+    ? desktopHeavyActive
+    : Boolean(data?.companionWebStatus?.desktopHeavyActive ?? desktopHeavyActive);
+  const sidePaneRelayStandby = !companionMode && effectiveDesktopHeavyActive;
+  const browserRenderPaused = desktopBrowserMode && !effectiveDesktopHeavyActive;
+  const renderPausedInThisWindow = sidePaneRelayStandby || browserRenderPaused;
+
   const companionTunnelPending =
     data?.companionWebStatus?.tunnelState === 'downloading' ||
     data?.companionWebStatus?.tunnelState === 'starting';
   const companionRelayActive = Boolean(
-    !companionMode && data?.config.companionWeb?.enabled && (canMessage || companionTunnelPending),
+    !companionMode &&
+      (data?.config.companionWeb?.enabled || sidePaneRelayStandby) &&
+      (canMessage || companionTunnelPending || sidePaneRelayStandby),
   );
   useEffect(() => {
     if (!companionRelayActive) return;
@@ -1850,7 +1903,12 @@ export function AppView() {
           });
           const sc = res?.structuredContent as
             | {
-                message?: { id: string; text: string; createdAt: number } | null;
+                message?: {
+                  id: string;
+                  text: string;
+                  injectedPrompts?: ScriptInjectedPrompt[];
+                  createdAt: number;
+                } | null;
                 relayAuthorized?: boolean;
                 companionWebStatus?: CompanionWebStatusSummary;
               }
@@ -1860,13 +1918,21 @@ export function AppView() {
               setRelayAuthorized(sc.relayAuthorized);
             }
             if (sc.companionWebStatus) {
+              if (typeof sc.companionWebStatus.desktopHeavyActive === 'boolean') {
+                setDesktopHeavyActive(sc.companionWebStatus.desktopHeavyActive);
+              }
               setData((prev) => (prev ? { ...prev, companionWebStatus: sc.companionWebStatus } : prev));
             }
             if (sc.message && !imPendingRef.current && !sendingRef.current && sendTextToChatRef.current) {
-              setStatusMsg('收到手机伴侣消息，正在触发演绎...');
+              setStatusMsg(
+                sidePaneRelayStandby
+                  ? '收到本机浏览器重前端指令，正在触发 Antigravity 落笔...'
+                  : '收到本地客户端消息，正在触发演绎...',
+              );
               void sendTextToChatRef.current(sc.message.text, {
                 source: 'ui',
                 companionId: sc.message.id,
+                precomputedInjectedPrompts: sc.message.injectedPrompts,
               });
             }
           }
@@ -1875,16 +1941,101 @@ export function AppView() {
         }
       }
       if (!cancelled) {
-        timer = window.setTimeout(pollCompanion, imPendingRef.current ? 4000 : 2000);
+        timer = window.setTimeout(
+          pollCompanion,
+          imPendingRef.current ? 3000 : sidePaneRelayStandby ? 1100 : 2000,
+        );
       }
     };
 
-    timer = window.setTimeout(pollCompanion, relayTokenEpoch > 0 ? 150 : 800);
+    timer = window.setTimeout(pollCompanion, relayTokenEpoch > 0 ? 150 : 600);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [companionRelayActive, relayTokenEpoch]);
+  }, [companionRelayActive, relayTokenEpoch, sidePaneRelayStandby, canMessage]);
+
+  async function handleLaunchDesktopBrowser() {
+    const app = appRef.current;
+    if (!app || launchingBrowser) return;
+    setLaunchingBrowser(true);
+    try {
+      const res = await callAppTool(app, 'story_app_launch_desktop_browser', { openWindow: true });
+      const sc = res?.structuredContent as
+        | {
+            ok?: boolean;
+            opened?: boolean;
+            launchUrl?: string;
+            error?: string;
+            companionWebStatus?: CompanionWebStatusSummary;
+          }
+        | undefined;
+      if (res?.isError || !sc?.ok) {
+        setStatusMsg(`启动本机浏览器重前端失败：${sc?.error || '请检查本机环回端口是否被占用'}`);
+        return;
+      }
+      if (sc.launchUrl) setDesktopLaunchUrl(sc.launchUrl);
+      setDesktopHeavyActive(true);
+      if (sc.companionWebStatus) {
+        setData((prev) =>
+          prev
+            ? {
+                ...prev,
+                companionWebStatus: sc.companionWebStatus,
+                config: {
+                  ...prev.config,
+                  companionWeb: {
+                    enabled: true,
+                    bindMode: 'loopback',
+                    port: sc.companionWebStatus!.port,
+                    publicTunnel: false,
+                  },
+                },
+              }
+            : prev,
+        );
+      }
+      setStatusMsg(
+        sc.opened
+          ? '已在本机浏览器打开重前端（127.0.0.1），当前侧边栏已自动切入轻量发话中继态'
+          : '本机 127.0.0.1 重前端已就绪，若浏览器未自动弹出请点击「复制本机直连地址」在浏览器打开',
+      );
+    } catch (err) {
+      setStatusMsg(`启动本机浏览器重前端失败：${String(err)}`);
+    } finally {
+      setLaunchingBrowser(false);
+    }
+  }
+
+  async function handleSetHeavyFrontendMode(active: boolean) {
+    const app = appRef.current;
+    if (!app) return;
+    try {
+      const res = await callAppTool(app, 'story_app_set_heavy_frontend_mode', { active });
+      const sc = res?.structuredContent as
+        | { ok?: boolean; desktopHeavyActive?: boolean; companionWebStatus?: CompanionWebStatusSummary }
+        | undefined;
+      if (res?.isError || !sc?.ok) {
+        setStatusMsg(active ? '切换浏览器重前端失败' : '收回侧边栏渲染权失败');
+        return;
+      }
+      setDesktopHeavyActive(active);
+      if (sc.companionWebStatus) {
+        setData((prev) => (prev ? { ...prev, companionWebStatus: sc.companionWebStatus } : prev));
+      }
+      if (!companionMode && !active) {
+        setStatusMsg('已收回至侧边栏轻前端渲染，正在同步最新楼层与变量...');
+        await callTool('story_app_bootstrap', {});
+      } else if (desktopBrowserMode && !active) {
+        setStatusMsg('已将渲染权交还 Antigravity 侧边栏，本页脚本与音频已静默');
+      } else if (desktopBrowserMode && active) {
+        setStatusMsg('已重新接管本机浏览器重前端渲染，正在同步最新状态...');
+        await callTool('story_app_bootstrap', {});
+      }
+    } catch (err) {
+      setStatusMsg(`切换渲染模式失败：${String(err)}`);
+    }
+  }
 
   async function callTool(
     name: string, args: Record<string, unknown>, options?: { throwOnError?: boolean; timeout?: number },
@@ -2014,7 +2165,12 @@ export function AppView() {
 
   async function sendTextToChat(
     rawText: string,
-    origin?: { source?: 'ui' | 'im'; imTarget?: ImTargetRef; companionId?: string },
+    origin?: {
+      source?: 'ui' | 'im';
+      imTarget?: ImTargetRef;
+      companionId?: string;
+      precomputedInjectedPrompts?: ScriptInjectedPrompt[];
+    },
   ) {
     const text = rawText.trim();
     if (!text || sendingRef.current || pendingSend) return;
@@ -2046,10 +2202,25 @@ export function AppView() {
     setPendingSend(text);
     try {
       if (app instanceof CompanionAppClient) {
-        setStatusMsg('已通过加密通道发送至电脑端 Antigravity，等待落笔并自动同步...');
-        const delivery = await app.sendCompanionInput(text);
+        let browserInjectedPrompts: ScriptInjectedPrompt[] = [];
+        if (
+          !renderPausedInThisWindow &&
+          frontend &&
+          frontend.helperScripts.length > 0 &&
+          runtimeReady &&
+          runtimeRef.current
+        ) {
+          setStatusMsg('正在本机浏览器运行卡片战前脚本与副模型解析...');
+          try {
+            browserInjectedPrompts = await runtimeRef.current.prepareGeneration(text, 'normal');
+          } catch {
+            browserInjectedPrompts = [];
+          }
+        }
+        setStatusMsg('已通过 127.0.0.1 本机加密通道发送至 Antigravity，等待落笔并自动同步...');
+        const delivery = await app.sendCompanionInput(text, browserInjectedPrompts);
         if (!delivery.ok) {
-          throw new Error(delivery.error ?? '电脑端未能接收消息，原指令已放回输入框');
+          throw new Error(delivery.error ?? 'Antigravity 侧边栏中继未能接收消息，原指令已放回输入框');
         }
         companionPendingIdRef.current = delivery.id ?? null;
         return;
@@ -2063,8 +2234,15 @@ export function AppView() {
         submissionId = `${id.slice(0, 8)}-${id.slice(8, 12)}-${id.slice(12, 16)}-${id.slice(16, 20)}-${id.slice(20)}`;
       }
       submissionIdRef.current = submissionId;
-      let injectedPrompts: ScriptInjectedPrompt[] = [];
-      if (frontend && frontend.helperScripts.length > 0 && runtimeReady && runtimeRef.current) {
+      let injectedPrompts: ScriptInjectedPrompt[] = origin?.precomputedInjectedPrompts ?? [];
+      if (
+        injectedPrompts.length === 0 &&
+        !renderPausedInThisWindow &&
+        frontend &&
+        frontend.helperScripts.length > 0 &&
+        runtimeReady &&
+        runtimeRef.current
+      ) {
         setStatusMsg('正在运行卡片战前脚本与副模型解析...');
         try {
           injectedPrompts = await runtimeRef.current.prepareGeneration(text, 'normal');
@@ -2928,7 +3106,7 @@ export function AppView() {
     activeCard?.id, activePreset?.id, activeCard?.helperScripts, activePreset?.helperScripts,
     data?.globalHelperScripts?.filter(script => script.enabled),
   ]), [activeCard, activePreset, data?.globalHelperScripts]);
-  const needsFrontend = !data?.panelPreview && Boolean(
+  const needsFrontend = !renderPausedInThisWindow && !data?.panelPreview && Boolean(
     activeCard?.hasHelperScripts || activeCard?.hasFrontendHtml ||
     activePreset?.helperScripts?.some(s => s.enabled) || data?.globalHelperScripts?.some(s => s.enabled)
   );
@@ -3144,7 +3322,7 @@ export function AppView() {
     await eventSource.emit(ST_EVENT_TYPES.WORLDINFO_UPDATED, name, fresh.entries);
   }
   const persistExtensionSettingsNow = useCallback(async () => {
-    if (companionMode) return;
+    if (mobileCompanionMode) return;
     const app = appRef.current;
     if (!app) return;
     if (!extSettingsReadyRef.current) {
@@ -3611,7 +3789,7 @@ export function AppView() {
     };
   }, [handleApiProxy, handleExportFile, saveSettingsDebounced]);
 
-  const hostMountEnabled = !companionMode && Boolean(data) && !data!.panelPreview && data!.config.allowHostDomHelperMount !== false;
+  const hostMountEnabled = !mobileCompanionMode && !renderPausedInThisWindow && Boolean(data) && !data!.panelPreview && data!.config.allowHostDomHelperMount !== false;
   hostMountEnabledRef.current = hostMountEnabled;
   const hostDomModulePatchEnabled = hostMountEnabled;
   const userDisplayRegexScripts = useMemo(
@@ -4651,8 +4829,19 @@ export function AppView() {
       ? scopedVarsRef.current
       : (data.scopedVariables ?? scopedVarsRef.current);
 
+  const totalEnabledHelperChars =
+    (activeCard?.helperScripts ?? [])
+      .filter((s) => s.enabled)
+      .reduce((sum, s) => sum + (s.charLength || 0), 0) +
+    (activePreset?.helperScripts ?? [])
+      .filter((s) => s.enabled)
+      .reduce((sum, s) => sum + (s.charLength || 0), 0);
+
   return (
-    <div className={`app-shell${companionMode ? ' is-companion-web' : ''}`} style={shellStyle}>
+    <div
+      className={`app-shell${mobileCompanionMode ? ' is-companion-web' : ''}${desktopBrowserMode ? ' is-desktop-browser' : ''}`}
+      style={shellStyle}
+    >
       {helperNotice && (
         <dialog ref={noticeDialog} aria-label="卡片提示" className="card-box helper-notice" onClose={() => setHelperNotice('')}>
           <p>{helperNotice}</p>
@@ -4715,6 +4904,7 @@ export function AppView() {
       )}
       <div id="form_sheld" style={{ display: 'contents' }} />
       {hostMountEnabled && <div id="sheld" style={{ display: 'contents' }} />}
+      {!renderPausedInThisWindow && (
       <MvuZodRuntimeHost
         ref={runtimeRef}
         onNotice={setHelperNotice}
@@ -4745,7 +4935,8 @@ export function AppView() {
         onSchemaCountChange={setMvuSchemaCount}
         onScriptError={handleScriptError}
       />
-      {companionMode ? (
+      )}
+      {mobileCompanionMode ? (
         <CompanionMobileHeader
           tab={tab}
           onSelectTab={setTab}
@@ -4794,8 +4985,57 @@ export function AppView() {
           )}
           <span>{activeCard ? activeCard.name : 'TavernInAGY'}</span>
           <span className="badge">{data.config.enabled ? 'RP 运行中' : '已暂停'}</span>
+          {desktopBrowserMode && (
+            <>
+              <span className="badge badge-browser-mode">🌐 浏览器重前端 · 127.0.0.1</span>
+              <span className={`badge ${companionDesktopOnline ? 'companion-badge-ok' : 'companion-badge-offline'}`}>
+                {companionDesktopOnline ? '● 侧栏中继在线' : '○ 等待 AGY /rp'}
+              </span>
+            </>
+          )}
+          {sidePaneRelayStandby && (
+            <span className="badge badge-browser-mode">⚡ 轻量发话中继态</span>
+          )}
         </div>
         <div className="row" style={{ gap: 4 }}>
+          {!companionMode ? (
+            sidePaneRelayStandby ? (
+              <button
+                className="btn btn-xs btn-primary"
+                title="收回至 Antigravity 侧边栏轻前端渲染，并自动静默浏览器标签页脚本"
+                onClick={() => void handleSetHeavyFrontendMode(false)}
+              >
+                ↩ 收回侧栏渲染
+              </button>
+            ) : (
+              <button
+                className="btn btn-xs"
+                disabled={launchingBrowser}
+                title="在本机浏览器（127.0.0.1 严格环回）打开完整重前端，侧边栏自动转为轻量发话中继态"
+                onClick={() => void handleLaunchDesktopBrowser()}
+              >
+                {launchingBrowser ? '拉起中...' : '🌐 浏览器重前端'}
+              </button>
+            )
+          ) : desktopBrowserMode ? (
+            browserRenderPaused ? (
+              <button
+                className="btn btn-xs btn-primary"
+                title="重新由当前本机浏览器接管大型卡片渲染"
+                onClick={() => void handleSetHeavyFrontendMode(true)}
+              >
+                🌐 重新接管重前端
+              </button>
+            ) : (
+              <button
+                className="btn btn-xs"
+                title="停止本页脚本与音频，将渲染无缝交还 Antigravity 侧边栏轻前端"
+                onClick={() => void handleSetHeavyFrontendMode(false)}
+              >
+                ↩ 切回侧栏轻前端
+              </button>
+            )
+          ) : null}
           {readOnly && newestTurnId && frontend?.helperScripts.some(script => script.enabled) && (
             <button className="btn btn-xs" disabled={!runtimeReady || Boolean(data.statBeforePreview)}
               title="让当前助手用本楼数据结算一次，仅在此阅读器预览"
@@ -4871,7 +5111,7 @@ export function AppView() {
           <button className="btn btn-xs" onClick={() => setNewOrigins([])} aria-label="关闭资源域名提示">关闭</button>
         </aside>
       )}
-      {!companionMode && (
+      {!mobileCompanionMode && (
       <div className="tabs">
         <button className={`tab-btn ${tab === 'chat' ? 'active' : ''}`} onClick={() => setTab('chat')}>
           正文<span className="tab-extra"> ({data.storyTurns?.length ?? 0})</span>
@@ -4898,7 +5138,154 @@ export function AppView() {
       </div>
       )}
 
-      {tab === 'chat' && (
+      {!companionMode &&
+        !sidePaneRelayStandby &&
+        tab === 'chat' &&
+        totalEnabledHelperChars >= 3 * 1024 * 1024 &&
+        dismissedHeavyHintCardId !== cardKey && (
+          <div className="heavy-frontend-hint-bar" role="status">
+            <span>
+              当前角色卡含大型前端脚本（{(totalEnabledHelperChars / (1024 * 1024)).toFixed(1)} MB），可一键交由本机 <code>127.0.0.1</code> 浏览器独立进程渲染，侧边栏保持无感发话中继
+            </span>
+            <div className="row" style={{ gap: 6, flexShrink: 0 }}>
+              <button
+                type="button"
+                className="btn btn-xs btn-primary"
+                disabled={launchingBrowser}
+                onClick={() => void handleLaunchDesktopBrowser()}
+              >
+                {launchingBrowser ? '拉起中...' : '🌐 切换至浏览器重前端'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-xs"
+                onClick={() => setDismissedHeavyHintCardId(cardKey)}
+              >
+                暂不提示
+              </button>
+            </div>
+          </div>
+        )}
+
+      {tab === 'chat' && renderPausedInThisWindow && (
+        <div className="main-scroll">
+          <div className="card-box relay-standby-card">
+            <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>
+              <strong>
+                {sidePaneRelayStandby
+                  ? '⚡ 侧边栏已切换至轻量发话中继态（本机浏览器重前端渲染中）'
+                  : '↩ 当前渲染权已交还 Antigravity 侧边栏（轻前端模式）'}
+              </strong>
+              <span className="companion-pill ok">🔒 127.0.0.1 纯本机环回 · 零远程暴露</span>
+            </div>
+            <div className="muted" style={{ fontSize: 12.5, lineHeight: 1.65 }}>
+              {sidePaneRelayStandby
+                ? '为避免双端同时加载大型脚本、播放重复音频或产生变量写回冲突，侧边栏已自动卸载重型 iframe 与助手运行时；您在 Chrome / Edge 中的发话与选项点击仍会通过本侧栏实时触发 Antigravity 落笔。'
+                : '本标签页的重型卡片脚本与音频已自动静默卸载，避免与 Antigravity 侧边栏产生双端冲突。您可以直接关闭此标签页，或随时点击下方按钮重新在本机浏览器接管。'}
+            </div>
+            <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>
+              <span className="companion-pill muted-pill">
+                当前角色：{activeCard?.name || '未选择'}
+              </span>
+              <span className="companion-pill muted-pill">
+                存档：{data.chatSlots?.find((s) => s.slotId === (data.activeChatSlot || 'default'))?.label || `${currentTurns.length} 轮`}
+              </span>
+              {sidePaneRelayStandby ? (
+                <>
+                  <span className={`companion-pill ${canMessage && relayAuthorized !== false ? 'ok' : 'warn'}`}>
+                    {canMessage
+                      ? relayAuthorized === false
+                        ? '⚠️ 当前窗口未绑定 /rp（请在左侧发送 /rp）'
+                        : '● 侧栏发话中继在线'
+                      : '⚠️ 请从对话窗口打开侧栏以启用发话中继'}
+                  </span>
+                  <span className="companion-pill muted-pill">
+                    已连本机浏览器：{data.companionWebStatus?.connectedClients ?? 0}
+                  </span>
+                </>
+              ) : (
+                <span className={`companion-pill ${companionDesktopOnline ? 'ok' : 'warn'}`}>
+                  {companionDesktopOnline ? '● Antigravity 侧栏在线' : '○ 等待 Antigravity 侧栏'}
+                </span>
+              )}
+            </div>
+
+            {pendingSend && (
+              <div className="relay-standby-pending">
+                <div>🕯️ {activeCard?.name ?? '角色'} 正在落笔构思中……（完成后将自动推送至浏览器重前端）</div>
+                <button className="btn btn-xs" type="button" onClick={() => void restorePendingInput()}>
+                  {submissionIdRef.current ? '取消等待并恢复输入' : '结束侧栏等待'}
+                </button>
+              </div>
+            )}
+
+            {currentTurns.length > 0 && (() => {
+              const latest = currentTurns[currentTurns.length - 1];
+              const plainPreview = (latest.narrative || '')
+                .replace(/<[^>]+>/g, ' ')
+                .replace(/\s+/g, ' ')
+                .trim();
+              return (
+                <div className="relay-standby-preview">
+                  <div className="muted" style={{ fontSize: 11.5, marginBottom: 4 }}>
+                    最新进度 · 第 #{latest.index} 楼（纯文本摘要）
+                  </div>
+                  <div style={{ fontSize: 12.5, lineHeight: 1.6 }}>
+                    {plainPreview.length > 220 ? `${plainPreview.slice(0, 220)}…` : plainPreview || '（本楼为组件/富文本内容，请在浏览器重前端查看）'}
+                  </div>
+                </div>
+              );
+            })()}
+
+            <div className="row" style={{ flexWrap: 'wrap', gap: 8, justifyContent: 'flex-start', marginTop: 4 }}>
+              {sidePaneRelayStandby ? (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-primary"
+                    disabled={launchingBrowser}
+                    onClick={() => void handleLaunchDesktopBrowser()}
+                  >
+                    {launchingBrowser ? '正在打开...' : '↗ 重新打开浏览器重前端'}
+                  </button>
+                  {desktopLaunchUrl && (
+                    <button
+                      type="button"
+                      className="btn btn-xs"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText?.(desktopLaunchUrl).then(() => {
+                          setCopiedLaunchUrl(true);
+                          window.setTimeout(() => setCopiedLaunchUrl(false), 1800);
+                        }).catch(() => {});
+                      }}
+                    >
+                      {copiedLaunchUrl ? '已复制本机直连地址' : '复制本机直连地址'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    onClick={() => void handleSetHeavyFrontendMode(false)}
+                  >
+                    ↩ 收回至侧边栏渲染（切回轻前端）
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-xs btn-primary"
+                  onClick={() => void handleSetHeavyFrontendMode(true)}
+                >
+                  🌐 重新在此浏览器接管重前端
+                </button>
+              )}
+            </div>
+            <div className="status-banner" style={{ marginTop: 4 }}>{statusMsg}</div>
+          </div>
+        </div>
+      )}
+
+      {tab === 'chat' && !renderPausedInThisWindow && (
         <>
           {hasMvuInfo && (
             <div className="mvu-strip">
@@ -4922,7 +5309,7 @@ export function AppView() {
 
         </>
       )}
-      {(tab === 'chat' || panelScope) && <div className="chat-stream" style={tab === 'chat' ? undefined : { display: 'none' }}>
+      {((tab === 'chat' && !renderPausedInThisWindow) || panelScope) && <div className="chat-stream" style={tab === 'chat' && !renderPausedInThisWindow ? undefined : { display: 'none' }}>
         {tab === 'chat' && (
           <>
             {!activeCard && (
@@ -5070,6 +5457,7 @@ export function AppView() {
                       onReplaceWorldbook={handleReplaceWorldbook}
                       onMutateMessages={handleMutateMessages}
                       onSelectGreeting={selectGreeting}
+                      onNotice={setHelperNotice}
                     />
                   )}
                   {allGreetings.length > 1 && (
@@ -5194,6 +5582,7 @@ export function AppView() {
                           onGetWorldbook={handleGetWorldbook}
                           onReplaceWorldbook={handleReplaceWorldbook}
                           onMutateMessages={handleMutateMessages}
+                          onNotice={setHelperNotice}
                         />
                       ) : (
                         t.userMessage
@@ -5317,6 +5706,7 @@ export function AppView() {
                         onGetWorldbook={handleGetWorldbook}
                         onReplaceWorldbook={handleReplaceWorldbook}
                         onMutateMessages={handleMutateMessages}
+                        onNotice={setHelperNotice}
                       />
                     )}
                   </div>}
@@ -5356,9 +5746,9 @@ export function AppView() {
         )}
         {tab === 'chat' && <div ref={chatEndRef} />}
       </div>}
-      {tab === 'chat' && (
+      {tab === 'chat' && !renderPausedInThisWindow && (
         <>
-          <div id="send_form" className={`composer-dock${companionMode && mobileToolsOpen ? ' cm-tools-open' : ''}`}>
+          <div id="send_form" className={`composer-dock${mobileCompanionMode && mobileToolsOpen ? ' cm-tools-open' : ''}`}>
             <div id="qr--bar" className="script-shortcuts">
               {hostMountEnabled && (
                 <button
@@ -5415,7 +5805,7 @@ export function AppView() {
               </details>
             )}
             <div className="composer-row">
-              {companionMode && (
+              {mobileCompanionMode && (
                 <button
                   type="button"
                   className={`cm-tools-toggle ${mobileToolsOpen ? 'is-open' : ''}`}
@@ -5431,10 +5821,10 @@ export function AppView() {
                 id="send_textarea"
                 ref={composerRef}
                 className="composer-input"
-                rows={companionMode ? 1 : undefined}
+                rows={mobileCompanionMode ? 1 : undefined}
                 placeholder={
                   canMessage
-                    ? companionMode
+                    ? mobileCompanionMode
                       ? '输入对话或行动...'
                       : '请在本框内直接输入发送'
                     : readOnly
@@ -5594,7 +5984,7 @@ export function AppView() {
               </div>
             </div>
 
-            {!companionMode && (
+            {!mobileCompanionMode && (
               <div className="muted" style={{ fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                 {statusMsg}
               </div>
@@ -5602,7 +5992,7 @@ export function AppView() {
           </div>
         </>
       )}
-      {companionMode && <CompanionMobileToast message={statusMsg} />}
+      {mobileCompanionMode && <CompanionMobileToast message={statusMsg} />}
 
       <UserPersonas open={tab === 'personas'} request={requestPersonas} onSnapshot={onPersonaSnapshot}
         refresh={personaRefresh} pending={Boolean(pendingSend)} />
@@ -7153,13 +7543,15 @@ export function AppView() {
                     config={data.config.companionWeb}
                     status={data.companionWebStatus}
                     relayAuthorized={relayAuthorized}
+                    onLaunchDesktopBrowser={handleLaunchDesktopBrowser}
+                    onReclaimSidePaneRender={() => handleSetHeavyFrontendMode(false)}
                     onSave={async (patch) => {
                       const ok = await callTool('story_app_update_companion_web', patch as Record<string, unknown>);
                       if (ok) {
                         setStatusMsg(
                           patch.enabled === false
-                            ? '手机伴侣（PWA）服务已关闭'
-                            : '手机伴侣（PWA）配置已更新',
+                            ? '本机 127.0.0.1 浏览器重前端服务已关闭'
+                            : '本机 127.0.0.1 浏览器重前端配置已更新',
                         );
                       }
                     }}
@@ -7175,7 +7567,7 @@ export function AppView() {
                           prev ? { ...prev, companionWebStatus: sc.companionWebStatus } : prev,
                         );
                       }
-                      setStatusMsg('配对码已重置，旧设备登录会话已全部失效');
+                      setStatusMsg('本机加密会话密钥已重置，旧浏览器会话已全部失效');
                     }}
                   />
 

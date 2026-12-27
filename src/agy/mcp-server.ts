@@ -1,6 +1,16 @@
+/**
+ * Copyright 2026 FACK-ANTHROPEEC
+ * Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+ *
+ * Modified by 3059-gyyy (2026):
+ * - Enforced strict local-only policy (disabled remote IM bridge runtime & locked web service to 127.0.0.1 loopback)
+ * - Added story_app_launch_desktop_browser & story_app_set_heavy_frontend_mode App actions for seamless Light <-> Heavy handoff
+ */
+
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
@@ -578,6 +588,9 @@ const companionWebManager = {
   reportDesktopSendOutcome: (
     ...args: Parameters<InstanceType<typeof CompanionWebModule.CompanionWebManager>['reportDesktopSendOutcome']>
   ) => getHeavySubsystems().companionWebManager.reportDesktopSendOutcome(...args),
+  setDesktopHeavyActive: (active: boolean) =>
+    getHeavySubsystems().companionWebManager.setDesktopHeavyActive(active),
+  getDesktopLaunchUrl: () => getHeavySubsystems().companionWebManager.getDesktopLaunchUrl(),
   stop: () => (heavySubsystems ? heavySubsystems.companionWebManager.stop() : Promise.resolve()),
 };
 
@@ -5357,9 +5370,13 @@ registerAppAction(
   }) => {
     if (imBridge) {
       const current = resolveImBridgeConfig(storage.getConfig().imBridge);
+      // Strict local-only security policy: never enable remote IM inbound/outbound bridge at runtime
       const merged: ImBridgeConfig = resolveImBridgeConfig({
         ...current,
         ...imBridge,
+        enabled: false,
+        inboundEnabled: false,
+        outboundEnabled: false,
         outputFormat: { ...current.outputFormat, ...(imBridge.outputFormat ?? {}) },
         telegram: { ...current.telegram, ...(imBridge.telegram ?? {}) },
         feishu: { ...current.feishu, ...(imBridge.feishu ?? {}) },
@@ -5368,29 +5385,12 @@ registerAppAction(
       });
       storage.saveConfig({ imBridge: merged });
     }
-    if (clearTelegramBotToken) {
-      storage.saveImSecrets({ telegramBotToken: '' });
-    } else if (telegramBotToken !== undefined && telegramBotToken.trim().length > 0) {
-      storage.saveImSecrets({ telegramBotToken: telegramBotToken.trim() });
-    }
-    if (clearFeishuAppSecret) {
-      storage.saveImSecrets({ feishuAppSecret: '' });
-    } else if (feishuAppSecret !== undefined && feishuAppSecret.trim().length > 0) {
-      storage.saveImSecrets({ feishuAppSecret: feishuAppSecret.trim() });
-    }
-    if (clearDiscordBotToken) {
-      storage.saveImSecrets({ discordBotToken: '' });
-    } else if (discordBotToken !== undefined && discordBotToken.trim().length > 0) {
-      storage.saveImSecrets({ discordBotToken: discordBotToken.trim() });
-    }
-    if (clearMatrixAccessToken) {
-      storage.saveImSecrets({ matrixAccessToken: '' });
-    } else if (matrixAccessToken !== undefined && matrixAccessToken.trim().length > 0) {
-      storage.saveImSecrets({ matrixAccessToken: matrixAccessToken.trim() });
-    }
-    imRelayManager.syncNow();
+    if (clearTelegramBotToken) storage.saveImSecrets({ telegramBotToken: '' });
+    if (clearFeishuAppSecret) storage.saveImSecrets({ feishuAppSecret: '' });
+    if (clearDiscordBotToken) storage.saveImSecrets({ discordBotToken: '' });
+    if (clearMatrixAccessToken) storage.saveImSecrets({ matrixAccessToken: '' });
     return {
-      content: [{ type: 'text', text: 'im bridge updated' }],
+      content: [{ type: 'text', text: 'remote im bridge disabled by strict local-only policy' }],
       structuredContent: buildBootstrapPayload(),
     };
   },
@@ -5400,21 +5400,22 @@ registerAppAction(
   'story_app_im_test_send',
   {
     title: 'Send External IM Connectivity Test',
-    description: 'Send a test message to the configured Telegram/Feishu/Discord/Matrix target and return the delivery result.',
+    description: 'Disabled under strict local-only security policy.',
     inputSchema: {},
     _meta: APP_ONLY_META,
   },
   async () => {
-    const result = await sendImTestMessage(storage);
+    await ensureHeavySubsystems();
+    const detail = '严格纯本地安全策略已物理禁用远程 IM 桥接，不发起任何外部 IM 连接。';
     return {
-      content: [{ type: 'text', text: result.detail }],
+      content: [{ type: 'text', text: detail }],
       structuredContent: {
-        ok: result.ok,
-        detail: result.detail,
-        chunksSent: result.chunksSent,
+        ok: false,
+        detail,
+        chunksSent: 0,
         imBridgeStatus: buildSanitizedImBridgeStatus(storage),
       },
-      ...(result.ok ? {} : { isError: true }),
+      isError: true,
     };
   },
 );
@@ -5424,7 +5425,7 @@ registerAppAction(
   {
     title: 'Poll External IM Inbound Relay Queue',
     description:
-      'Refreshes sidebar relay heartbeat; pops the next queued inbound only when the sidebar belongs to the active /rp window and is ready.',
+      'Refreshes sidebar relay heartbeat; remote IM network listeners are disabled under strict local-only policy.',
     inputSchema: {
       takeMessage: z.boolean().default(false),
       paneId: z.string().optional(),
@@ -5433,6 +5434,7 @@ registerAppAction(
     _meta: APP_ONLY_META,
   },
   async ({ takeMessage, paneId, rpRelayToken }) => {
+    await ensureHeavySubsystems();
     const shared = storage.getSession(DEFAULT_SESSION_ID);
     const auth = authorizeRelayPane(shared, storage.getConfig(), { paneId, rpRelayToken });
     if (auth.sessionDirty) {
@@ -5444,9 +5446,7 @@ registerAppAction(
         relayHeartbeatAt: Date.now(),
       }));
     }
-    imRelayManager.syncNow();
-    // Mirror the story-director's latest playful progress note onto the IM progress line (relay poll tick).
-    await syncImProgressFromTranscript(storage).catch(() => undefined);
+    // Never start any external IM network watcher (imRelayManager.syncNow omitted under strict local-only policy).
     const status = buildSanitizedImBridgeStatus(storage);
     const shouldPopForRelay = auth.authorized && takeMessage && status.effectiveOwner === 'relay';
     const message = shouldPopForRelay ? popNextReadyInboundMessage(storage) : null;
@@ -5903,8 +5903,8 @@ registerAppAction(
 registerAppAction(
   'story_app_update_companion_web',
   {
-    title: 'Update Companion Web PWA Server Settings',
-    description: 'Enable/disable or reconfigure the optional Companion PWA web server and public HTTPS tunnel.',
+    title: 'Update Local Loopback Browser Server Settings',
+    description: 'Enable/disable or configure the 127.0.0.1 loopback-only Desktop Browser Heavy Frontend server.',
     inputSchema: {
       enabled: z.boolean().optional(),
       bindMode: z.enum(['lan', 'loopback']).optional(),
@@ -5913,20 +5913,124 @@ registerAppAction(
     },
     _meta: APP_ONLY_META,
   },
-  async ({ enabled, bindMode, port, publicTunnel }) => {
+  async ({ enabled, port }) => {
+    await ensureHeavySubsystems();
     const current = resolveCompanionWebConfig(storage.getConfig().companionWeb);
     const next = resolveCompanionWebConfig({
       ...current,
       ...(enabled !== undefined ? { enabled } : {}),
-      ...(bindMode !== undefined ? { bindMode } : {}),
+      bindMode: 'loopback',
+      publicTunnel: false,
       ...(port !== undefined ? { port } : {}),
-      ...(publicTunnel !== undefined ? { publicTunnel } : {}),
     });
     storage.saveConfig({ companionWeb: next });
     await companionWebManager.syncFromConfig(next);
     return {
-      content: [{ type: 'text', text: next.enabled ? 'Companion web enabled' : 'Companion web disabled' }],
+      content: [{ type: 'text', text: next.enabled ? 'Local browser server enabled' : 'Local browser server disabled' }],
       structuredContent: buildBootstrapPayload(),
+    };
+  },
+);
+
+function openLocalLoopbackBrowser(url: string): Promise<boolean> {
+  if (!/^http:\/\/127\.0\.0\.1:\d+\//.test(url)) {
+    return Promise.resolve(false);
+  }
+  return new Promise((resolve) => {
+    const done = (err: Error | null) => resolve(!err);
+    try {
+      if (process.platform === 'win32') {
+        execFile('rundll32.exe', ['url.dll,FileProtocolHandler', url], { windowsHide: true }, done);
+      } else if (process.platform === 'darwin') {
+        execFile('open', [url], done);
+      } else {
+        execFile('xdg-open', [url], done);
+      }
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+registerAppAction(
+  'story_app_launch_desktop_browser',
+  {
+    title: 'Launch Local Desktop Browser Heavy Frontend',
+    description:
+      'Starts the strict 127.0.0.1 loopback server if needed, marks desktop browser heavy rendering active, and opens the pre-paired local URL in the OS default browser.',
+    inputSchema: {
+      openWindow: z.boolean().optional().default(true),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ openWindow }) => {
+    await ensureHeavySubsystems();
+    const current = resolveCompanionWebConfig(storage.getConfig().companionWeb);
+    const next = resolveCompanionWebConfig({
+      ...current,
+      enabled: true,
+      bindMode: 'loopback',
+      publicTunnel: false,
+    });
+    if (!current.enabled || current.bindMode !== 'loopback' || current.publicTunnel) {
+      storage.saveConfig({ companionWeb: next });
+    }
+    let status = await companionWebManager.syncFromConfig(next);
+    if (!status.running) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: status.lastError || '无法启动本机 127.0.0.1 浏览器重前端服务' }],
+        structuredContent: {
+          ok: false,
+          error: status.lastError || '无法启动本机 127.0.0.1 浏览器重前端服务',
+          companionWebStatus: status,
+        },
+      };
+    }
+    status = companionWebManager.setDesktopHeavyActive(true);
+    const launchUrl = companionWebManager.getDesktopLaunchUrl();
+    if (!launchUrl) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: '生成本机直连地址失败' }],
+        structuredContent: { ok: false, error: '生成本机直连地址失败', companionWebStatus: status },
+      };
+    }
+    const opened = openWindow ? await openLocalLoopbackBrowser(launchUrl) : false;
+    return {
+      content: [{ type: 'text', text: opened ? 'opened local browser' : 'ready local browser url' }],
+      structuredContent: {
+        ok: true,
+        opened,
+        launchUrl,
+        port: status.port,
+        companionWebStatus: status,
+      },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_set_heavy_frontend_mode',
+  {
+    title: 'Switch Rendering Ownership Between Side-Pane Light and Browser Heavy Frontend',
+    description:
+      'Atomically switches active script/widget rendering ownership between the local Desktop Browser (active=true) and the Antigravity Side-Pane (active=false) to prevent dual BGM and state races.',
+    inputSchema: {
+      active: z.boolean(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ active }) => {
+    await ensureHeavySubsystems();
+    const companionWebStatus = companionWebManager.setDesktopHeavyActive(active);
+    return {
+      content: [{ type: 'text', text: active ? 'browser heavy active' : 'sidepane light reclaimed' }],
+      structuredContent: {
+        ok: true,
+        desktopHeavyActive: active,
+        companionWebStatus,
+      },
     };
   },
 );
@@ -6812,7 +6916,7 @@ async function main() {
     void ensureHeavySubsystems()
       .then(async (subsystems) => {
         if (stopping) return;
-        subsystems.imRelayManager.startWatchLoop();
+        // Strict local-only security policy: do NOT start remote IM watch loops; only sync 127.0.0.1 loopback server.
         await subsystems.companionWebManager.syncFromConfig();
       })
       .catch((err) => {

@@ -1,3 +1,11 @@
+/**
+ * Copyright 2026 FACK-ANTHROPEEC
+ * Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+ *
+ * Modified by 3059-gyyy (2026):
+ * - Forwarded tavern:alert and tavern:toast sandbox notices to host onNotice callback
+ */
+
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { RegexScript } from '../core/types';
 import { replyToApiProxy, type SandboxApiProxy } from './sandbox-api-proxy';
@@ -63,6 +71,7 @@ interface FloorRendererProps {
   onReplaceWorldbook?: (bookName: string, entries: SandboxWorldbookEntry[], allowEmpty?: boolean) => void;
   onSelectGreeting?: (index: number) => void;
   onMutateMessages?: SandboxMessageMutator;
+  onNotice?: (text: string) => void;
 }
 
 function renderProseText(text: string, keyPrefix: string) {
@@ -186,6 +195,7 @@ function InlineRegexWidget({
   onReplaceWorldbook,
   onSelectGreeting,
   onMutateMessages,
+  onNotice,
 }: {
   eager?: boolean;
   cardContext?: FloorRendererProps['cardContext'];
@@ -214,6 +224,7 @@ function InlineRegexWidget({
   onReplaceWorldbook?: (bookName: string, entries: SandboxWorldbookEntry[], allowEmpty?: boolean) => void;
   onSelectGreeting?: (index: number) => void;
   onMutateMessages?: SandboxMessageMutator;
+  onNotice?: (text: string) => void;
 }) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const [height, setHeight] = useState<number>(120);
@@ -228,6 +239,8 @@ function InlineRegexWidget({
       if (!msg || typeof msg !== 'object' || msg.widgetId !== widgetId) return;
       if (msg.type === 'tavern:apiProxy') {
         void replyToApiProxy(evt.source as Window, msg, onApiProxy);
+      } else if ((msg.type === 'tavern:alert' || msg.type === 'tavern:toast') && typeof msg.text === 'string') {
+        if (msg.text.trim()) onNotice?.(msg.text.trim());
       } else if (msg.type === 'tavern:helperControl') {
         replyToHelperControl(evt.source as Window, msg, onHelperControl);
       } else if (msg.type === 'tavern:exportFile' && typeof msg.filename === 'string' && typeof msg.content === 'string') {
@@ -306,7 +319,7 @@ function InlineRegexWidget({
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [mounted, widgetId, onSendMessage, onSetInput, onUpdateStatData, onGetWorldbook, onReplaceWorldbook, onSelectGreeting, onMutateMessages, onApiProxy, onHelperControl, onExportFile]);
+  }, [mounted, widgetId, onSendMessage, onSetInput, onUpdateStatData, onGetWorldbook, onReplaceWorldbook, onSelectGreeting, onMutateMessages, onApiProxy, onHelperControl, onExportFile, onNotice]);
 
   // Push live stat updates into the mounted iframe without rebuilding srcDoc
   useEffect(() => {
@@ -410,6 +423,7 @@ function SandboxedProseBlock({
   onSetInput,
   onUpdateStatData,
   onSelectGreeting,
+  onNotice,
 }: {
   eager?: boolean;
   cardContext?: FloorRendererProps['cardContext'];
@@ -432,6 +446,7 @@ function SandboxedProseBlock({
   onSetInput?: (text: string) => void;
   onUpdateStatData?: SandboxStatUpdate;
   onSelectGreeting?: (index: number) => void;
+  onNotice?: (text: string) => void;
 }) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const [height, setHeight] = useState<number>(180);
@@ -446,6 +461,8 @@ function SandboxedProseBlock({
       if (!msg || typeof msg !== 'object' || msg.widgetId !== widgetId) return;
       if (msg.type === 'tavern:apiProxy') {
         void replyToApiProxy(evt.source as Window, msg, onApiProxy);
+      } else if ((msg.type === 'tavern:alert' || msg.type === 'tavern:toast') && typeof msg.text === 'string') {
+        if (msg.text.trim()) onNotice?.(msg.text.trim());
       } else if (msg.type === 'tavern:helperControl') {
         replyToHelperControl(evt.source as Window, msg, onHelperControl);
       } else if (msg.type === 'tavern:exportFile' && typeof msg.filename === 'string' && typeof msg.content === 'string') {
@@ -476,7 +493,7 @@ function SandboxedProseBlock({
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [mounted, widgetId, onSendMessage, onSetInput, onUpdateStatData, onSelectGreeting, onApiProxy, onHelperControl, onExportFile]);
+  }, [mounted, widgetId, onSendMessage, onSetInput, onUpdateStatData, onSelectGreeting, onApiProxy, onHelperControl, onExportFile, onNotice]);
 
   useEffect(() => {
     if (!mounted) return;
@@ -575,6 +592,7 @@ export function FloorRenderer({
   onReplaceWorldbook,
   onSelectGreeting,
   onMutateMessages,
+  onNotice,
 }: FloorRendererProps) {
   const { cleanNarrative, resolvedSummary } = useMemo(() => {
     if (placement === 1) {
@@ -675,6 +693,7 @@ export function FloorRenderer({
                 onSetInput={onSetInput}
                 onUpdateStatData={onUpdateStatData}
                 onSelectGreeting={onSelectGreeting}
+                onNotice={onNotice}
               />
             );
           }
@@ -726,6 +745,7 @@ export function FloorRenderer({
             onReplaceWorldbook={onReplaceWorldbook}
             onSelectGreeting={onSelectGreeting}
             onMutateMessages={onMutateMessages}
+            onNotice={onNotice}
           />
         );
       })}

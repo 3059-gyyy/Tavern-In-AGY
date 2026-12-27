@@ -4,7 +4,7 @@ import { describe, it, expect } from 'vitest';
 import { z as zod4 } from 'zod4';
 import { readableMvuData } from '../src/core/mvu-data.js';
 import { applyMvuUpdates, extractInitVarFromLorebooks, extractInitVarFromText, getByDotPath, setByDotPath, unsetByDotPath } from '../src/core/mvu-engine.js';
-import { buildProseBeautifierSrcDoc, isProseBeautifierScript } from '../src/ui/sandbox-shim.js';
+import { buildProseBeautifierSrcDoc, buildSandboxedSrcDoc, isProseBeautifierScript } from '../src/ui/sandbox-shim.js';
 import { renderEjsTemplate } from '../src/core/ejs-engine.js';
 import { evaluateMacros } from '../src/core/macro-engine.js';
 import { parseCharacterCardJson, parseCharacterCardPng } from '../src/core/card-parser.js';
@@ -413,5 +413,59 @@ describe('Synthetic MVU + EJS + Extension Card Integration', () => {
       },
     );
     expect(out).toBe('姓名:苏莱娅|好感:88');
+  });
+
+  it('supports MVU JSONPatch insert, delta, and move ops while enforcing readonly `_` protection', () => {
+    const init = {
+      主角: {
+        银两: 20,
+        好感: [10, '初识'],
+        武学: {},
+        行囊: ['旧剑'],
+        待装备: { 千机伞: { 品阶: '奇物' } },
+        _锁死: 1,
+      },
+    };
+    const reply = `<update>
+<JSONPatch>
+[
+  {"op": "insert", "path": "/主角/武学/无相画骨功", "value": {"境界": "二境"}},
+  {"op": "insert", "path": "/主角/行囊/-", "value": "通灵玉佩"},
+  {"op": "delta", "path": "/主角/银两", "value": -5},
+  {"op": "delta", "path": "/主角/好感", "value": 8},
+  {"op": "move", "from": "/主角/待装备/千机伞", "to": "/主角/已装备/千机伞"},
+  {"op": "delta", "path": "/主角/_锁死", "value": 99},
+  {"op": "move", "from": "/主角/_锁死", "path": "/主角/泄露"}
+]
+</JSONPatch>
+</update>`;
+
+    const commands: Array<{ type: string; args: string[] }> = [];
+    const res = applyMvuUpdates(init, reply, { onCommand: (cmd) => commands.push(cmd) });
+    expect(res.appliedCount).toBe(5);
+    expect(res.rejectedPaths).toEqual(['/主角/_锁死', '/主角/_锁死']);
+    const hero = res.statData.主角 as Record<string, unknown>;
+    expect(hero.武学).toEqual({ 无相画骨功: { 境界: '二境' } });
+    expect(hero.行囊).toEqual(['旧剑', '通灵玉佩']);
+    expect(hero.银两).toBe(15);
+    expect(hero.好感).toEqual([18, '初识']);
+    expect(hero.待装备).toEqual({});
+    expect(hero.已装备).toEqual({ 千机伞: { 品阶: '奇物' } });
+    expect(hero._锁死).toBe(1);
+    expect(commands.some((c) => c.type === 'insert')).toBe(true);
+    expect(commands.some((c) => c.type === 'add')).toBe(true);
+  });
+
+  it('injects alert bridge, hidden-helper rAF proxy, and opaque-origin Storage fallback into sandbox srcDoc', () => {
+    const helperHtml = buildSandboxedSrcDoc('<div>helper</div>', {
+      helperRuntime: true,
+      widgetId: 'mvu-helper-1',
+      charName: 'Char',
+      userName: 'User',
+      statData: {},
+    });
+    expect(helperHtml).toContain("type: 'tavern:alert'");
+    expect(helperHtml).toContain('window.parent.requestAnimationFrame.bind(window.parent)');
+    expect(helperHtml).toContain('installSafeStorageFallback');
   });
 });

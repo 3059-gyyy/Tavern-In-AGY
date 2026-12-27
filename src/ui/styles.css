@@ -1424,7 +1424,68 @@ body {
   border-color: rgba(93, 155, 103, 0.45) !important;
 }
 
+/*
+ * Copyright 2026 FACK-ANTHROPEEC
+ * Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+ *
+ * Modified by 3059-gyyy (2026):
+ * - Added styles for Local Desktop Browser Heavy Mode, Heavy-Script Hint Bar, and Side-Pane Relay Standby Card
+ */
+
 .companion-badge-offline {
   color: #c94f4f !important;
   border-color: rgba(201, 79, 79, 0.45) !important;
+}
+
+.app-shell.is-desktop-browser {
+  max-width: 1400px;
+  margin: 0 auto;
+  border-left: 1px solid var(--ink-border);
+  border-right: 1px solid var(--ink-border);
+}
+
+.badge-browser-mode {
+  color: var(--ink-accent);
+  border-color: rgba(198, 134, 66, 0.5);
+  background: rgba(198, 134, 66, 0.12);
+}
+
+.heavy-frontend-hint-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 12px;
+  font-size: 12px;
+  color: var(--ink-text);
+  background: rgba(198, 134, 66, 0.08);
+  border-bottom: 1px solid var(--ink-border);
+}
+
+.relay-standby-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+}
+
+.relay-standby-pending {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 4px;
+  border: 1px solid rgba(198, 134, 66, 0.4);
+  background: rgba(198, 134, 66, 0.09);
+  font-size: 12.5px;
+}
+
+.relay-standby-preview {
+  padding: 10px 12px;
+  border-radius: 4px;
+  border: 1px dashed var(--ink-border-strong);
+  background: rgba(255, 255, 255, 0.02);
 }

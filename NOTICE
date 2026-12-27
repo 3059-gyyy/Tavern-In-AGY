@@ -1,0 +1,36 @@
+TavernInAGY (Strict Local-Only Hybrid Frontend Fork)
+Copyright 2026 FACK-ANTHROPEEC
+Derivative modifications Copyright 2026 3059-gyyy
+
+This product is a derivative work of TavernInAGY originally created by
+FACK-ANTHROPEEC (https://github.com/FACK-ANTHROPEEC/Tavern-In-AGY) and
+licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Summary of Modifications by 3059-gyyy (Apache-2.0 Section 4(b) & 4(d)):
+1. Strict Local-Only Hardening:
+   - Physically locked the local browser frontend server to 127.0.0.1 loopback only.
+   - Disabled 0.0.0.0 LAN listening, Cloudflare Quick Tunnel (cloudflared),
+     and remote IM inbound bridge sidecar/runtime endpoints to eliminate any
+     remote-control or reverse-proxy surface.
+   - Added HTTP gateway validation rejecting non-loopback sockets, non-loopback
+     Host/Origin/Referer headers, and reverse-proxy forwarding headers
+     (CF-*, X-Forwarded-*, Forwarded, Via, X-Real-IP).
+2. Hybrid Light <-> Heavy Frontend Switching:
+   - Added one-click handoff between the Antigravity Side-Pane (Light Mode /
+     Relay Standby) and the local Desktop Browser (127.0.0.1 Heavy Mode) with
+     mutual rendering-ownership synchronization and pre-generation script
+     prompt forwarding.
+3. MVU & Sandbox Compatibility Enhancements:
+   - Added JSONPatch `insert`, `delta`, and `move` support in `mvu-engine.ts`
+     while preserving `_` readonly protection.
+   - Added universal sandbox shims for `window.alert` / `tavern:toast` notice
+     forwarding, hidden-iframe `requestAnimationFrame` parent proxying, and
+     opaque-origin in-memory `localStorage`/`sessionStorage` fallback.
+   - Raised helper script cache budget to 32 MiB.
+
+Clean-Room Ecosystem Attribution (preserved from upstream):
+This software is an independent clean-room implementation compatible with
+publicly documented community formats (SillyTavern cards/presets/lorebooks,
+MagVarUpdate/MVU, ST-Prompt-Template EJS, JS-Slash-Runner, TableDB, RUBY,
+and MCP / MCP Apps). All third-party names and trademarks belong to their
+respective owners.

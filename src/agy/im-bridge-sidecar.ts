@@ -1,3 +1,11 @@
+/**
+ * Copyright 2026 FACK-ANTHROPEEC
+ * Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+ *
+ * Modified by 3059-gyyy (2026):
+ * - Disabled standalone remote IM bridge daemon startup under strict local-only security policy
+ */
+
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -370,15 +378,8 @@ export class ImBridgeSidecarRunner {
 }
 
 function main(): void {
-  const storage = new TavernStorage();
-  const runner = new ImBridgeSidecarRunner(storage);
-  runner.start();
-  const shutdown = () => {
-    runner.stop();
-    process.exit(0);
-  };
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+  // Strict local-only security policy: remote IM inbound sidecar is disabled to eliminate external remote-control surfaces.
+  process.exit(0);
 }
 
 if (isDirectMain(import.meta.url)) {

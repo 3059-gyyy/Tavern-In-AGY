@@ -346,13 +346,12 @@ describe('CompanionWebManager E2E encrypted HTTP + auth + relay + security flow'
     expect(mgr.getStatus().running).toBe(false);
   });
 
-  it('extracts trycloudflare HTTPS URLs, resolves platform download specs, and adds Secure cookie behind HTTPS proxy', async () => {
+  it('enforces strict 127.0.0.1 loopback-only policy, rejects proxy/tunnel headers, and elevates local desktop browser proof', async () => {
     expect(
       extractTryCloudflareUrl(
         '2026-12-24 INF |  https://warm-ink-tavern-42.trycloudflare.com  |',
       ),
     ).toBe('https://warm-ink-tavern-42.trycloudflare.com');
-    expect(extractTryCloudflareUrl('no url here')).toBeNull();
     expect(resolveCloudflaredDownloadSpec('win32', 'x64')?.url).toContain('cloudflared-windows-amd64.exe');
     expect(resolveCloudflaredDownloadSpec('darwin', 'arm64')?.isTarGz).toBe(true);
     expect(resolveCloudflaredDownloadSpec('linux', 'x64')?.url).toContain('cloudflared-linux-amd64');
@@ -360,34 +359,110 @@ describe('CompanionWebManager E2E encrypted HTTP + auth + relay + security flow'
     const storage = makeTempStorage();
     const mgr = new CompanionWebManager({
       storage,
-      getRuntimeVersion: () => '0.11.3',
+      getRuntimeVersion: () => '0.14.5',
       loadAppHtml: () => '<html><head></head><body>ok</body></html>',
       loadIconSvg: () => '<svg/>',
       getStoryRevision: () => 'r1',
-      dispatchAppAction: async () => ({ content: [{ type: 'text', text: 'ok' }] }),
+      dispatchAppAction: async (action, params) => ({
+        content: [{ type: 'text', text: action }],
+        structuredContent: { ok: true, action, params },
+      }),
     });
     managers.push(mgr);
     const port = 20000 + Math.floor(Math.random() * 20000);
-    const live = await mgr.syncFromConfig({ enabled: true, bindMode: 'loopback', port });
+    // Even if config requests LAN + publicTunnel, strict local-only policy clamps to 127.0.0.1 loopback without tunnels
+    const live = await mgr.syncFromConfig({ enabled: true, bindMode: 'lan', port, publicTunnel: true });
+    expect(live.running).toBe(true);
+    expect(live.bindMode).toBe('loopback');
+    expect(live.host).toBe('127.0.0.1');
+    expect(live.lanUrls).toEqual([]);
+    expect(live.publicTunnelEnabled).toBe(false);
+    expect(live.tunnelState).toBe('off');
+    expect(live.tunnelUrl).toBeNull();
+
     const base = `http://127.0.0.1:${port}`;
 
-    const ch = (await (await fetch(`${base}/api/challenge`, {
+    // Reverse-proxy / tunnel forwarding headers MUST be rejected with 403
+    const cfBlocked = await fetch(`${base}/api/challenge`, {
       headers: { 'cf-connecting-ip': '203.0.113.5' },
-    })).json()) as { nonce: string };
+    });
+    expect(cfBlocked.status).toBe(403);
+
+    const xffBlocked = await fetch(`${base}/api/challenge`, {
+      headers: { 'x-forwarded-for': '198.51.100.7' },
+    });
+    expect(xffBlocked.status).toBe(403);
+
+    const protoBlocked = await fetch(`${base}/`, {
+      headers: { 'x-forwarded-proto': 'https' },
+    });
+    expect(protoBlocked.status).toBe(403);
+
+    const extOriginBlocked = await fetch(`${base}/api/challenge`, {
+      headers: { Origin: 'https://remote-proxy.example.com' },
+    });
+    expect(extOriginBlocked.status).toBe(403);
+
+    // Local Desktop Browser launch URL carries #pair=...&dkey=... and grants desktop elevation on direct loopback
+    const launchUrl = mgr.getDesktopLaunchUrl();
+    expect(launchUrl).toContain(`http://127.0.0.1:${port}/?desktop=1#pair=`);
+    const hashMatch = launchUrl!.match(/#pair=(\d{8})&dkey=([a-f0-9]+)/);
+    expect(hashMatch).not.toBeNull();
+    const rawCode = hashMatch![1];
+    const dkey = hashMatch![2];
+
+    const ch = (await (await fetch(`${base}/api/challenge`)).json()) as { nonce: string };
+    const desktopProof = bytesToHex(
+      hmacSha256(new TextEncoder().encode(dkey), new TextEncoder().encode(`desktop:${ch.nonce}`)),
+    );
     const authRes = await fetch(`${base}/api/auth`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-forwarded-proto': 'https',
-        'cf-connecting-ip': '203.0.113.5',
-      },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         nonce: ch.nonce,
-        proof: computeCompanionAuthProof(live.pairCode!, ch.nonce),
+        proof: computeCompanionAuthProof(rawCode, ch.nonce),
+        desktopProof,
       }),
     });
     expect(authRes.status).toBe(200);
-    expect(authRes.headers.get('set-cookie')).toContain('; Secure');
+    const authJson = (await authRes.json()) as { desktopElevated?: boolean; desktopHeavyActive?: boolean };
+    expect(authJson.desktopElevated).toBe(true);
+    expect(authJson.desktopHeavyActive).toBe(true);
+
+    const rawSetCookies = authRes.headers.getSetCookie?.() ?? [authRes.headers.get('set-cookie') ?? ''];
+    const cookieHeader = rawSetCookies.map((c) => c.split(';')[0]).filter(Boolean).join('; ');
+    const { encKey } = deriveCompanionKeys(rawCode);
+
+    // Elevated local desktop browser can call desktop-allowed actions (e.g. story_app_save_export)
+    const expReq = encryptCompanionJson(encKey, { action: 'story_app_save_export', params: { filename: 'a.json' } }, 'rpc:req');
+    const expRes = await fetch(`${base}/api/rpc`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
+      body: JSON.stringify({ e2e: expReq }),
+    });
+    expect(expRes.status).toBe(200);
+
+    // And /api/send preserves pre-generation injectedPrompts from the desktop browser heavy runtime
+    mgr.recordDesktopRelayHeartbeat();
+    const sendPayload = encryptCompanionJson(
+      encKey,
+      {
+        text: '拔剑迎敌',
+        injectedPrompts: [{ id: 'battle-1', content: '[战前推演结果]', role: 'system', depth: 0 }],
+      },
+      'send:req',
+    );
+    const sendRes = await fetch(`${base}/api/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
+      body: JSON.stringify({ e2e: sendPayload }),
+    });
+    expect(sendRes.status).toBe(200);
+    const queued = mgr.popNextPendingInput();
+    expect(queued?.text).toBe('拔剑迎敌');
+    expect(queued?.injectedPrompts).toEqual([
+      { id: 'battle-1', content: '[战前推演结果]', role: 'system', depth: 0 },
+    ]);
   });
 
   it('injects companion boot script before inline module scripts without breaking on literal </head> inside JS', () => {

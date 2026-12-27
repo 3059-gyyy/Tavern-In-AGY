@@ -1,10 +1,18 @@
+/**
+ * Copyright 2026 FACK-ANTHROPEEC
+ * Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+ *
+ * Modified by 3059-gyyy (2026):
+ * - Raised helper script cache budget to 32 MiB for heavy interactive character cards
+ */
+
 import type { CardFrontendPayload, HelperScriptItem } from './TavernFrontendHost';
 
 export type HelperScriptCache = ReadonlyMap<string, { hash: string; text: string }>;
 
 // Only keep text from one successful load, not iframe/runtime state. Limit retained
 // UTF-16 code units and entry count even when a large imported library is active.
-const MAX_SCRIPT_CHARS = 2 * 1024 * 1024;
+const MAX_SCRIPT_CHARS = 32 * 1024 * 1024;
 const MAX_SCRIPT_ENTRIES = 128;
 
 function restoreScripts(payload: CardFrontendPayload, cache: HelperScriptCache): CardFrontendPayload | null {

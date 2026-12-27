@@ -1,3 +1,11 @@
+/**
+ * Copyright 2026 FACK-ANTHROPEEC
+ * Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+ *
+ * Modified by 3059-gyyy (2026):
+ * - Bridged tavern:toast alongside tavern:alert into host onNotice callback
+ */
+
 import React, { useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef } from 'react';
 import { normalizeScriptButtons } from '../core/helper-scripts';
 import type { ScriptInjectedPrompt, TavernHelperScriptButton } from '../core/types';
@@ -164,8 +172,8 @@ export function MvuZodRuntimeHost({
       if (evt.source !== iframeRef.current?.contentWindow) return;
       const msg = evt.data;
       if (!msg || typeof msg !== 'object' || msg.widgetId !== widgetId) return;
-      if (msg.type === 'tavern:alert' && typeof msg.text === 'string') {
-        onNotice?.(msg.text);
+      if ((msg.type === 'tavern:alert' || msg.type === 'tavern:toast') && typeof msg.text === 'string') {
+        if (msg.text.trim()) onNotice?.(msg.text.trim());
       } else if (msg.type === 'tavern:restartHelperRuntime') {
         onRestartRequested?.();
       } else if (msg.type === 'tavern:apiProxy') {

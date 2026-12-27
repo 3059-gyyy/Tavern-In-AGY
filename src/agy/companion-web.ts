@@ -1,3 +1,13 @@
+/**
+ * Copyright 2026 FACK-ANTHROPEEC
+ * Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+ *
+ * Modified by 3059-gyyy (2026):
+ * - Enforced strict 127.0.0.1 loopback-only binding and disabled LAN 0.0.0.0 & Cloudflare public tunnels
+ * - Added anti-reverse-proxy / anti-tunnel / Host & Origin gateway firewall
+ * - Added local Desktop Browser Heavy Frontend elevation proof, 128 MiB RPC limit, injectedPrompts relay, and render handoff state
+ */
+
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -5,11 +15,13 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import {
+  bytesToHex,
   computeCompanionAuthProof,
   decryptCompanionJson,
   deriveCompanionKeys,
   encryptCompanionJson,
   formatCompanionPairCode,
+  hmacSha256,
   normalizeCompanionPairCode,
 } from '../core/companion-crypto.js';
 import { MCP_REQUEST_CHUNK_ACTION, MCP_RESPONSE_CHUNK_ACTION } from '../core/mcp-response-chunker.js';
@@ -20,21 +32,22 @@ import {
   type CompanionBindMode,
   type CompanionWebConfig,
   type CompanionWebStatusSummary,
+  type ScriptInjectedPrompt,
 } from '../core/types.js';
-import { CloudflareQuickTunnelManager } from './companion-tunnel.js';
 import { isDirectorBusy } from './im-dispatcher.js';
 
 export const COMPANION_RELAY_HEARTBEAT_TTL_MS = 20_000;
 export const COMPANION_SEND_MIN_INTERVAL_MS = 2_500;
 const SESSION_COOKIE_NAME = 'tavern_companion_session';
+const DESKTOP_COOKIE_NAME = 'tavern_desktop_elevated';
 const SESSION_MAX_AGE_SEC = 30 * 24 * 60 * 60;
 const CHALLENGE_TTL_MS = 60_000;
 const MAX_ACTIVE_CHALLENGES = 200;
 const AUTH_WINDOW_MS = 5 * 60_000;
 const AUTH_MAX_FAILURES_PER_IP = 10;
 const AUTH_MAX_FAILURES_GLOBAL = 30;
-const MAX_RPC_BODY_BYTES = 16 * 1024 * 1024;
-const MAX_SEND_BODY_BYTES = 128 * 1024;
+const MAX_RPC_BODY_BYTES = 128 * 1024 * 1024;
+const MAX_SEND_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_AUTH_BODY_BYTES = 4 * 1024;
 const MAX_SSE_CLIENTS = 16;
 
@@ -58,7 +71,7 @@ export const BLOCKED_COMPANION_ACTIONS = new Set<string>([
   'story_app_merge_card_attributes',
 ]);
 
-/** Sensitive top-level config fields that cannot be modified from a remote Companion client. */
+/** Sensitive top-level config fields that cannot be modified from a non-elevated Companion client. */
 const RESTRICTED_CONFIG_KEYS = new Set<string>([
   'allowExternalApiProxy',
   'allowHostDomHelperMount',
@@ -67,15 +80,106 @@ const RESTRICTED_CONFIG_KEYS = new Set<string>([
   'managedExtensions',
 ]);
 
+/** Actions explicitly permitted for an authenticated local Desktop Browser Heavy Frontend session (`dkey` + direct loopback). */
+const DESKTOP_ELEVATED_ALLOWED_ACTIONS = new Set<string>([
+  'story_app_cancel_submission',
+  'story_app_save_export',
+  'story_app_managed_extension',
+  'story_app_st_media',
+  'story_app_save_extension_settings',
+  'story_app_merge_card_attributes',
+  'story_app_set_heavy_frontend_mode',
+]);
+
+const DESKTOP_ELEVATED_ALLOWED_CONFIG_KEYS = new Set<string>([
+  'allowExternalApiProxy',
+  'allowHostDomHelperMount',
+  'managedExtensions',
+]);
+
+const FORBIDDEN_PROXY_HEADERS = [
+  'cf-connecting-ip',
+  'cf-ray',
+  'cf-visitor',
+  'x-forwarded-for',
+  'x-forwarded-host',
+  'x-forwarded-proto',
+  'forwarded',
+  'via',
+  'x-real-ip',
+  'true-client-ip',
+] as const;
+
+const LOOPBACK_HOST_HEADER_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i;
+
+function isLoopbackHostname(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return lower === '127.0.0.1' || lower === 'localhost' || lower === '[::1]' || lower === '::1';
+}
+
+/**
+ * Enforces strict local-only loopback access and blocks any reverse-proxy, public tunnel,
+ * forwarded header, external Host/Origin, or DNS-rebinding attempt.
+ */
+export function verifyStrictLocalLoopbackRequest(
+  req: http.IncomingMessage,
+): { ok: true } | { ok: false; reason: string } {
+  const remote = req.socket?.remoteAddress ?? '';
+  const isLoopSocket =
+    remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+  if (!isLoopSocket) {
+    return { ok: false, reason: 'Local loopback socket required (127.0.0.1 / ::1 only)' };
+  }
+  for (const h of FORBIDDEN_PROXY_HEADERS) {
+    if (req.headers[h] !== undefined) {
+      return {
+        ok: false,
+        reason: `Reverse-proxy and remote tunnel forwarding (${h}) are strictly disabled by local-only security policy`,
+      };
+    }
+  }
+  const hostHeader = typeof req.headers.host === 'string' ? req.headers.host.trim() : '';
+  if (!hostHeader || !LOOPBACK_HOST_HEADER_RE.test(hostHeader)) {
+    return {
+      ok: false,
+      reason: 'Non-loopback Host header rejected (127.0.0.1 / localhost only)',
+    };
+  }
+  for (const hdr of ['origin', 'referer'] as const) {
+    const raw = req.headers[hdr];
+    if (typeof raw === 'string' && raw.trim()) {
+      try {
+        const parsed = new URL(raw);
+        if (!isLoopbackHostname(parsed.hostname)) {
+          return {
+            ok: false,
+            reason: `External ${hdr} rejected by strict local-only policy`,
+          };
+        }
+      } catch {
+        return { ok: false, reason: `Malformed ${hdr} header rejected` };
+      }
+    }
+  }
+  return { ok: true };
+}
+
+function computeDesktopElevationProof(desktopToken: string, nonce: string): string {
+  const enc = new TextEncoder();
+  return bytesToHex(hmacSha256(enc.encode(desktopToken), enc.encode(`desktop:${nonce}`)));
+}
+
 interface CompanionSecretRecord {
   pairCode: string;
   sessionSecret: string;
+  desktopToken: string;
   updatedAt: string;
 }
 
 export interface CompanionQueuedInput {
   id: string;
   text: string;
+  injectedPrompts?: ScriptInjectedPrompt[];
   createdAt: number;
 }
 
@@ -178,30 +282,15 @@ function parseCookies(cookieHeader: string | undefined): Record<string, string> 
   return out;
 }
 
-function isSameOriginPost(req: http.IncomingMessage, allowedTunnelUrl?: string | null): boolean {
+function isSameOriginPost(req: http.IncomingMessage): boolean {
+  const check = verifyStrictLocalLoopbackRequest(req);
+  if (!check.ok) return false;
   const origin = req.headers.origin;
   if (!origin) return true;
   const host = req.headers.host;
   if (!host) return false;
   try {
-    const parsedHost = new URL(origin).host.toLowerCase();
-    if (parsedHost === host.toLowerCase()) return true;
-    const remote = req.socket.remoteAddress ?? '';
-    const isLoopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
-    if (isLoopback) {
-      const fwdHostRaw = req.headers['x-forwarded-host'];
-      const fwdHost =
-        typeof fwdHostRaw === 'string' ? fwdHostRaw.split(',')[0]?.trim().toLowerCase() : '';
-      if (fwdHost && parsedHost === fwdHost) return true;
-      if (allowedTunnelUrl) {
-        try {
-          if (parsedHost === new URL(allowedTunnelUrl).host.toLowerCase()) return true;
-        } catch {
-          // ignore malformed tunnel url
-        }
-      }
-    }
-    return false;
+    return new URL(origin).host.toLowerCase() === host.toLowerCase();
   } catch {
     return false;
   }
@@ -305,13 +394,13 @@ export class CompanionWebManager {
   private actualPort: number | null = null;
   private lastError: string | undefined;
   private desktopRelayHeartbeatAt = 0;
+  private desktopHeavyActive = false;
   private pendingInput: CompanionQueuedInput | null = null;
   private lastSendAcceptedAt = 0;
   private readonly sseClients = new Set<http.ServerResponse>();
   private readonly challenges = new Map<string, number>();
   private readonly authFailuresByIp = new Map<string, number[]>();
   private authFailuresGlobal: number[] = [];
-  private readonly tunnel: CloudflareQuickTunnelManager;
   private watchTimer: NodeJS.Timeout | null = null;
   private pingTimer: NodeJS.Timeout | null = null;
   private lastBroadcastRevision = '';
@@ -326,10 +415,6 @@ export class CompanionWebManager {
 
   constructor(opts: CompanionWebManagerOptions) {
     this.opts = opts;
-    this.tunnel = new CloudflareQuickTunnelManager(opts.storage.rootDir, () => {
-      this.cachedQrKey = '';
-      this.cachedQrSvg = null;
-    });
   }
 
   private secretFilePath(): string {
@@ -347,11 +432,20 @@ export class CompanionWebManager {
           typeof parsed.sessionSecret === 'string' &&
           parsed.sessionSecret.length >= 32
         ) {
-          return {
+          const desktopToken =
+            typeof parsed.desktopToken === 'string' && parsed.desktopToken.length >= 32
+              ? parsed.desktopToken
+              : crypto.randomBytes(24).toString('hex');
+          const record: CompanionSecretRecord = {
             pairCode: normalizeCompanionPairCode(parsed.pairCode),
             sessionSecret: parsed.sessionSecret,
+            desktopToken,
             updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
           };
+          if (record.desktopToken !== parsed.desktopToken) {
+            this.persistSecretRecord(record);
+          }
+          return record;
         }
       }
     } catch {
@@ -360,17 +454,22 @@ export class CompanionWebManager {
     return this.writeFreshSecrets();
   }
 
-  private writeFreshSecrets(): CompanionSecretRecord {
-    const record: CompanionSecretRecord = {
-      pairCode: generatePairCode(8),
-      sessionSecret: crypto.randomBytes(32).toString('hex'),
-      updatedAt: new Date().toISOString(),
-    };
+  private persistSecretRecord(record: CompanionSecretRecord): void {
     const file = this.secretFilePath();
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const tmp = `${file}.tmp.${process.pid}.${Date.now()}`;
     fs.writeFileSync(tmp, JSON.stringify(record, null, 2), { encoding: 'utf8', mode: 0o600 });
     fs.renameSync(tmp, file);
+  }
+
+  private writeFreshSecrets(): CompanionSecretRecord {
+    const record: CompanionSecretRecord = {
+      pairCode: generatePairCode(8),
+      sessionSecret: crypto.randomBytes(32).toString('hex'),
+      desktopToken: crypto.randomBytes(24).toString('hex'),
+      updatedAt: new Date().toISOString(),
+    };
+    this.persistSecretRecord(record);
     this.cachedQrKey = '';
     this.cachedQrSvg = null;
     return record;
@@ -431,6 +530,30 @@ export class CompanionWebManager {
     return this.desktopRelayHeartbeatAt > 0 && now - this.desktopRelayHeartbeatAt <= COMPANION_RELAY_HEARTBEAT_TTL_MS;
   }
 
+  public isDesktopHeavyActive(): boolean {
+    return this.desktopHeavyActive;
+  }
+
+  public setDesktopHeavyActive(active: boolean): CompanionWebStatusSummary {
+    const next = Boolean(active);
+    if (this.desktopHeavyActive !== next) {
+      this.desktopHeavyActive = next;
+      this.broadcastEncryptedEvent({
+        type: 'heavy_mode',
+        desktopHeavyActive: next,
+        desktopRelayOnline: this.isDesktopRelayOnline(),
+        connectedClients: this.sseClients.size,
+      });
+    }
+    return this.getStatus();
+  }
+
+  public getDesktopLaunchUrl(): string | null {
+    if (!this.server || !this.runningConfig || !this.actualPort) return null;
+    const secrets = this.ensureSecrets();
+    return `http://127.0.0.1:${this.actualPort}/?desktop=1#pair=${secrets.pairCode}&dkey=${secrets.desktopToken}`;
+  }
+
   public popNextPendingInput(): CompanionQueuedInput | null {
     if (!this.pendingInput) return null;
     const next = this.pendingInput;
@@ -489,16 +612,7 @@ export class CompanionWebManager {
   }
 
   private clientIpKey(req: http.IncomingMessage): string {
-    const remote = req.socket.remoteAddress ?? 'unknown';
-    const isLoopback =
-      remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
-    if (isLoopback) {
-      const cfIp = req.headers['cf-connecting-ip'];
-      if (typeof cfIp === 'string' && cfIp.trim()) {
-        return `cf:${cfIp.trim()}`;
-      }
-    }
-    return remote;
+    return req.socket.remoteAddress ?? 'unknown';
   }
 
   private checkAuthRateLimit(ip: string, now = Date.now()): { allowed: boolean; retryAfterSec: number } {
@@ -556,6 +670,16 @@ export class CompanionWebManager {
     const cookies = parseCookies(req.headers.cookie);
     const secret = this.ensureSecrets().sessionSecret;
     return this.verifySessionCookie(cookies[SESSION_COOKIE_NAME], secret);
+  }
+
+  private isDesktopElevated(req: http.IncomingMessage): boolean {
+    if (!verifyStrictLocalLoopbackRequest(req).ok) return false;
+    const cookies = parseCookies(req.headers.cookie);
+    const secrets = this.ensureSecrets();
+    return (
+      this.verifySessionCookie(cookies[SESSION_COOKIE_NAME], secrets.sessionSecret) &&
+      this.verifySessionCookie(cookies[DESKTOP_COOKIE_NAME], `${secrets.sessionSecret}:desktop`)
+    );
   }
 
   private broadcastEncryptedEvent(payload: Record<string, unknown>): void {
@@ -653,13 +777,18 @@ export class CompanionWebManager {
     this.sendJson(res, status, { e2e });
   }
 
-  private getRenderedHtmlBuffers(authenticated: boolean, desktopRelayOnline: boolean): {
+  private getRenderedHtmlBuffers(
+    authenticated: boolean,
+    desktopRelayOnline: boolean,
+    desktopElevated: boolean,
+    desktopHeavyActive: boolean,
+  ): {
     plain: Buffer;
     gzip: Buffer;
   } {
     const rawHtml = this.opts.loadAppHtml();
     const version = this.opts.getRuntimeVersion();
-    const cacheKey = `${version}:${authenticated ? '1' : '0'}:${desktopRelayOnline ? '1' : '0'}:${rawHtml.length}`;
+    const cacheKey = `${version}:${authenticated ? '1' : '0'}:${desktopRelayOnline ? '1' : '0'}:${desktopElevated ? '1' : '0'}:${desktopHeavyActive ? '1' : '0'}:${rawHtml.length}`;
     if (this.cachedHtmlKey === cacheKey && this.cachedHtmlPlain && this.cachedHtmlGzip) {
       return { plain: this.cachedHtmlPlain, gzip: this.cachedHtmlGzip };
     }
@@ -667,6 +796,9 @@ export class CompanionWebManager {
       version,
       authenticated,
       desktopRelayOnline,
+      desktopElevated,
+      desktopHeavyActive,
+      localLoopbackOnly: true,
       e2e: true,
     });
     const rendered = injectCompanionBootIntoHtml(rawHtml, bootPayload);
@@ -679,6 +811,13 @@ export class CompanionWebManager {
   }
 
   private async handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    // Gateway firewall: enforce strict 127.0.0.1 local-only loopback and reject any reverse-proxy / tunnel headers
+    const localGuard = verifyStrictLocalLoopbackRequest(req);
+    if (!localGuard.ok) {
+      this.sendJson(res, 403, { error: localGuard.reason });
+      return;
+    }
+
     const method = (req.method ?? 'GET').toUpperCase();
     const rawUrl = req.url ?? '/';
     const parsedUrl = new URL(rawUrl, `http://${req.headers.host ?? '127.0.0.1'}`);
@@ -746,7 +885,7 @@ export class CompanionWebManager {
     }
 
     if (method === 'POST' && pathname === '/api/auth') {
-      if (!isSameOriginPost(req, this.tunnel.getSnapshot(Boolean(this.runningConfig?.publicTunnel)).url)) {
+      if (!isSameOriginPost(req)) {
         this.sendJson(res, 403, { error: 'Cross-origin requests are not allowed' });
         return;
       }
@@ -767,15 +906,17 @@ export class CompanionWebManager {
         this.sendJson(res, code, { error: err instanceof Error ? err.message : String(err) });
         return;
       }
-      let parsed: { nonce?: unknown; proof?: unknown };
+      let parsed: { nonce?: unknown; proof?: unknown; desktopProof?: unknown };
       try {
-        parsed = JSON.parse(bodyRaw || '{}') as { nonce?: unknown; proof?: unknown };
+        parsed = JSON.parse(bodyRaw || '{}') as { nonce?: unknown; proof?: unknown; desktopProof?: unknown };
       } catch {
         this.sendJson(res, 400, { error: 'Invalid JSON body' });
         return;
       }
       const nonce = typeof parsed.nonce === 'string' ? parsed.nonce.trim() : '';
       const proof = typeof parsed.proof === 'string' ? parsed.proof.trim().toLowerCase() : '';
+      const desktopProof =
+        typeof parsed.desktopProof === 'string' ? parsed.desktopProof.trim().toLowerCase() : '';
       if (!nonce || !proof || !this.consumeChallenge(nonce)) {
         this.recordAuthFailure(ip);
         this.sendJson(res, 403, { error: '配对挑战已过期，请重试。' });
@@ -785,30 +926,49 @@ export class CompanionWebManager {
       const expected = computeCompanionAuthProof(secrets.pairCode, nonce);
       if (!constantTimeEquals(proof, expected)) {
         this.recordAuthFailure(ip);
-        this.sendJson(res, 403, { error: '配对密钥不正确或已重置，请重新扫码或核对电脑端密钥。' });
+        this.sendJson(res, 403, { error: '配对密钥不正确或已重置，请重新打开浏览器重前端或核对密钥。' });
         return;
       }
+      const expectedDesktopProof = computeDesktopElevationProof(secrets.desktopToken, nonce);
+      const desktopElevated =
+        Boolean(desktopProof) && constantTimeEquals(desktopProof, expectedDesktopProof);
+
       this.clearAuthFailures(ip);
       const exp = Date.now() + SESSION_MAX_AGE_SEC * 1000;
       const cookieVal = this.signSessionCookie(secrets.sessionSecret, exp);
-      const isHttps = String(req.headers['x-forwarded-proto'] ?? '').toLowerCase() === 'https';
-      res.setHeader(
-        'Set-Cookie',
-        `${SESSION_COOKIE_NAME}=${encodeURIComponent(cookieVal)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${SESSION_MAX_AGE_SEC}${isHttps ? '; Secure' : ''}`,
-      );
-      this.sendJson(res, 200, { ok: true, desktopRelayOnline: this.isDesktopRelayOnline() });
+      const cookiesToSet = [
+        `${SESSION_COOKIE_NAME}=${encodeURIComponent(cookieVal)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_MAX_AGE_SEC}`,
+      ];
+      if (desktopElevated) {
+        const desktopCookieVal = this.signSessionCookie(`${secrets.sessionSecret}:desktop`, exp);
+        cookiesToSet.push(
+          `${DESKTOP_COOKIE_NAME}=${encodeURIComponent(desktopCookieVal)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_MAX_AGE_SEC}`,
+        );
+        this.setDesktopHeavyActive(true);
+      } else {
+        cookiesToSet.push(
+          `${DESKTOP_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`,
+        );
+      }
+      res.setHeader('Set-Cookie', cookiesToSet);
+      this.sendJson(res, 200, {
+        ok: true,
+        desktopRelayOnline: this.isDesktopRelayOnline(),
+        desktopElevated,
+        desktopHeavyActive: this.desktopHeavyActive,
+      });
       return;
     }
 
     if (method === 'POST' && pathname === '/api/logout') {
-      if (!isSameOriginPost(req, this.tunnel.getSnapshot(Boolean(this.runningConfig?.publicTunnel)).url)) {
+      if (!isSameOriginPost(req)) {
         this.sendJson(res, 403, { error: 'Cross-origin requests are not allowed' });
         return;
       }
-      res.setHeader(
-        'Set-Cookie',
-        `${SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`,
-      );
+      res.setHeader('Set-Cookie', [
+        `${SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`,
+        `${DESKTOP_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`,
+      ]);
       this.sendJson(res, 200, { ok: true });
       return;
     }
@@ -819,6 +979,8 @@ export class CompanionWebManager {
       const { plain, gzip } = this.getRenderedHtmlBuffers(
         this.isAuthenticated(req),
         this.isDesktopRelayOnline(),
+        this.isDesktopElevated(req),
+        this.desktopHeavyActive,
       );
       const acceptEncoding = String(req.headers['accept-encoding'] ?? '');
       res.statusCode = 200;
@@ -846,6 +1008,8 @@ export class CompanionWebManager {
           {
             ok: true,
             desktopRelayOnline: this.isDesktopRelayOnline(),
+            desktopElevated: this.isDesktopElevated(req),
+            desktopHeavyActive: this.desktopHeavyActive,
             storyRevision: this.safeGetRevision(),
             connectedClients: this.sseClients.size,
           },
@@ -874,6 +1038,7 @@ export class CompanionWebManager {
             type: 'status',
             storyRevision: this.safeGetRevision(),
             desktopRelayOnline: this.isDesktopRelayOnline(),
+            desktopHeavyActive: this.desktopHeavyActive,
             connectedClients: this.sseClients.size,
           },
           'sse:event',
@@ -890,10 +1055,11 @@ export class CompanionWebManager {
       }
 
       if (method === 'POST' && pathname === '/api/rpc') {
-        if (!isSameOriginPost(req, this.tunnel.getSnapshot(Boolean(this.runningConfig?.publicTunnel)).url)) {
+        if (!isSameOriginPost(req)) {
           this.sendJson(res, 403, { error: 'Cross-origin requests are not allowed' });
           return;
         }
+        const desktopElevated = this.isDesktopElevated(req);
         let bodyRaw = '';
         try {
           bodyRaw = await readBodyLimited(req, MAX_RPC_BODY_BYTES);
@@ -933,7 +1099,10 @@ export class CompanionWebManager {
           );
           return;
         }
-        if (BLOCKED_COMPANION_ACTIONS.has(action)) {
+        if (
+          BLOCKED_COMPANION_ACTIONS.has(action) &&
+          !(desktopElevated && DESKTOP_ELEVATED_ALLOWED_ACTIONS.has(action))
+        ) {
           this.sendEncryptedJson(
             res,
             403,
@@ -947,12 +1116,12 @@ export class CompanionWebManager {
             ? (parsed.params as Record<string, unknown>)
             : {};
 
-        // Strip desktop-only security switches if story_app_update_config is called remotely
+        // Strip desktop-only security switches unless session carries verified local desktop elevation
         let params = rawParams;
         if (action === 'story_app_update_config') {
           const filtered: Record<string, unknown> = {};
           for (const [k, v] of Object.entries(rawParams)) {
-            if (!RESTRICTED_CONFIG_KEYS.has(k)) {
+            if (!RESTRICTED_CONFIG_KEYS.has(k) || (desktopElevated && DESKTOP_ELEVATED_ALLOWED_CONFIG_KEYS.has(k))) {
               filtered[k] = v;
             }
           }
@@ -1001,7 +1170,7 @@ export class CompanionWebManager {
       }
 
       if (method === 'POST' && pathname === '/api/send') {
-        if (!isSameOriginPost(req, this.tunnel.getSnapshot(Boolean(this.runningConfig?.publicTunnel)).url)) {
+        if (!isSameOriginPost(req)) {
           this.sendJson(res, 403, { error: 'Cross-origin requests are not allowed' });
           return;
         }
@@ -1024,7 +1193,7 @@ export class CompanionWebManager {
           this.sendJson(res, 400, { error: 'Encrypted E2E envelope required' });
           return;
         }
-        const parsed = decryptCompanionJson<{ text?: unknown }>(
+        const parsed = decryptCompanionJson<{ text?: unknown; injectedPrompts?: unknown }>(
           this.getEncKey(),
           envelope.e2e,
           'send:req',
@@ -1038,12 +1207,29 @@ export class CompanionWebManager {
           this.sendEncryptedJson(res, 400, { error: '请输入要发送的内容' }, 'send:res');
           return;
         }
+        const injectedPrompts: ScriptInjectedPrompt[] = [];
+        if (Array.isArray(parsed.injectedPrompts)) {
+          for (const rawPrompt of parsed.injectedPrompts.slice(0, 32)) {
+            if (!rawPrompt || typeof rawPrompt !== 'object') continue;
+            const p = rawPrompt as Record<string, unknown>;
+            const content = typeof p.content === 'string' ? p.content.trim() : '';
+            if (!content) continue;
+            injectedPrompts.push({
+              id: typeof p.id === 'string' && p.id.trim() ? p.id.trim() : `inj-${injectedPrompts.length + 1}`,
+              content,
+              ...(typeof p.position === 'string' ? { position: p.position } : {}),
+              ...(typeof p.depth === 'number' && Number.isFinite(p.depth) ? { depth: p.depth } : {}),
+              ...(p.role === 'system' || p.role === 'user' || p.role === 'assistant' ? { role: p.role } : {}),
+              ...(typeof p.should_scan === 'boolean' ? { should_scan: p.should_scan } : {}),
+            });
+          }
+        }
         const now = Date.now();
         if (!this.isDesktopRelayOnline(now)) {
           this.sendEncryptedJson(
             res,
             503,
-            { error: '电脑端已开启 /rp 的侧边栏未在线，请先在电脑的 RP 对话窗口发送 /rp（或发一条消息）激活接管后再试。' },
+            { error: 'Antigravity 中已开启 /rp 的侧边栏中继未在线，请先在 RP 对话窗口发送 /rp 激活接管后再试。' },
             'send:res',
           );
           return;
@@ -1070,6 +1256,7 @@ export class CompanionWebManager {
         const item: CompanionQueuedInput = {
           id: crypto.randomUUID(),
           text,
+          ...(injectedPrompts.length > 0 ? { injectedPrompts } : {}),
           createdAt: now,
         };
         this.pendingInput = item;
@@ -1085,6 +1272,7 @@ export class CompanionWebManager {
   public async syncFromConfig(overrideConfig?: CompanionWebConfig): Promise<CompanionWebStatusSummary> {
     const cfg = resolveCompanionWebConfig(overrideConfig ?? this.opts.storage.getConfig().companionWeb);
     if (!cfg.enabled) {
+      this.desktopHeavyActive = false;
       await this.stop();
       this.lastError = undefined;
       return this.getStatus();
@@ -1093,28 +1281,20 @@ export class CompanionWebManager {
     const sameRunning =
       this.server &&
       this.runningConfig &&
-      this.runningConfig.bindMode === cfg.bindMode &&
       this.runningConfig.port === cfg.port;
     if (!sameRunning) {
       await this.stop();
       await this.start(cfg);
     } else if (this.runningConfig) {
-      this.runningConfig = { ...cfg };
-    }
-
-    if (this.server && this.actualPort) {
-      if (cfg.publicTunnel) {
-        await this.tunnel.start(this.actualPort);
-      } else {
-        await this.tunnel.stop();
-      }
+      this.runningConfig = { ...cfg, bindMode: 'loopback', publicTunnel: false };
     }
     return this.getStatus();
   }
 
   private async start(cfg: CompanionWebConfig): Promise<void> {
     this.ensureSecrets();
-    const host = cfg.bindMode === 'loopback' ? '127.0.0.1' : '0.0.0.0';
+    // Strict local-only security invariant: physically bind ONLY to 127.0.0.1 loopback
+    const host = '127.0.0.1';
     const srv = http.createServer((req, res) => {
       void this.handleRequest(req, res).catch((err) => {
         if (!res.headersSent) {
@@ -1145,7 +1325,7 @@ export class CompanionWebManager {
       });
       const addr = srv.address();
       this.server = srv;
-      this.runningConfig = { ...cfg };
+      this.runningConfig = { ...cfg, bindMode: 'loopback', publicTunnel: false };
       this.actualPort = addr && typeof addr === 'object' ? addr.port : cfg.port;
       this.lastError = undefined;
     } catch (err) {
@@ -1160,7 +1340,7 @@ export class CompanionWebManager {
       const code = (err as NodeJS.ErrnoException)?.code;
       this.lastError =
         code === 'EADDRINUSE'
-          ? `端口 ${cfg.port} 已被其他程序占用，请在下方更换端口后重试。`
+          ? `端口 ${cfg.port} 已被其他程序占用，请在设置中更换端口后重试。`
           : err instanceof Error
             ? err.message
             : String(err);
@@ -1168,7 +1348,6 @@ export class CompanionWebManager {
   }
 
   public async stop(): Promise<void> {
-    await this.tunnel.stop();
     this.clearTimers();
     for (const res of this.sseClients) {
       try {
@@ -1194,8 +1373,8 @@ export class CompanionWebManager {
     const cfg = resolveCompanionWebConfig(this.opts.storage.getConfig().companionWeb);
     const running = Boolean(this.server && this.runningConfig);
     const port = this.actualPort ?? cfg.port;
-    const bindMode: CompanionBindMode = this.runningConfig?.bindMode ?? cfg.bindMode;
-    const host = bindMode === 'loopback' ? '127.0.0.1' : '0.0.0.0';
+    const bindMode: CompanionBindMode = 'loopback';
+    const host = '127.0.0.1';
     const localUrl = `http://127.0.0.1:${port}`;
     if (!cfg.enabled && !running) {
       return {
@@ -1211,20 +1390,17 @@ export class CompanionWebManager {
         qrSvg: null,
         connectedClients: 0,
         desktopRelayOnline: false,
-        publicTunnelEnabled: Boolean(cfg.publicTunnel),
+        desktopHeavyActive: false,
+        publicTunnelEnabled: false,
         tunnelState: 'off',
         tunnelUrl: null,
         tunnelBinaryReady: false,
         ...(this.lastError ? { lastError: this.lastError } : {}),
       };
     }
-    const lanIps = bindMode === 'lan' ? discoverLanIpv4Addresses() : [];
-    const lanUrls = lanIps.map((ip) => `http://${ip}:${port}`);
     const secrets = cfg.enabled || running ? this.ensureSecrets() : null;
-    const tunnelSnap = this.tunnel.getSnapshot(Boolean(cfg.publicTunnel));
-    const primaryBase = tunnelSnap.url ?? lanUrls[0] ?? localUrl;
-    // Key stays strictly inside the URL #fragment so it is NEVER transmitted over HTTP/Cloudflare!
-    const pairUrl = running && secrets ? `${primaryBase}/#pair=${secrets.pairCode}` : null;
+    // Key stays strictly inside the URL #fragment on 127.0.0.1 loopback
+    const pairUrl = running && secrets ? `${localUrl}/#pair=${secrets.pairCode}` : null;
 
     let qrSvg: string | null = null;
     if (pairUrl) {
@@ -1245,18 +1421,18 @@ export class CompanionWebManager {
       bindMode,
       host,
       port,
-      lanUrls,
+      lanUrls: [],
       localUrl,
       pairUrl,
       pairCode: secrets ? formatCompanionPairCode(secrets.pairCode) : null,
       qrSvg,
       connectedClients: this.sseClients.size,
       desktopRelayOnline: this.isDesktopRelayOnline(),
-      publicTunnelEnabled: Boolean(cfg.publicTunnel),
-      tunnelState: tunnelSnap.state,
-      tunnelUrl: tunnelSnap.url,
-      tunnelBinaryReady: tunnelSnap.binaryReady,
-      ...(tunnelSnap.error ? { tunnelError: tunnelSnap.error } : {}),
+      desktopHeavyActive: this.desktopHeavyActive,
+      publicTunnelEnabled: false,
+      tunnelState: 'off',
+      tunnelUrl: null,
+      tunnelBinaryReady: false,
       ...(this.lastError ? { lastError: this.lastError } : {}),
     };
   }

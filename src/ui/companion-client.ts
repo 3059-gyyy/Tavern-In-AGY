@@ -1,3 +1,11 @@
+/**
+ * Copyright 2026 FACK-ANTHROPEEC
+ * Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+ *
+ * Modified by 3059-gyyy (2026):
+ * - Added local Desktop Browser Heavy Mode detection, dkey elevation handshake, heavy_mode SSE sync, and injectedPrompts forwarding
+ */
+
 import {
   bytesToHex,
   computeCompanionAuthProof,
@@ -5,23 +13,30 @@ import {
   deriveCompanionKeys,
   encryptCompanionJson,
   hexToBytes,
+  hmacSha256,
   normalizeCompanionPairCode,
 } from '../core/companion-crypto';
+import type { ScriptInjectedPrompt } from '../core/types';
 import type { AppCallOptions, AppRpcClient, AppToolResult } from './app-rpc';
 
 const E2E_STORAGE_KEY = 'tavern_companion_e2e_key_v1';
+const DESKTOP_MODE_SESSION_KEY = 'tavern:desktop-browser-mode';
 
 export interface CompanionBootMeta {
   version: string;
   authenticated: boolean;
   desktopRelayOnline: boolean;
+  desktopElevated?: boolean;
+  desktopHeavyActive?: boolean;
+  localLoopbackOnly?: boolean;
   e2e?: boolean;
 }
 
 export interface CompanionSseEvent {
-  type: 'status' | 'revision' | 'send_failed' | 'logout';
+  type: 'status' | 'revision' | 'send_failed' | 'logout' | 'heavy_mode';
   storyRevision?: string;
   desktopRelayOnline?: boolean;
+  desktopHeavyActive?: boolean;
   connectedClients?: number;
   id?: string;
   error?: string;
@@ -43,18 +58,51 @@ export function isCompanionWebMode(): boolean {
   return getCompanionBootMeta() !== null;
 }
 
-export function consumeHashPairCode(): string | null {
+export function isDesktopBrowserMode(): boolean {
+  const boot = getCompanionBootMeta();
+  if (!boot || typeof window === 'undefined') return false;
+  try {
+    const search = new URLSearchParams(window.location.search);
+    if (search.get('mobile') === '1') return false;
+    if (search.get('desktop') === '1') {
+      try {
+        window.sessionStorage?.setItem(DESKTOP_MODE_SESSION_KEY, '1');
+      } catch {
+        // ignore storage errors
+      }
+      return true;
+    }
+    if (window.sessionStorage?.getItem(DESKTOP_MODE_SESSION_KEY) === '1') {
+      return true;
+    }
+  } catch {
+    // ignore URL parse issues
+  }
+  if (boot.desktopElevated) return true;
+  return Boolean(boot.localLoopbackOnly && window.innerWidth >= 760);
+}
+
+export function consumeHashPairCredentials(): { pairCode: string; desktopToken?: string } | null {
   if (typeof window === 'undefined') return null;
   const hash = window.location.hash || '';
-  const match = hash.match(/(?:^#|&)pair=([A-Za-z0-9-]+)/);
-  if (!match) return null;
-  const code = normalizeCompanionPairCode(match[1]);
+  const pairMatch = hash.match(/(?:^#|&)pair=([A-Za-z0-9-]+)/);
+  if (!pairMatch) return null;
+  const dkeyMatch = hash.match(/(?:^#|&)dkey=([a-fA-F0-9]+)/);
+  const code = normalizeCompanionPairCode(pairMatch[1]);
   try {
     window.history.replaceState(null, '', window.location.pathname + window.location.search);
   } catch {
     window.location.hash = '';
   }
-  return code || null;
+  if (!code) return null;
+  return {
+    pairCode: code,
+    ...(dkeyMatch?.[1] ? { desktopToken: dkeyMatch[1] } : {}),
+  };
+}
+
+export function consumeHashPairCode(): string | null {
+  return consumeHashPairCredentials()?.pairCode ?? null;
 }
 
 function loadStoredEncKey(): Uint8Array | null {
@@ -102,7 +150,16 @@ export class CompanionAppClient implements AppRpcClient {
     return Boolean(boot?.authenticated && this.encKey);
   }
 
-  public async pairWithCode(rawCode: string): Promise<{ ok: boolean; error?: string; desktopRelayOnline?: boolean }> {
+  public async pairWithCode(
+    rawCode: string,
+    desktopToken?: string,
+  ): Promise<{
+    ok: boolean;
+    error?: string;
+    desktopRelayOnline?: boolean;
+    desktopElevated?: boolean;
+    desktopHeavyActive?: boolean;
+  }> {
     const code = normalizeCompanionPairCode(rawCode);
     if (!/^\d{8}$/.test(code)) {
       return { ok: false, error: '请输入完整的 8 位数字配对码（支持带连字符或空格）。' };
@@ -114,16 +171,30 @@ export class CompanionAppClient implements AppRpcClient {
     }
 
     const proof = computeCompanionAuthProof(code, chalJson.nonce);
+    const desktopProof = desktopToken
+      ? bytesToHex(
+          hmacSha256(
+            new TextEncoder().encode(desktopToken),
+            new TextEncoder().encode(`desktop:${chalJson.nonce}`),
+          ),
+        )
+      : undefined;
     const authRes = await fetch('/api/auth', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       credentials: 'same-origin',
-      body: JSON.stringify({ nonce: chalJson.nonce, proof }),
+      body: JSON.stringify({
+        nonce: chalJson.nonce,
+        proof,
+        ...(desktopProof ? { desktopProof } : {}),
+      }),
     });
     const authJson = (await authRes.json().catch(() => ({}))) as {
       ok?: boolean;
       error?: string;
       desktopRelayOnline?: boolean;
+      desktopElevated?: boolean;
+      desktopHeavyActive?: boolean;
     };
     if (!authRes.ok || !authJson.ok) {
       return { ok: false, error: authJson.error ?? `配对失败 (HTTP ${authRes.status})` };
@@ -134,8 +205,19 @@ export class CompanionAppClient implements AppRpcClient {
     saveStoredEncKey(encKey);
     if (window.__TAVERN_COMPANION__) {
       window.__TAVERN_COMPANION__.authenticated = true;
+      if (typeof authJson.desktopElevated === 'boolean') {
+        window.__TAVERN_COMPANION__.desktopElevated = authJson.desktopElevated;
+      }
+      if (typeof authJson.desktopHeavyActive === 'boolean') {
+        window.__TAVERN_COMPANION__.desktopHeavyActive = authJson.desktopHeavyActive;
+      }
     }
-    return { ok: true, desktopRelayOnline: authJson.desktopRelayOnline };
+    return {
+      ok: true,
+      desktopRelayOnline: authJson.desktopRelayOnline,
+      desktopElevated: authJson.desktopElevated,
+      desktopHeavyActive: authJson.desktopHeavyActive,
+    };
   }
 
   private openSse(): void {
@@ -323,12 +405,22 @@ export class CompanionAppClient implements AppRpcClient {
     return res.ok ? { isError: false } : { isError: true, error: res.error };
   }
 
-  public async sendCompanionInput(text: string): Promise<{ ok: boolean; id?: string; error?: string }> {
+  public async sendCompanionInput(
+    text: string,
+    injectedPrompts?: ScriptInjectedPrompt[],
+  ): Promise<{ ok: boolean; id?: string; error?: string }> {
     if (!this.encKey) {
-      this.handleUnauthorized('请先扫码或输入配对密钥连接电脑。');
+      this.handleUnauthorized('请先在本机完成加密握手连接。');
       return { ok: false, error: '未配对' };
     }
-    const e2e = encryptCompanionJson(this.encKey, { text }, 'send:req');
+    const e2e = encryptCompanionJson(
+      this.encKey,
+      {
+        text,
+        ...(injectedPrompts && injectedPrompts.length > 0 ? { injectedPrompts } : {}),
+      },
+      'send:req',
+    );
     const res = await fetch('/api/send', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

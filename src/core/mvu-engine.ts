@@ -1,3 +1,11 @@
+/**
+ * Copyright 2026 FACK-ANTHROPEEC
+ * Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+ *
+ * Modified by 3059-gyyy (2026):
+ * - Extended JSONPatch engine with MVU insert, delta, and move operations (preserving readonly `_` guards)
+ */
+
 import { load as parseYaml } from 'js-yaml';
 import { readableMvuData } from './mvu-data.js';
 import type { Lorebook, MvuCommand } from './types.js';
@@ -412,9 +420,11 @@ export function mergeInitVarDefaults(
 }
 
 interface JsonPatchOp {
-  op: 'replace' | 'add' | 'remove';
+  op: 'replace' | 'add' | 'remove' | 'insert' | 'delta' | 'move';
   path: string;
   value?: unknown;
+  from?: string;
+  to?: string;
 }
 
 function decodePointerSegment(seg: string): string {
@@ -431,10 +441,57 @@ function hasReadonlyUnderscoreSegment(segments: string[]): boolean {
   return segments.some((s) => s.startsWith('_'));
 }
 
+function readJsonPointerValue(
+  root: Record<string, unknown>,
+  segments: string[],
+): { found: boolean; value?: unknown } {
+  let cur: unknown = root;
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (Array.isArray(cur)) {
+      const idx = Number(seg);
+      if (Number.isNaN(idx) || idx < 0 || idx >= cur.length) return { found: false };
+      cur = cur[idx];
+    } else if (cur && typeof cur === 'object') {
+      const rec = cur as Record<string, unknown>;
+      if (!Object.hasOwn(rec, seg)) return { found: false };
+      cur = rec[seg];
+    } else {
+      return { found: false };
+    }
+  }
+  return { found: true, value: cur };
+}
+
+function applyMoveJsonPatchOp(
+  root: Record<string, unknown>,
+  op: JsonPatchOp,
+): { applied: boolean; rejectedPath?: string } {
+  const srcPointer = typeof op.from === 'string' ? op.from : '';
+  const dstPointer = typeof op.to === 'string' && op.to ? op.to : op.path;
+  const srcSegs = parseJsonPointer(srcPointer);
+  const dstSegs = parseJsonPointer(dstPointer);
+  if (srcSegs.length === 0) return { applied: false, rejectedPath: srcPointer || dstPointer };
+  if (dstSegs.length === 0) return { applied: false, rejectedPath: dstPointer };
+  if (hasReadonlyUnderscoreSegment(srcSegs)) return { applied: false, rejectedPath: srcPointer };
+  if (hasReadonlyUnderscoreSegment(dstSegs)) return { applied: false, rejectedPath: dstPointer };
+  if (srcPointer === dstPointer) return { applied: true };
+
+  const existing = readJsonPointerValue(root, srcSegs);
+  if (!existing.found) return { applied: false, rejectedPath: srcPointer };
+  const cloned = cloneDeep(existing.value);
+  const removed = applyJsonPatchOp(root, { op: 'remove', path: srcPointer });
+  if (!removed.applied) return removed;
+  return applyJsonPatchOp(root, { op: 'add', path: dstPointer, value: cloned });
+}
+
 function applyJsonPatchOp(
   root: Record<string, unknown>,
   op: JsonPatchOp,
 ): { applied: boolean; rejectedPath?: string } {
+  if (op.op === 'move') {
+    return applyMoveJsonPatchOp(root, op);
+  }
   const segments = parseJsonPointer(op.path);
   if (segments.length === 0) {
     // Prevent replacing entire root object (MVU safety invariant)
@@ -456,7 +513,7 @@ function applyJsonPatchOp(
     } else if (cur && typeof cur === 'object') {
       const rec = cur as Record<string, unknown>;
       if (!(seg in rec) || rec[seg] === null || typeof rec[seg] !== 'object') {
-        if (op.op === 'add' || op.op === 'replace') {
+        if (op.op === 'add' || op.op === 'replace' || op.op === 'insert' || op.op === 'delta') {
           rec[seg] = {};
         } else {
           return { applied: false, rejectedPath: op.path };
@@ -470,17 +527,29 @@ function applyJsonPatchOp(
 
   const last = segments[segments.length - 1];
   if (Array.isArray(cur)) {
-    if (op.op === 'add' && last === '-') {
+    if ((op.op === 'add' || op.op === 'insert') && last === '-') {
       cur.push(op.value);
       return { applied: true };
     }
     const idx = Number(last);
     if (Number.isNaN(idx)) return { applied: false, rejectedPath: op.path };
-    if (op.op === 'add') {
-      // RFC 6902 array "add": `-` appends, any other token must be a non-negative index.
+    if (op.op === 'add' || op.op === 'insert') {
+      // RFC 6902 array "add"/"insert": `-` appends, any other token must be a non-negative index.
       // A negative index would make `splice(-1, 0, v)` insert at the wrong position silently.
       if (idx < 0) return { applied: false, rejectedPath: op.path };
       cur.splice(idx, 0, op.value);
+      return { applied: true };
+    }
+    if (op.op === 'delta' && idx >= 0 && idx < cur.length) {
+      const delta = Number(op.value);
+      if (!Number.isFinite(delta)) return { applied: false, rejectedPath: op.path };
+      const curItem = cur[idx];
+      if (Array.isArray(curItem) && curItem.length > 0 && typeof curItem[0] === 'number' && Number.isFinite(curItem[0])) {
+        curItem[0] = curItem[0] + delta;
+      } else {
+        const baseNum = typeof curItem === 'number' && Number.isFinite(curItem) ? curItem : Number(curItem) || 0;
+        cur[idx] = baseNum + delta;
+      }
       return { applied: true };
     }
     if (op.op === 'replace' && idx >= 0 && idx < cur.length) {
@@ -498,6 +567,18 @@ function applyJsonPatchOp(
     const rec = cur as Record<string, unknown>;
     if (op.op === 'remove') {
       delete rec[last];
+      return { applied: true };
+    }
+    if (op.op === 'delta') {
+      const delta = Number(op.value);
+      if (!Number.isFinite(delta)) return { applied: false, rejectedPath: op.path };
+      const curVal = rec[last];
+      if (Array.isArray(curVal) && curVal.length > 0 && typeof curVal[0] === 'number' && Number.isFinite(curVal[0])) {
+        curVal[0] = curVal[0] + delta;
+      } else {
+        const baseNum = typeof curVal === 'number' && Number.isFinite(curVal) ? curVal : Number(curVal) || 0;
+        rec[last] = baseNum + delta;
+      }
       return { applied: true };
     }
     rec[last] = op.value;
@@ -754,22 +835,68 @@ export function applyMvuUpdates(
         const ops = JSON.parse(jsonPatchRaw.trim());
         if (Array.isArray(ops)) {
           for (const rawOp of ops) {
-            if (
+            const isKnownOp =
               rawOp &&
               typeof rawOp === 'object' &&
-              (rawOp.op === 'replace' || rawOp.op === 'add' || rawOp.op === 'remove') &&
-              typeof rawOp.path === 'string'
-            ) {
-              const res = applyJsonPatchOp(next, rawOp as JsonPatchOp);
+              (rawOp.op === 'replace' ||
+                rawOp.op === 'add' ||
+                rawOp.op === 'remove' ||
+                rawOp.op === 'insert' ||
+                rawOp.op === 'delta' ||
+                rawOp.op === 'move');
+            const resolvedPath =
+              rawOp && typeof rawOp === 'object'
+                ? typeof rawOp.path === 'string'
+                  ? rawOp.path
+                  : rawOp.op === 'move' && typeof rawOp.to === 'string'
+                    ? rawOp.to
+                    : null
+                : null;
+            if (isKnownOp && resolvedPath !== null) {
+              const normalizedOp: JsonPatchOp = {
+                ...(rawOp as JsonPatchOp),
+                path: resolvedPath,
+              };
+              const res = applyJsonPatchOp(next, normalizedOp);
               if (options?.onCommand) {
-                const parts = parseJsonPointer(rawOp.path);
+                const parts = parseJsonPointer(resolvedPath);
                 const path = parts.join('.');
-                const append = rawOp.op === 'add' && parts.at(-1) === '-';
-                options.onCommand({
-                  type: rawOp.op === 'remove' ? 'delete' : append ? 'insert' : 'set',
-                  args: rawOp.op === 'remove' ? [path] : [append ? parts.slice(0, -1).join('.') : path, JSON.stringify(rawOp.value)],
-                  full_match: JSON.stringify(rawOp), reason: '',
-                });
+                if (normalizedOp.op === 'move') {
+                  const fromPath = typeof normalizedOp.from === 'string' ? parseJsonPointer(normalizedOp.from).join('.') : '';
+                  const movedVal = getByDotPath(next, path);
+                  if (fromPath) {
+                    options.onCommand({
+                      type: 'delete',
+                      args: [fromPath],
+                      full_match: JSON.stringify(rawOp),
+                      reason: '',
+                    });
+                  }
+                  options.onCommand({
+                    type: 'set',
+                    args: [path, JSON.stringify(movedVal)],
+                    full_match: JSON.stringify(rawOp),
+                    reason: '',
+                  });
+                } else if (normalizedOp.op === 'delta') {
+                  options.onCommand({
+                    type: 'add',
+                    args: [path, JSON.stringify(normalizedOp.value)],
+                    full_match: JSON.stringify(rawOp),
+                    reason: '',
+                  });
+                } else {
+                  const append = (normalizedOp.op === 'add' || normalizedOp.op === 'insert') && parts.at(-1) === '-';
+                  options.onCommand({
+                    type: normalizedOp.op === 'remove' ? 'delete' : append || normalizedOp.op === 'insert' ? 'insert' : 'set',
+                    args:
+                      normalizedOp.op === 'remove'
+                        ? [path]
+                        : [append ? parts.slice(0, -1).join('.') : path, JSON.stringify(normalizedOp.value)],
+                    full_match: JSON.stringify(rawOp),
+                    reason: '',
+                  });
+                }
               }
               if (res.applied) appliedCount += 1;
               else if (res.rejectedPath) rejectedPaths.push(res.rejectedPath);

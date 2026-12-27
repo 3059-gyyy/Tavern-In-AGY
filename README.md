@@ -2,9 +2,15 @@
 
 <img src="./plugin/assets/logo.svg" alt="TavernInAGY Logo" width="76" height="76" />
 
-# TavernInAGY
+# TavernInAGY（严格纯本地 · 轻/重前端融合分支）
 
-**基于 Google Antigravity 原生插件体系构建的本地互动小说与角色扮演创作工作室**
+**基于 [FACK-ANTHROPEEC/Tavern-In-AGY](https://github.com/FACK-ANTHROPEEC/Tavern-In-AGY) (`Apache-2.0`) 的本地化安全加固与浏览器重前端融合 Fork**
+
+> [!IMPORTANT]
+> **Fork 声明与严格纯本地化策略**
+> - 本仓库完整保留原作者 **FACK-ANTHROPEEC** 的 [Apache License 2.0](./LICENSE) 开源协议、署名声明（见 [NOTICE](./NOTICE)）与下方全部合规底线；安全策略详见 [SECURITY.md](./SECURITY.md)。
+> - **严格本地化、零远程暴露**：本分支已物理锁定仅监听 **`127.0.0.1`** 本机环回，彻底移除 `0.0.0.0` 局域网监听、`cloudflared` 公网隧道及远程 IM 入站触发守护进程，并在网关层拒绝所有反向代理转发头（`X-Forwarded-*` / `CF-*`）与非本地 `Host`/`Origin`，杜绝任何“反代”误封风险。
+> - **轻/重前端一键无缝切换**：支持在 Antigravity 侧边栏轻前端与本机 `127.0.0.1` 浏览器重前端之间一键切换；切换至浏览器时侧栏自动进入「⚡ 轻量发话中继态」卸载重型脚本与音频，切回侧栏时浏览器自动静默，彻底避免双端 BGM 重叠与变量竞争。
 
 [![Release](https://img.shields.io/github/v/release/FACK-ANTHROPEEC/Tavern-In-AGY?style=flat-square&color=8b5e3c)](https://github.com/FACK-ANTHROPEEC/Tavern-In-AGY/releases)
 [![License](https://img.shields.io/badge/License-Apache_2.0-5c7a67?style=flat-square)](./LICENSE)
@@ -48,7 +54,7 @@
 | **单窗口零污染调度** | `/rp` 仅绑定当前窗口；默认**零工具纯文本直出** + **跨轮写手租约复用**（可一键切回每轮全新纯净重拼），支持跨窗口接管与断流自愈 |
 | **ST 生态深度兼容** | V2/V3 PNG & JSON 角色卡（含**原地无损更新**）、多段式预设、外部/内嵌世界书、三层正则、QuickJS WASM EJS、MVU（含 Zod）、JS-Slash-Runner 常用脚本 API 与 CSP 安全 `iframe` 沙箱 |
 | **分层长程记忆（可选）** | 滑动窗口逐楼小总结与 TableDB 结构化表格记忆**完全独立双层开关**，可选 RUBY v3 周期档案分析、剧情导演与外部 OpenAI 兼容副模型 |
-| **多周目与跨端（可选）** | 单卡多周目无损存档、SillyTavern JSONL 导入、**移动端伴侣 PWA（扫码加密直连 + 可选公网 HTTPS 隧道）**、可选双向 IM 桥接（Telegram / 飞书 / Discord / Matrix） |
+| **多周目与轻/重前端切换** | 单卡多周目无损存档、SillyTavern JSONL 导入、**本机 `127.0.0.1` 浏览器重前端一键切换（侧栏自动转轻量发话中继，零远程接口/零公网隧道）** |
 
 ---
 
