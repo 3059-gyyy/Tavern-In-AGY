@@ -73,12 +73,15 @@ describe('panel fullscreen', () => {
   it('persists panelFullscreenShortcut in TavernStorage config across reloads', () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavern-fullscreen-cfg-'));
     try {
-      expect(createDefaultConfig().panelFullscreenShortcut).toBe('');
+      expect(createDefaultConfig().panelFullscreenShortcut).toBeUndefined();
       const writer = new TavernStorage(tmpDir);
-      expect(writer.getConfig().panelFullscreenShortcut).toBe('');
+      writer.saveConfig({ proseFontSize: 16 });
+      expect(writer.getConfig().panelFullscreenShortcut).toBeUndefined();
       writer.saveConfig({ panelFullscreenShortcut: 'Ctrl+Alt+1' });
       const reader = new TavernStorage(tmpDir);
       expect(reader.getConfig().panelFullscreenShortcut).toBe('Ctrl+Alt+1');
+      reader.saveConfig({ panelFullscreenShortcut: '' });
+      expect(writer.getConfig().panelFullscreenShortcut).toBe('');
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

@@ -4,7 +4,6 @@ import { callAppTool, type AppRpcClient } from './app-rpc';
 const storageKey = 'tavern:panelFullscreenShortcut';
 const presetChoices = ['', 'Alt+Shift+F', 'Ctrl+Shift+F', 'Alt+Shift+Enter', 'F9', 'F10'];
 const customOptionValue = '__custom__';
-const maxShortcutLength = 64;
 const modifierCodes = new Set([
   'ControlLeft',
   'ControlRight',
@@ -35,14 +34,14 @@ export function formatFullscreenShortcut(e: KeyboardEvent): string | null {
 export function matchesFullscreenKey(e: KeyboardEvent, shortcut: string) {
   if (!shortcut || e.repeat || e.isComposing || e.metaKey || e.defaultPrevented) return false;
   const target = e.target as HTMLElement | null;
-  if (target?.isContentEditable || target?.closest?.('input,textarea,select,[role="textbox"]')) return false;
+  if (target?.isContentEditable || target?.closest?.('input,textarea,select,[role="textbox"],[data-shortcut-recorder]')) return false;
   return formatFullscreenShortcut(e) === shortcut;
 }
 
 function readLocalShortcut(): string {
   try {
     const saved = localStorage.getItem(storageKey);
-    if (typeof saved === 'string' && saved.length <= maxShortcutLength) return saved;
+    if (saved && presetChoices.includes(saved)) return saved;
   } catch { /* Some embedded hosts have no persistent storage. */ }
   return '';
 }
@@ -55,35 +54,35 @@ export function usePanelFullscreen(
   app: React.RefObject<AppRpcClient | null>,
   companion: boolean,
   notify: (message: string) => void,
-  savedShortcut?: string,
-  onSaveShortcut?: (shortcut: string) => void | Promise<unknown>,
+  savedShortcut: string | undefined,
+  onSaveShortcut: (shortcut: string) => Promise<string | undefined>,
 ) {
   const available = !companion && typeof navigator !== 'undefined' && /Win/.test(navigator.platform);
-  const [shortcut, setShortcut] = useState(() => (savedShortcut !== undefined ? savedShortcut : readLocalShortcut()));
-  const [recording, setRecording] = useState(false);
+  const [legacy] = useState(() => available ? readLocalShortcut() : '');
+  const shortcut = savedShortcut ?? legacy;
+  const [saving, setSaving] = useState(false);
   const busy = useRef(false);
   const [message, setMessage] = useState('');
-  const onSaveRef = useRef(onSaveShortcut);
-  onSaveRef.current = onSaveShortcut;
 
   useEffect(() => {
-    if (savedShortcut === undefined) return;
-    setShortcut(savedShortcut);
-    writeLocalShortcut(savedShortcut);
-  }, [savedShortcut]);
+    if (available && savedShortcut !== undefined) writeLocalShortcut(savedShortcut);
+  }, [available, savedShortcut]);
 
-  const persistShortcut = useCallback(async (next: string) => {
-    setShortcut(next);
-    writeLocalShortcut(next);
-    if (!onSaveRef.current) return;
+  async function persistShortcut(next: string) {
+    if (saving) return;
+    setSaving(true);
+    setMessage('');
     try {
-      await onSaveRef.current(next);
+      // 老版本 MCP 可能忽略未知字段，只有配置回读一致才算保存成功。
+      if (await onSaveShortcut(next) !== next) throw new Error('未收到配置确认，请重启酒馆 MCP 服务后重试');
     } catch (error) {
       const detail = `快捷键保存失败：${String(error)}`;
       setMessage(detail);
       notify(detail);
+    } finally {
+      setSaving(false);
     }
-  }, [notify]);
+  }
 
   const toggle = useCallback(async () => {
     if (!app.current || busy.current) return;
@@ -103,32 +102,7 @@ export function usePanelFullscreen(
   }, [app, notify]);
 
   useEffect(() => {
-    if (!available || !recording) return;
-    const onRecord = (e: KeyboardEvent) => {
-      e.preventDefault();
-      e.stopPropagation();
-      if (e.repeat || e.isComposing) return;
-      if (e.code === 'Escape') {
-        setRecording(false);
-        setMessage('');
-        return;
-      }
-      if (modifierCodes.has(e.code)) return;
-      const combo = formatFullscreenShortcut(e);
-      if (!combo) {
-        setMessage('请使用 F1–F24，或搭配 Ctrl / Alt 的组合键（不可用 Esc / Win）');
-        return;
-      }
-      setRecording(false);
-      setMessage('');
-      void persistShortcut(combo);
-    };
-    window.addEventListener('keydown', onRecord, { capture: true });
-    return () => window.removeEventListener('keydown', onRecord, { capture: true });
-  }, [available, recording, persistShortcut]);
-
-  useEffect(() => {
-    if (!available || !shortcut || recording) return;
+    if (!available || !shortcut) return;
     const controller = new AbortController();
     const onKey = (e: KeyboardEvent) => {
       if (!e.isTrusted || !matchesFullscreenKey(e, shortcut)) return;
@@ -156,53 +130,76 @@ export function usePanelFullscreen(
     }
     attach(document);
     return () => controller.abort();
-  }, [available, shortcut, recording, toggle]);
+  }, [available, shortcut, toggle]);
 
   if (!available) return null;
-  const isCustom = Boolean(shortcut) && !presetChoices.includes(shortcut);
-  const selectValue = recording || isCustom ? customOptionValue : shortcut;
   return <div className="card-box">
     <div className="row">
       <strong>面板全屏 · Windows</strong>
       <button className="btn btn-xs" onClick={() => void toggle()}>切换全屏</button>
     </div>
+    <ShortcutPicker shortcut={shortcut} saving={saving} save={persistShortcut} />
+    <div className="muted">临时调整当前窗口，隐藏主对话。按 Esc、再次切换或切到其他窗口退出。快捷键仅在酒馆内非输入区域生效。</div>
+    {message && <div role="status">{message}</div>}
+  </div>;
+}
+
+// 全屏快捷键在所有页面生效，录制只属于外观页。焦点离开或切页卸载即停止录制。
+function ShortcutPicker({ shortcut, saving, save }: {
+  shortcut: string;
+  saving: boolean;
+  save: (value: string) => Promise<void>;
+}) {
+  const [recording, setRecording] = useState(false);
+  const [invalid, setInvalid] = useState(false);
+  const isCustom = !!shortcut && !presetChoices.includes(shortcut);
+  function start() {
+    setInvalid(false);
+    setRecording(true);
+  }
+  function record(event: React.KeyboardEvent<HTMLButtonElement>) {
+    const e = event.nativeEvent;
+    if (e.code === 'Tab' && !e.ctrlKey && !e.altKey) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (e.repeat || e.isComposing || modifierCodes.has(e.code)) return;
+    if (e.code === 'Escape') {
+      setRecording(false);
+      return;
+    }
+    const combo = formatFullscreenShortcut(e);
+    if (!combo) {
+      setInvalid(true);
+      return;
+    }
+    setRecording(false);
+    void save(combo);
+  }
+  return <>
     <label className="row">切换快捷键
-      <select value={selectValue} onChange={event => {
-        const value = event.target.value;
-        if (value === customOptionValue) {
-          setRecording(true);
-          setMessage('请按下想要的快捷键组合，按 Esc 取消');
-          return;
-        }
-        setRecording(false);
-        setMessage('');
-        void persistShortcut(value);
-      }}>
+      <select disabled={saving || recording} value={recording || isCustom ? customOptionValue : shortcut}
+        onChange={event => {
+          const value = event.target.value;
+          if (value === customOptionValue) start();
+          else void save(value);
+        }}>
         {presetChoices.map(key => <option key={key} value={key}>{key || '关闭'}</option>)}
         <option value={customOptionValue}>{isCustom ? `自定义（${shortcut}）` : '自定义…'}</option>
       </select>
     </label>
-    {(recording || isCustom) && (
+    {recording ? (
       <div className="row">
-        <span className="muted">{recording ? '正在录制按键…（按 Esc 取消）' : `当前自定义：${shortcut}`}</span>
-        <button
-          type="button"
-          className="btn btn-xs"
-          onClick={() => {
-            if (recording) {
-              setRecording(false);
-              setMessage('');
-            } else {
-              setRecording(true);
-              setMessage('请按下想要的快捷键组合，按 Esc 取消');
-            }
-          }}
-        >
-          {recording ? '取消录制' : '重新录制'}
-        </button>
+        <span className="muted" role="status">
+          {invalid ? '请使用 F1–F24，或搭配 Ctrl / Alt 的组合键' : '请按下快捷键，按 Esc 取消'}
+        </span>
+        <button key="record" autoFocus data-shortcut-recorder type="button" className="btn btn-xs"
+          onKeyDown={record} onBlur={() => setRecording(false)} onClick={() => setRecording(false)}>取消录制</button>
+      </div>
+    ) : isCustom && (
+      <div className="row">
+        <span className="muted">当前自定义：{shortcut}</span>
+        <button key="restart" type="button" className="btn btn-xs" disabled={saving} onClick={start}>重新录制</button>
       </div>
     )}
-    <div className="muted">临时调整当前窗口，隐藏主对话。按 Esc、再次切换或切到其他窗口退出。快捷键仅在酒馆内非输入区域生效。</div>
-    {message && <div role="status">{message}</div>}
-  </div>;
+  </>;
 }

@@ -189,7 +189,10 @@ export function AppView() {
     companionMode,
     setStatusMsg,
     data?.config.panelFullscreenShortcut,
-    (panelFullscreenShortcut) => callTool('story_app_update_config', { panelFullscreenShortcut }),
+    async (panelFullscreenShortcut) => {
+      const result = await callTool('story_app_update_config', { panelFullscreenShortcut }, { throwOnError: true });
+      return result?.config?.panelFullscreenShortcut;
+    },
   );
   const [helperNotice, setHelperNotice] = useState('');
   const noticeDialog = useRef<HTMLDialogElement>(null);
