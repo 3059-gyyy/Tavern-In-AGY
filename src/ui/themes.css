@@ -1,0 +1,210 @@
+.theme-picker {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin-block: 4px;
+}
+
+.theme-picker .btn {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 2px;
+  border-radius: 5px;
+  white-space: nowrap;
+}
+
+.theme-picker .btn::before {
+  content: "";
+  width: 13px;
+  height: 13px;
+  border: 1px solid var(--ink-border-strong);
+  border-radius: 50%;
+  background: linear-gradient(115deg, #191714 54%, #b8a383 55%);
+}
+
+.theme-picker [data-swatch="day"]::before {
+  background: linear-gradient(115deg, #f5efdf 54%, #85633e 55%);
+}
+
+.theme-picker [data-swatch="agy"]::before {
+  background: linear-gradient(115deg, #141617 54%, #767a7d 55%);
+}
+
+.theme-picker .btn[aria-pressed="true"] {
+  background: var(--ink-accent-soft);
+  border-color: var(--ink-accent);
+  color: var(--ink-text-bright);
+  font-weight: 600;
+}
+
+@container (max-width: 300px) {
+  .theme-picker .btn::before { display: none; }
+}
+
+/* Scope the theme to the panel. Card-owned frames keep their own styles. */
+.app-shell:is([data-ui-theme="day"], [data-ui-theme="agy"]) {
+  background: var(--ink-bg);
+  color: var(--ink-text);
+  font-family: var(--font-serif);
+  accent-color: var(--ink-accent);
+  --border: var(--ink-border);
+  --muted: var(--ink-text-muted);
+  --ink: var(--ink-text);
+  --accent: var(--ink-accent);
+  --bg-card: var(--ink-surface);
+  --bg-elevated: var(--ink-surface-2);
+}
+
+:is([data-ui-theme="day"], [data-ui-theme="agy"]) .main-scroll .row-actions {
+  display: flex;
+  flex-wrap: wrap;
+}
+
+:is([data-ui-theme="day"], [data-ui-theme="agy"]) .card-box .row > select:not(.input) {
+  padding: 4px 6px;
+  background: var(--ink-header);
+  color: var(--ink-text);
+  border: 1px solid var(--ink-border-strong);
+  border-radius: 4px;
+  font: 12.5px var(--font-serif);
+}
+
+.app-shell[data-ui-theme="day"] {
+  color-scheme: light;
+  --ink-bg: #f5efdf;
+  --ink-header: #f0e8d7;
+  --ink-surface: #fbf7ed;
+  --ink-surface-2: #ece2ce;
+  --ink-border: #dfd3bb;
+  --ink-border-strong: #c1ae8e;
+  --ink-text: #493e31;
+  --ink-text-bright: #332c24;
+  --ink-text-muted: #71634f;
+  --ink-text-dim: #8b7f6e;
+  --ink-quote-bar: #b7a17b;
+  --ink-toggle-track: #877963;
+  --ink-quote-text: #655843;
+  --ink-toggle-on: #dfcaa6;
+  --ink-toggle-knob: #574328;
+  --ink-toggle-off-border: #927e60;
+  --ink-accent: #805b32;
+  --ink-accent-soft: rgba(144, 99, 44, .11);
+  --ink-warn: #895512;
+  --ink-danger: #9e3931;
+  --ink-dialogue: #326044;
+  --ink-primary-hover: #d6bc91;
+  --ink-danger-text: var(--ink-danger);
+  --ink-danger-hover: #78231a;
+  --ink-player-bg: #ede4d0;
+  --ink-paper-line: rgba(97, 70, 30, .036);
+  --ink-menu-shadow: #694c2526;
+}
+
+[data-ui-theme="day"] .story-paper {
+  background-color: var(--ink-surface);
+}
+
+[data-ui-theme="day"] :is(.mem-badge.compressed, .companion-pill.ok) {
+  color: var(--ink-dialogue);
+}
+
+[data-ui-theme="day"] :is(.mem-badge.missing, .companion-pill.warn, .character-library-star[aria-pressed="true"]) {
+  color: var(--ink-warn);
+}
+
+.app-shell[data-ui-theme="agy"] {
+  color-scheme: dark;
+  --font-serif: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+  --ink-bg: #141617;
+  --ink-header: #141617;
+  --ink-surface: #1b1d1e;
+  --ink-surface-2: #252728;
+  --ink-border: #2d2f30;
+  --ink-border-strong: #444443;
+  --ink-text: #bfb7a7;
+  --ink-text-bright: #cac1b0;
+  --ink-text-muted: #969084;
+  --ink-text-dim: #78746b;
+  --ink-quote-bar: #565249;
+  --ink-quote-text: #a59e91;
+  --ink-toggle-on: #393c3e;
+  --ink-toggle-knob: #d4d4d2;
+  --ink-toggle-off-border: #79746b;
+  --ink-accent: #afb1b2;
+  --ink-accent-soft: rgba(168, 172, 175, .12);
+  --ink-dialogue: #ded4bf;
+  --ink-primary-hover: #45484a;
+  --ink-player-bg: #212324;
+  --ink-warn: #e2a464;
+  --agy-focus: #767a7d;
+  letter-spacing: normal;
+}
+
+[data-ui-theme="agy"] :is(.header, .tabs, .mvu-strip, .story-paper) {
+  border-color: transparent;
+  background: var(--ink-bg);
+}
+
+[data-ui-theme="agy"] :is(.mvu-strip, .story-paper) {
+  border-bottom-color: var(--ink-border);
+}
+
+[data-ui-theme="agy"] :is(.story-prose, .header-title) {
+  letter-spacing: normal;
+}
+
+[data-ui-theme="agy"] :is(.card-box, .btn, .input, .textarea, .tab-btn, .user-bubble,
+  .character-library-card, .section-header, .st-prompt-row, .reader-menu) {
+  border-radius: 7px;
+}
+
+[data-ui-theme="agy"] .badge {
+  background: #212324;
+  color: var(--ink-quote-text);
+  border: 0;
+  border-radius: 10px;
+  padding: 2px 7px;
+}
+
+[data-ui-theme="agy"] .tab-btn.active {
+  border-color: transparent;
+  background: var(--ink-surface-2);
+}
+
+[data-ui-theme="agy"] .user-bubble {
+  border: 1px solid transparent;
+}
+
+[data-ui-theme="agy"] .desktop-composer .composer-row {
+  padding: 5px 6px 5px 15px;
+  border: 1px solid var(--ink-border);
+  border-radius: 24px;
+}
+
+[data-ui-theme="agy"] :is(.desktop-composer .composer-row:focus-within, .input:focus, .textarea:focus) {
+  border-color: var(--ink-border-strong);
+  outline: 1px solid var(--agy-focus);
+  outline-offset: 2px;
+}
+
+[data-ui-theme="agy"] :focus-visible {
+  outline-color: var(--agy-focus);
+}
+
+[data-ui-theme="agy"] .desktop-composer .composer-send {
+  border-radius: 18px;
+  background: var(--ink-surface-2);
+  color: var(--ink-text-bright);
+  border-color: var(--ink-border);
+}
+
+[data-ui-theme="agy"] .desktop-composer .composer-input:not(:placeholder-shown) + .composer-send:enabled {
+  background: var(--ink-toggle-on);
+  border-color: var(--agy-focus);
+}
+
+[data-ui-theme="agy"] :is(.reader-menu-trigger, .composer-replay) svg {
+  color: var(--ink-text);
+}

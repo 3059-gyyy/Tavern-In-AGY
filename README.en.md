@@ -58,6 +58,7 @@ Before using, modifying, or distributing this project, please read and follow th
 - **Clean Main Chat, Immersive Reader**: The main Antigravity chat only shows a compact 1-line floor index, while prose, collapsible reasoning blocks, status panels, and interactive card widgets render inside the side pane.
 - **Customizable Typography**: Freely adjust **page zoom (80%–130%)**, **font size**, **line height**, and **centered book column width**.
 - **Full Turn Controls & Write Guards**: Send messages directly from the reader, edit floors, regenerate/rollback turns, or switch saves and cards. Destructive state actions are safely locked while a turn is generating.
+- **Reader shortcuts**: In a writable chat with an empty composer, ← / → cycle through openings or browse replies to the latest prompt. Press → on the last reply to request one more immediately. The original replay button still lets you edit the prompt before resending.
 - **User Personas**: Create, edit, and switch multiple player personas (`{{user}}` / `{{persona}}`) shared across your card library; changes take effect from the next turn without rewriting history.
 
 ### 🎬 2. Single-Window Director & Writer Scheduling
@@ -170,15 +171,26 @@ npm run install:plugin
 
 ---
 
+### Windows panel fullscreen (experimental)
+
+**Restart the TavernInAGY MCP server after updating the plugin.** In Antigravity, open Plugins → Installed → TavernInAGY → MCP, then choose More actions → Restart next to `tavern-in-agy`. Refreshing the panel alone leaves the old server running and can cause `Unknown app action: story_app_toggle_fullscreen`.
+
+In the desktop plugin, choose **Status & Settings → Appearance & Reading → Panel Fullscreen**. Use the toggle button or select a shortcut (off by default). Shortcuts work outside text fields in the reader unless intercepted by the host. Press Esc or switch windows to exit.
+
+On demand, Windows PowerShell 5.1 and UI Automation resize, clip and temporarily pin the foreground Antigravity window to fit its display. Split view hides the floating host composer. The plugin attempts to restore the previous layout on exit. If fitting fails, restore the panel and widen it before retrying. Companion Web cannot invoke this action.
+
 ## 🔄 Updating & Uninstalling
 
 ### Update
 
+- **In-plugin update**: Open **Status & Settings → 🔄 About & Updates** in the side pane to check for a newer release. Clicking **Update** downloads, verifies, and installs it in the background; restart Antigravity afterwards. If a story turn or background job is still running, the plugin only downloads and waits — click **Install** once the work finishes. Nothing is ever downloaded or installed without your click.
 - **Agent auto-update**: Re-send the Option 1 prompt in Antigravity to upgrade in place.
 - **Release users**: Download the newer `tavern-in-agy-v*.zip`, extract it, and run `install.ps1` / `install.sh` again.
 - **Source users**: Run `npm run update` (`git pull && npm install && npm run install:plugin`).
 
 Updates replace only program files and clean up stale artifacts while **preserving all cards, saves, and settings**. Restart Antigravity to load the new version.
+
+The in-plugin updater only talks to GitHub (`api.github.com` and the `github.com/{owner}/{repo}` release pages and assets). It carries no tokens and sends no user data; when a system proxy is configured it goes through it and falls back to a direct connection if the proxy is unavailable. You can switch between the **Stable / Beta** channel or turn off automatic checks (manual **Check for updates** still works) on the same page.
 
 ### Uninstall
 

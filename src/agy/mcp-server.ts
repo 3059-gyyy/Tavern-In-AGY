@@ -11,11 +11,34 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { isDirectMain } from './is-direct-main.js';
+import { normalizeUpdateChannel } from '../core/update-check.js';
+import { readDefaultReleasesUrl } from './update-service.js';
+import { createUpdateCheckStore, readCachedUpdateAsset, writePrivateJsonAtomic } from './update-store.js';
+import {
+  clearReadyState,
+  getMaintenancePaths,
+  probeActivity,
+  recoverInterruptedInstall,
+  resolvePluginRoot,
+  startUpdate,
+  updateStatus,
+  type ActivityItem,
+  type UpdateLockRecord,
+  type UpdateStatusPayload,
+} from './update-runtime.js';
+import { getInProcessActivityItems, runWithInProcessActivity } from './update-activity.js';
+import {
+  isAbandonedSelfLock,
+  isUnreadableLockFresh,
+  isUpdateLockLongRunning,
+  isUpdateWorkerRunning,
+  SELF_LOCK_GRACE_MS,
+} from './update-lock.js';
 import type { z as ZodNS } from 'zod';
 import type * as AnalyzerRunnerModule from './analyzer-runner.js';
 import type * as TableDbRunnerModule from './table-db-runner.js';
@@ -39,11 +62,12 @@ import type {
   RegexScript,
   ScopedVariablesSnapshot,
   SessionRuntime,
+  TableReplySnapshot,
   TavernConfig,
   TavernHelperScript,
 } from '../core/types.js';
 
-export const RUNTIME_VERSION = '0.14.5';
+export const RUNTIME_VERSION = '0.15.0';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -330,6 +354,7 @@ const [
   },
   { buildPromptPaddingBlock, resolvePromptPaddingConfig },
   {
+    READING_WIDTH_PERCENTAGES,
     createDefaultState,
     resolveCompanionWebConfig,
     resolveDirectorSubagentTypes,
@@ -395,6 +420,10 @@ const MAX_SCOPED_VARS_JSON_CHARS = 256_000;
 const storage = new TavernStorage();
 activeCrashLogDir = storage.rootDir;
 const storyLog = new StoryLogStore(storage.rootDir);
+const updateStore = createUpdateCheckStore(storage.rootDir, {
+  defaultReleaseUrl: () => readDefaultReleasesUrl(),
+});
+const currentUpdateChannel = () => normalizeUpdateChannel(storage.getConfig().updateChannel);
 
 function loadAppIconSvg(): string {
   const candidates = [
@@ -1346,6 +1375,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
     latestOptions: session.latestOptions,
     earlierFloorCount: countStoryFloors(bootstrapEarlierTurns),
     storyTurns: bootstrapStoryTurns,
+    pendingSwipe: opts?.slimForPanelOpen ? undefined : storyLog.pendingSwipe(storyKey, storyTurns),
     chatSlots,
     activeChatSlot,
     storyRevision: observedStory?.key === storyKey ? observedStory.revision : undefined,
@@ -1375,6 +1405,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
     lorebookSettings: config.lorebookSettings ?? {},
     dataDir: storage.rootDir,
     versionInfo: readInstalledVersionInfo(),
+    updateInfo: updateStore.snapshot(RUNTIME_VERSION, currentUpdateChannel()),
   };
 }
 
@@ -1412,6 +1443,7 @@ export const server = new McpServer({
 export const TRUSTED_CONNECT_DOMAINS: readonly string[] = [
   'https://raw.githubusercontent.com',
   'https://objects.githubusercontent.com',
+  'https://release-assets.githubusercontent.com',
   'https://cdnjs.cloudflare.com',
   'https://cdn.jsdelivr.net',
   'https://testingcf.jsdelivr.net',
@@ -1690,7 +1722,7 @@ server.registerTool(
   async (args, { signal }) => {
     await ensureHeavySubsystems();
     if (args.runPlotPlan) {
-      const plotRes = await runExternalApiPlotPlan(storage, { signal });
+      const plotRes = await runWithInProcessActivity('plot-plan', () => runExternalApiPlotPlan(storage, { signal }));
       return {
         content: [{ type: 'text', text: `${plotRes.summary} [PLOT_READY]` }],
         structuredContent: { plotPlan: plotRes },
@@ -2729,14 +2761,18 @@ registerAppAction(
     description: 'Save the native worldbook document after checking its revision and any card binding.',
     inputSchema: {
       ...worldbookSelectorSchema,
-      revision: z.string(), jsonText: z.string().optional(), uploadId: z.string().optional(),
+      revision: z.string().optional(),
+      createIfMissing: z.boolean().optional(),
+      jsonText: z.string().optional(),
+      uploadId: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ revision, jsonText, uploadId, ...selector }) => {
+  async ({ revision, createIfMissing, jsonText, uploadId, ...selector }) => {
     const embedded = resolveEmbeddedWorldInfoTarget(selector);
     if (embedded) {
       const { card, book, entry, index } = embedded;
+      if (!revision) throw new Error('保存内嵌世界书条目时须提供 revision');
       if (serializeEmbeddedWorldInfo(card.id, entry).revision !== revision) throw new Error('世界书条目已被其他操作修改，请重新读取');
       const document = parseJsonText(uploadId ? consumeUploadPayload(uploadId) : jsonText ?? '') as Parameters<typeof applyNativeWorldInfoEntry>[2];
       const updated = applyNativeWorldInfoEntry(book, entry, document);
@@ -2749,14 +2785,45 @@ registerAppAction(
       return { content: [{ type: 'text', text: 'ok' }], structuredContent: { saved: true, revision: savedRevision } };
     }
     const { bookName, bookId, cardId } = selector;
-    const target = resolveWorldInfoTarget({ bookId, bookName, cardId });
+    const trimmedBookName = typeof bookName === 'string' ? bookName.trim() : undefined;
+    const target = resolveWorldInfoTarget({ bookId, bookName: trimmedBookName, cardId });
+    if (!target) {
+      if (createIfMissing === true && bookId === undefined && trimmedBookName) {
+        const document = parseJsonText(uploadId ? consumeUploadPayload(uploadId) : jsonText ?? '') as Parameters<typeof applyNativeWorldInfo>[1];
+        const baseBook = parseLorebookJson({ name: trimmedBookName, entries: {} }, trimmedBookName);
+        const created = applyNativeWorldInfo(baseBook, document);
+        storage.saveLorebook(created);
+        syncAppResourceMetadata();
+        return {
+          content: [{ type: 'text', text: 'ok' }],
+          structuredContent: {
+            saved: true,
+            created: true,
+            bookId: created.id,
+            bookName: created.name,
+            revision: worldInfoRevision(JSON.stringify(nativeWorldInfo(created))),
+            worldbookNames: listAvailableWorldbookNames(),
+          },
+        };
+      }
+      if (bookId === undefined && cardId === undefined) throw new Error('按名称保存世界书时须提供当前角色 ID');
+      throw new Error('找不到要保存的世界书');
+    }
     if (bookId === undefined && cardId === undefined) throw new Error('按名称保存世界书时须提供当前角色 ID');
-    if (!target) throw new Error('找不到要保存的世界书');
+    if (!revision) throw new Error('保存现有世界书时须提供 revision');
     if (worldInfoRevision(JSON.stringify(nativeWorldInfo(target.book))) !== revision) throw new Error('世界书已被其他操作修改，请重新预览');
     const document = parseJsonText(uploadId ? consumeUploadPayload(uploadId) : jsonText ?? '') as Parameters<typeof applyNativeWorldInfo>[1];
     const next = applyNativeWorldInfo(target.book, document);
     target.save(next);
-    return { content: [{ type: 'text', text: 'ok' }], structuredContent: { saved: true, revision: worldInfoRevision(JSON.stringify(nativeWorldInfo(next))) } };
+    return {
+      content: [{ type: 'text', text: 'ok' }],
+      structuredContent: {
+        saved: true,
+        bookName: target.book.name,
+        revision: worldInfoRevision(JSON.stringify(nativeWorldInfo(next))),
+        worldbookNames: listAvailableWorldbookNames(),
+      },
+    };
   },
 );
 
@@ -2767,14 +2834,16 @@ registerAppAction(
     description: 'Persist worldbook entry updates triggered by JS-Slash-Runner worldbook APIs (replaceWorldbook / updateWorldbookWith / createWorldbookEntries / deleteWorldbookEntries).',
     inputSchema: {
       bookName: z.string(),
-      entries: z.array(z.record(z.string(), z.unknown())),
+      entries: z.array(z.record(z.string(), z.unknown())).optional(),
+      jsonText: z.string().optional(),
+      uploadId: z.string().optional(),
       allowEmpty: z.boolean().optional(),
       cardId: z.string().optional(),
       receiptOnly: z.boolean().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ bookName, entries, allowEmpty, cardId, receiptOnly }) => {
+  async ({ bookName, entries, jsonText, uploadId, allowEmpty, cardId, receiptOnly }) => {
     const config = storage.getConfig();
     if (cardId !== undefined && (config.activeCardId ?? '') !== cardId) {
       return {
@@ -2782,11 +2851,23 @@ registerAppAction(
         content: [{ type: 'text', text: '角色已切换，已取消过期的世界书写入' }],
       };
     }
+    const rawEntries = uploadId
+      ? parseJsonText(consumeUploadPayload(uploadId))
+      : jsonText !== undefined
+        ? parseJsonText(jsonText)
+        : entries;
+    if (
+      !Array.isArray(rawEntries) ||
+      rawEntries.some((item) => !item || typeof item !== 'object' || Array.isArray(item))
+    ) {
+      throw new Error('世界书条目数据无效：entries 必须为对象数组');
+    }
+    const entryRecords = rawEntries as Record<string, unknown>[];
     const previous = findBoundWorldbook(bookName)?.book.entries ?? [];
     const byUid = new Map(previous.map(e => [e.uid, e]));
     const normalizedEntries = JSON.parse(
       JSON.stringify(
-        entries.map((e, idx) => {
+        entryRecords.map((e, idx) => {
           const normalized = normalizeSandboxEntryToLorebookEntry(e, idx);
           const prior = byUid.get(normalized.uid);
           return { ...prior, ...normalized };
@@ -4182,6 +4263,8 @@ registerAppAction(
       enabled: z.boolean().optional(),
       allowExternalApiProxy: z.boolean().optional(),
       allowHostDomHelperMount: z.boolean().optional(),
+      updateChannel: z.enum(['stable', 'beta']).optional(),
+      autoCheckUpdates: z.boolean().optional(),
       userName: z.string().optional(),
       userPersona: z.string().optional(),
       activeCardId: z.string().nullable().optional(),
@@ -4201,9 +4284,10 @@ registerAppAction(
       plannerLeaseMaxContextTokens: z.number().int().min(0).max(1_000_000).optional(),
       enhancedSubagentAcknowledged: z.boolean().optional(),
       uiScale: z.number().min(80).max(130).optional(),
+      uiTheme: z.enum(['classic', 'day', 'agy']).optional(),
       proseFontSize: z.number().min(12).max(22).optional(),
       proseLineHeight: z.number().min(1.4).max(2.2).optional(),
-      maxReadingWidth: z.number().min(0).max(1400).optional(),
+      maxReadingWidth: z.union([z.enum(READING_WIDTH_PERCENTAGES), z.number().min(0).max(1400)]).optional(),
       enableRegexBeautify: z.boolean().optional(),
       unknownTagMode: z.enum(['fold', 'keep', 'hide']).optional(),
       authorsNote: z.string().optional(),
@@ -4314,6 +4398,348 @@ registerAppAction(
     return {
       content: [{ type: 'text', text: 'config updated' }],
       structuredContent: buildBootstrapPayload(),
+    };
+  },
+);
+
+// --- In-plugin update actions (Phase 1 checks + Phase 2 install handoff) ---
+
+function readUpdateLockState(dataDir: string): { lock: UpdateLockRecord | null; unreadableFresh: boolean } {
+  const lockPath = path.join(dataDir, 'update.lock');
+  const sleepBuf = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as Record<string, unknown>;
+      const pid = Number(raw?.pid);
+      const startedAt = Number(raw?.startedAt);
+      const nonce = typeof raw?.nonce === 'string' ? raw.nonce : '';
+      const phase = raw?.phase === 'launching' || raw?.phase === 'running' ? raw.phase : undefined;
+      if (!Number.isInteger(pid) || pid <= 0 || !nonce || !Number.isFinite(startedAt)) {
+        const st = fs.lstatSync(lockPath, { throwIfNoEntry: false });
+        return { lock: null, unreadableFresh: isUnreadableLockFresh(st?.mtimeMs) };
+      }
+      return { lock: { pid, nonce, startedAt, ...(phase ? { phase } : {}) }, unreadableFresh: false };
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') return { lock: null, unreadableFresh: false };
+      if (attempt < 3 && code && ['EPERM', 'EACCES', 'EBUSY'].includes(code)) {
+        if (sleepBuf) Atomics.wait(sleepBuf, 0, 0, 30);
+        continue;
+      }
+      try {
+        const st = fs.lstatSync(lockPath, { throwIfNoEntry: false });
+        return { lock: null, unreadableFresh: isUnreadableLockFresh(st?.mtimeMs) };
+      } catch {
+        return { lock: null, unreadableFresh: false };
+      }
+    }
+  }
+  return { lock: null, unreadableFresh: false };
+}
+
+function readUpdateLock(dataDir: string): UpdateLockRecord | null {
+  return readUpdateLockState(dataDir).lock;
+}
+
+function isReadyCacheUsable(dataDir: string, version: string): boolean {
+  if (!version) return false;
+  try {
+    const statePath = path.join(dataDir, 'update-state.json');
+    if (!fs.existsSync(statePath)) return false;
+    const raw = JSON.parse(fs.readFileSync(statePath, 'utf8')) as Record<string, unknown>;
+    if (raw?.status !== 'ready' || raw?.version !== version) return false;
+    const cacheFile = path.join(dataDir, 'update-cache', `tavern-in-agy-v${version}.bundle.gz`);
+    const st = fs.lstatSync(cacheFile, { throwIfNoEntry: false });
+    return Boolean(st && st.isFile() && st.size > 0);
+  } catch {
+    return false;
+  }
+}
+
+const UPDATE_IN_FLIGHT_STATUSES = new Set(['preparing', 'downloading', 'verifying', 'installing']);
+
+/**
+ * The worker we launched never took the lock over (unreadable plan, import failure, unsupported
+ * Node): fail the attempt and drop our own lock instead of leaving it pending for the whole
+ * server lifetime.
+ */
+function settleAbandonedUpdateAttempt(lock: UpdateLockRecord): void {
+  const statePath = path.join(storage.rootDir, 'update-state.json');
+  try {
+    const raw = fs.existsSync(statePath)
+      ? (JSON.parse(fs.readFileSync(statePath, 'utf8')) as Record<string, unknown>)
+      : null;
+    if (raw && typeof raw.status === 'string' && UPDATE_IN_FLIGHT_STATUSES.has(raw.status)) {
+      writePrivateJsonAtomic(statePath, {
+        status: 'failed',
+        ...(typeof raw.version === 'string' ? { version: raw.version } : {}),
+        ...(typeof raw.attemptId === 'string' ? { attemptId: raw.attemptId } : {}),
+        error: '更新进程未能启动（锁未被接管）',
+        at: Date.now(),
+      });
+    }
+  } catch {
+    // ignore state settle failure
+  }
+  try {
+    const current = readUpdateLock(storage.rootDir);
+    if (current?.nonce === lock.nonce) fs.unlinkSync(path.join(storage.rootDir, 'update.lock'));
+  } catch {
+    // ignore lock cleanup failure
+  }
+}
+
+async function collectUpdateActivity(): Promise<{ busy: boolean; items: ActivityItem[] }> {
+  const items: ActivityItem[] = [];
+  const push = (item: ActivityItem) => {
+    if (!items.some((existing) => existing.id === item.id)) items.push(item);
+  };
+  try {
+    const disk = await probeActivity(storage.rootDir, Date.now());
+    for (const item of disk.items) push(item);
+  } catch {
+    // fail-open: disk probe failures never block the update flow
+  }
+  try {
+    for (const item of getInProcessActivityItems()) push(item);
+  } catch {
+    // ignore in-process counter failures
+  }
+  return { busy: items.some((item) => item.level === 'block'), items };
+}
+
+registerAppAction(
+  'story_app_check_update',
+  {
+    title: 'Check for Plugin Updates',
+    description: 'Check GitHub Releases for a newer TavernInAGY build (cached unless force).',
+    inputSchema: { force: z.boolean().optional() },
+    _meta: APP_ONLY_META,
+  },
+  async ({ force }, { signal }) => {
+    const snapshot = await updateStore.autoCheck({
+      currentVersion: RUNTIME_VERSION,
+      channel: currentUpdateChannel(),
+      force: force === true,
+      autoEnabled: storage.getConfig().autoCheckUpdates !== false,
+      signal,
+    });
+    return {
+      content: [{ type: 'text', text: snapshot.status }],
+      structuredContent: snapshot as unknown as Record<string, unknown>,
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_dismiss_update',
+  {
+    title: 'Dismiss Update Notice',
+    description: 'Hide the update banner for one version until a newer release appears.',
+    inputSchema: { version: z.string().max(64) },
+    _meta: APP_ONLY_META,
+  },
+  ({ version }) => ({
+    content: [],
+    structuredContent: updateStore.dismiss(version, RUNTIME_VERSION, currentUpdateChannel()) as unknown as Record<
+      string,
+      unknown
+    >,
+  }),
+);
+
+registerAppAction(
+  'story_app_check_activity',
+  {
+    title: 'Check In-Flight Update Blockers',
+    description: 'List background jobs and pending story work that would block installing a downloaded update.',
+    inputSchema: {},
+    _meta: APP_ONLY_META,
+  },
+  async () => {
+    try {
+      const activity = await collectUpdateActivity();
+      return {
+        content: [{ type: 'text', text: activity.busy ? 'busy' : 'idle' }],
+        structuredContent: { busy: activity.busy, items: activity.items },
+      };
+    } catch {
+      return { content: [{ type: 'text', text: 'idle' }], structuredContent: { busy: false, items: [] } };
+    }
+  },
+);
+
+registerAppAction(
+  'story_app_install_update',
+  {
+    title: 'Download or Install Plugin Update',
+    description: 'Start the background update worker for a confirmed release (downloads only while tasks are in flight).',
+    inputSchema: {
+      version: z.string().max(64),
+      intent: z.enum(['update', 'install']).optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ version, intent }) => {
+    const actionIntent: 'update' | 'install' = intent === 'install' ? 'install' : 'update';
+    let activity: { busy: boolean; items: ActivityItem[] } = { busy: false, items: [] };
+    try {
+      activity = await collectUpdateActivity();
+    } catch {
+      // fail-open: an unreadable disk probe must not block the update button
+    }
+    if (activity.busy && actionIntent === 'install') {
+      return {
+        content: [{ type: 'text', text: 'busy' }],
+        structuredContent: { status: 'busy', version, items: activity.items },
+      };
+    }
+    const mode: 'download' | 'install' = activity.busy ? 'download' : 'install';
+    const requestedVersion = typeof version === 'string' ? version.trim() : '';
+    const activeChannel = currentUpdateChannel();
+    let snapshot = updateStore.snapshot(RUNTIME_VERSION, activeChannel);
+    const reuseOfflineReady =
+      actionIntent === 'install' &&
+      requestedVersion.length > 0 &&
+      snapshot.status === 'available' &&
+      snapshot.version === requestedVersion &&
+      snapshot.canInstall &&
+      isReadyCacheUsable(storage.rootDir, requestedVersion) &&
+      Boolean(readCachedUpdateAsset(storage.rootDir, snapshot.channel, requestedVersion));
+    if (!reuseOfflineReady) {
+      try {
+        snapshot = await updateStore.autoCheck({
+          currentVersion: RUNTIME_VERSION,
+          channel: activeChannel,
+          force: true,
+          autoEnabled: storage.getConfig().autoCheckUpdates !== false,
+        });
+      } catch {
+        // fall back to the cached snapshot; the version check below rejects stale data
+      }
+    }
+    if (snapshot.status !== 'available' || snapshot.version !== requestedVersion || !snapshot.canInstall) {
+      await clearReadyState(storage.rootDir);
+      return {
+        content: [{ type: 'text', text: 'version-changed' }],
+        structuredContent: { status: 'version-changed', updateInfo: snapshot },
+      };
+    }
+    const asset = readCachedUpdateAsset(storage.rootDir, snapshot.channel, snapshot.version);
+    if (!asset) {
+      await clearReadyState(storage.rootDir);
+      return {
+        content: [{ type: 'text', text: 'version-changed' }],
+        structuredContent: { status: 'version-changed', updateInfo: snapshot },
+      };
+    }
+    const attemptId = randomUUID();
+    const warnItems = activity.items.filter((item) => item.level === 'warn');
+    try {
+      const paths = await getMaintenancePaths();
+      const started = await startUpdate({
+        dataDir: storage.rootDir,
+        home: paths.home,
+        version: snapshot.version,
+        asset: {
+          name: asset.name,
+          url: asset.url,
+          ...(asset.sha256 ? { sha256: asset.sha256 } : {}),
+          ...(asset.checksumUrl ? { checksumUrl: asset.checksumUrl } : {}),
+        },
+        mode,
+        attemptId,
+        pluginRoot: resolvePluginRoot(__dirname),
+        confirmedVersion: requestedVersion,
+        selfLockGraceMs: SELF_LOCK_GRACE_MS,
+        recoverBeforeStage: true,
+        execPath: process.execPath,
+      });
+      if (started.status === 'version-changed') {
+        await clearReadyState(storage.rootDir);
+        return {
+          content: [{ type: 'text', text: 'version-changed' }],
+          structuredContent: { status: 'version-changed', updateInfo: snapshot },
+        };
+      }
+      return {
+        content: [{ type: 'text', text: 'preparing' }],
+        structuredContent: {
+          status: 'preparing',
+          version: started.version || snapshot.version,
+          attemptId: started.attemptId || attemptId,
+          ...(warnItems.length > 0 ? { items: warnItems } : {}),
+        },
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (message.includes('更新正在进行')) {
+        const busyItems = [...activity.items];
+        if (isUpdateLockLongRunning(readUpdateLock(storage.rootDir))) {
+          busyItems.push({
+            id: 'process:update-worker-long',
+            level: 'warn',
+            label: '已有更新进程运行超过 15 分钟；若确认它已卡死，可结束 update-worker 进程后重试',
+            source: 'process',
+          });
+        }
+        return {
+          content: [{ type: 'text', text: 'busy' }],
+          structuredContent: { status: 'busy', version: snapshot.version, items: busyItems },
+        };
+      }
+      const safeMessage = message.slice(0, 240);
+      const lockState = readUpdateLockState(storage.rootDir);
+      if (!lockState.unreadableFresh && !isUpdateWorkerRunning(lockState.lock)) {
+        try {
+          writePrivateJsonAtomic(path.join(storage.rootDir, 'update-state.json'), {
+            status: 'failed',
+            version: snapshot.version,
+            attemptId,
+            error: safeMessage,
+            at: Date.now(),
+          });
+        } catch {
+          // ignore state write failure
+        }
+      }
+      return {
+        isError: true,
+        content: [{ type: 'text', text: `更新启动失败：${safeMessage}` }],
+        structuredContent: { status: 'failed', version: snapshot.version, attemptId, error: safeMessage },
+      };
+    }
+  },
+);
+
+registerAppAction(
+  'story_app_update_status',
+  {
+    title: 'Get Plugin Update Status',
+    description: 'Return background update worker progress and recover an interrupted install when no worker is running.',
+    inputSchema: {},
+    _meta: APP_ONLY_META,
+  },
+  async () => {
+    try {
+      const { lock, unreadableFresh } = readUpdateLockState(storage.rootDir);
+      if (lock && isAbandonedSelfLock(lock)) {
+        settleAbandonedUpdateAttempt(lock);
+      } else if (!unreadableFresh && !isUpdateWorkerRunning(lock)) {
+        await recoverInterruptedInstall();
+      }
+    } catch {
+      // fail-open: recovery is best-effort
+    }
+    let result: UpdateStatusPayload;
+    try {
+      result = await updateStatus(storage.rootDir, { currentVersion: RUNTIME_VERSION, now: Date.now() });
+    } catch {
+      result = { status: 'idle' };
+    }
+    return {
+      content: [{ type: 'text', text: result.status }],
+      structuredContent: result as unknown as Record<string, unknown>,
     };
   },
 );
@@ -4574,10 +5000,11 @@ registerAppAction(
     const currentSlotId = config.activeChatSlots?.[targetCardId] || 'default';
     const currentStoryKey = resolveStoryKey(targetCardId, currentSlotId);
     const currentCount = storyLog.countTurns(currentStoryKey);
+    const hasPendingSwipe = Boolean(storyLog.pendingSwipe(currentStoryKey, currentCount === 0 ? [] : storyLog.readTurns(currentStoryKey)));
 
     let slotId = currentSlotId;
     let storyKey = currentStoryKey;
-    if (currentCount > 0) {
+    if (currentCount > 0 || hasPendingSwipe) {
       const created = storyLog.createSlot(targetCardId);
       slotId = created.slotId;
       storyKey = created.storyKey;
@@ -5033,6 +5460,73 @@ registerAppAction(
   },
 );
 
+function syncAfterHistoryChange(
+  config: TavernConfig, storyKey: string,
+  beforeRollback: ReturnType<typeof storyLog.readTurns>, remainingAfterRollback: ReturnType<typeof storyLog.readTurns>,
+  swipe?: { generating: boolean; tables?: TableReplySnapshot },
+) {
+  // Only dropped floors shift the director schedule. Switching candidates preserves floor numbers.
+  const survivingIds = new Set(remainingAfterRollback.map((t) => t.turnId));
+  const deletedOldIndexes = beforeRollback.filter((t) => t.index > remainingAfterRollback.length && !survivingIds.has(t.turnId)).map((t) => t.index);
+  const directorStateBeforeRollback = storage.getStoryDirectorState(storyKey);
+  if (directorStateBeforeRollback && deletedOldIndexes.length > 0) {
+    storage.saveStoryDirectorState(
+      storyKey,
+      shiftDirectorStateOnRollback(directorStateBeforeRollback, deletedOldIndexes, remainingAfterRollback.length),
+    );
+  }
+  const activeCardForRollback = config.activeCardId ? storage.getCard(config.activeCardId) : null;
+  syncAnalyzerOnHistoryMutation(storage, activeCardForRollback, storyKey, remainingAfterRollback);
+  syncTableDbAfterRollback(storage, storyKey, remainingAfterRollback, activeCardForRollback, swipe);
+
+  // Restore MVU stat_data (including alternate greeting index), live state, and latestOptions atomically
+  syncSessionToStoryKey(config, storyKey);
+  const shared = storage.getSession(DEFAULT_SESSION_ID);
+  clearTurnHandoff(shared);
+  shared.directorTurnState = 'idle';
+  shared.stagedSidePaneInput = undefined;
+  shared.stagedSidePaneInputAt = undefined;
+  shared.pendingDirectorInput = undefined;
+  shared.pendingDirectorInputAt = undefined;
+  shared.stagedScriptPrompts = undefined;
+  shared.stagedScriptPromptsAt = undefined;
+  shared.pendingDirectorScriptPrompts = undefined;
+  shared.pendingAnalyzerQueue = undefined;
+  shared.activeAnalyzerJob = undefined;
+  shared.analyzerDispatchCount = 0;
+  storage.saveSession(shared);
+}
+
+registerAppAction(
+  'story_app_swipe_reply',
+  {
+    title: 'Select or regenerate the latest reply',
+    inputSchema: {
+      cardId: z.string(), chatSlot: z.string(), turnId: z.string().nullable(),
+      direction: z.enum(['left', 'right', 'restore']), restoreId: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  ({ cardId, chatSlot, turnId, direction, restoreId }) => {
+    const config = storage.getConfig();
+    if (!cardId || config.activeCardId !== cardId || (config.activeChatSlots?.[cardId] || 'default') !== chatSlot ||
+        getHeavySubsystems().imDispatcher.isDirectorBusy(storage)) {
+      throw new Error('当前存档已切换或正在生成，请稍后刷新');
+    }
+    const storyKey = getActiveStoryKey(config);
+    const before = storyLog.readTurns(storyKey);
+    const currentTables = direction === 'restore' ? undefined
+      : getHeavySubsystems().tableDbRunner.snapshotReplyTables(storage, storyKey);
+    const { tables, ...swipe } = storyLog.swipeReply(storyKey, turnId, direction, restoreId, currentTables);
+    if (swipe.changed) {
+      syncAfterHistoryChange(config, storyKey, before, storyLog.readTurns(storyKey), {
+        generating: Boolean(swipe.prompt), tables,
+      });
+    }
+    return { content: [], structuredContent: { ...buildBootstrapPayload(), swipe } };
+  },
+);
+
 registerAppAction(
   'story_app_rollback_turn',
   {
@@ -5042,45 +5536,36 @@ registerAppAction(
     inputSchema: {
       turnId: z.string(),
       inclusive: z.boolean(),
+      expected: z.object({
+        cardId: z.string(),
+        chatSlot: z.string(),
+        lastTurnId: z.string(),
+        userMessage: z.string(),
+      }).optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ turnId, inclusive }) => {
+  async ({ turnId, inclusive, expected }) => {
     const config = storage.getConfig();
     const storyKey = getActiveStoryKey(config);
     const beforeRollback = storyLog.readTurns(storyKey);
+    if (expected) {
+      const target = beforeRollback.find(turn => turn.turnId === turnId);
+      const activeCardId = config.activeCardId ?? '';
+      const activeChatSlot = config.activeCardId ? (config.activeChatSlots?.[config.activeCardId] || 'default') : 'default';
+      if (activeCardId !== expected.cardId ||
+          activeChatSlot !== expected.chatSlot ||
+          !target || target.userMessage !== expected.userMessage ||
+          beforeRollback.at(-1)?.turnId !== expected.lastTurnId ||
+          Boolean(storyLog.pendingSwipe(storyKey, beforeRollback)) ||
+          !storyLog.checkLatestSnapshot(storyKey, expected.lastTurnId) ||
+          getHeavySubsystems().imDispatcher.isDirectorBusy(storage)) {
+        throw new Error('存档已变化或正在生成，请刷新后再修改发言。');
+      }
+    }
     storyLog.rollbackToTurn(storyKey, turnId, inclusive);
     const remainingAfterRollback = storyLog.readTurns(storyKey);
-    // Story director schedule/goal floors follow the surviving indexes (RUBY floorShift rule).
-    const survivingIds = new Set(remainingAfterRollback.map((t) => t.turnId));
-    const deletedOldIndexes = beforeRollback.filter((t) => !survivingIds.has(t.turnId)).map((t) => t.index);
-    const directorStateBeforeRollback = storage.getStoryDirectorState(storyKey);
-    if (directorStateBeforeRollback && deletedOldIndexes.length > 0) {
-      storage.saveStoryDirectorState(
-        storyKey,
-        shiftDirectorStateOnRollback(directorStateBeforeRollback, deletedOldIndexes, remainingAfterRollback.length),
-      );
-    }
-    const activeCardForRollback = config.activeCardId ? storage.getCard(config.activeCardId) : null;
-    syncAnalyzerOnHistoryMutation(storage, activeCardForRollback, storyKey, remainingAfterRollback);
-    syncTableDbAfterRollback(storage, storyKey, remainingAfterRollback, activeCardForRollback);
-
-    // Restore MVU stat_data (including alternate greeting index), live state, and latestOptions atomically
-    syncSessionToStoryKey(config, storyKey);
-    const shared = storage.getSession(DEFAULT_SESSION_ID);
-    clearTurnHandoff(shared);
-    shared.directorTurnState = 'idle';
-    shared.stagedSidePaneInput = undefined;
-    shared.stagedSidePaneInputAt = undefined;
-    shared.pendingDirectorInput = undefined;
-    shared.pendingDirectorInputAt = undefined;
-    shared.stagedScriptPrompts = undefined;
-    shared.stagedScriptPromptsAt = undefined;
-    shared.pendingDirectorScriptPrompts = undefined;
-    shared.pendingAnalyzerQueue = undefined;
-    shared.activeAnalyzerJob = undefined;
-    shared.analyzerDispatchCount = 0;
-    storage.saveSession(shared);
+    syncAfterHistoryChange(config, storyKey, beforeRollback, remainingAfterRollback);
 
     return {
       content: [{ type: 'text', text: 'story and stat_data rolled back' }],
@@ -5593,7 +6078,7 @@ registerAppAction(
     _meta: APP_ONLY_META,
   },
   async ({ taskSpec, runAll }, { signal }) => {
-    const result = await runManualAnalyzerTasks(storage, { taskSpec, runAll, signal });
+    const result = await runWithInProcessActivity('analyzer', () => runManualAnalyzerTasks(storage, { taskSpec, runAll, signal }));
     return {
       content: [{ type: 'text', text: result.summary }],
       structuredContent: {
@@ -5815,7 +6300,7 @@ registerAppAction(
     _meta: APP_ONLY_META,
   },
   async ({ targetSheetKeys }, { signal }) => {
-    const result = await runManualTableDbUpdate(storage, { targetSheetKeys, signal });
+    const result = await runWithInProcessActivity('table-db', () => runManualTableDbUpdate(storage, { targetSheetKeys, signal }));
     return {
       content: [{ type: 'text', text: result.summary }],
       structuredContent: {
@@ -5897,6 +6382,20 @@ registerAppAction(
       content: [{ type: 'text', text: res.json }],
       structuredContent: res,
     };
+  },
+);
+
+registerAppAction(
+  'story_app_toggle_fullscreen',
+  {
+    title: 'Toggle Windows panel fullscreen',
+    inputSchema: {},
+    _meta: APP_ONLY_META,
+  },
+  async () => {
+    const { toggleFullscreen } = await import('./panel-fullscreen.js');
+    const active = await toggleFullscreen(__dirname);
+    return { content: [{ type: 'text', text: active ? 'Fullscreen' : 'Restored' }], structuredContent: { active } };
   },
 );
 
@@ -6900,6 +7399,28 @@ async function main() {
     : new StdioServerTransport();
   earlyStdioBridge?.markHandedOff();
   await server.connect(transport);
+
+  try {
+    const bootConfig = storage.getConfig();
+    void updateStore
+      .autoCheck({
+        currentVersion: RUNTIME_VERSION,
+        channel: normalizeUpdateChannel(bootConfig.updateChannel),
+        force: false,
+        autoEnabled: bootConfig.autoCheckUpdates !== false,
+      })
+      .catch(() => {});
+  } catch {
+    // fail-open: update checks must never affect MCP startup
+  }
+  try {
+    const bootLockState = readUpdateLockState(storage.rootDir);
+    if (!bootLockState.unreadableFresh && !isUpdateWorkerRunning(bootLockState.lock)) {
+      void recoverInterruptedInstall().catch(() => {});
+    }
+  } catch {
+    // fail-open: interrupted-install recovery is best-effort
+  }
 
   let stopping = false;
   const stopBackgroundServices = () => {

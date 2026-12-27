@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import type { ChatSlotSummary, MemoryPluginConfig, RegexScript, StoryTurn } from './types.js';
+import type { ChatSlotSummary, MemoryPluginConfig, RegexScript, StoryTurn, TableReplySnapshot } from './types.js';
 import { applyRegexScripts, stripPromptOptionBlocks } from './regex-engine.js';
 import { renameWithRetry } from './storage.js';
 import { splitMvuNarrative } from './mvu-engine.js';
@@ -12,6 +12,13 @@ import {
   splitTurnsByRecentFloors,
   stripMemorySummaryTags,
 } from './memory-engine.js';
+
+interface ReplySwipes {
+  parent: string | null;
+  choices: StoryTurn[];
+  tablesByTurnId?: Record<string, TableReplySnapshot>;
+  pending?: string;
+}
 
 function safeKey(key: string): string {
   return key.replace(/[^a-zA-Z0-9_\-\u4e00-\u9fa5]/g, '_');
@@ -226,6 +233,7 @@ export class StoryLogStore {
   deleteSlot(storyKey: string): void {
     const p = this.filePath(storyKey);
     try {
+      this.clearSwipes(storyKey);
       if (fs.existsSync(p)) {
         fs.unlinkSync(p);
       }
@@ -310,6 +318,95 @@ export class StoryLogStore {
     return new Map(turnIds.map(id => [id, snapshots.get(id)]));
   }
 
+  // Only the selected reply belongs in history, prompt assembly and MCP payloads.
+  private readSwipes(storyKey: string): ReplySwipes | undefined {
+    const file = this.filePath(storyKey) + '.swipes';
+    if (!fs.existsSync(file)) return;
+    try {
+      const bank = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (Array.isArray(bank?.choices)) return bank;
+    } catch {
+      // An unreadable sidecar must never prevent opening the story.
+    }
+  }
+
+  private saveSwipes(storyKey: string, swipes: ReplySwipes) {
+    this.replaceLogFile(this.filePath(storyKey) + '.swipes', JSON.stringify(swipes));
+  }
+
+  private clearSwipes(storyKey: string): void {
+    // Node 24 on Windows can abort in rmSync on non-ASCII paths, even for missing files.
+    try {
+      fs.unlinkSync(this.filePath(storyKey) + '.swipes');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  }
+
+  pendingSwipe(storyKey: string, turns: StoryTurn[]) {
+    const saved = this.readSwipes(storyKey);
+    if (saved?.pending && saved.parent === (turns.at(-1)?.turnId ?? null) &&
+        saved.choices.at(-1)?.index === turns.length + 1) return saved.pending;
+  }
+
+  private recordSwipe(storyKey: string, previous: StoryTurn[], turn: StoryTurn) {
+    const bank = this.readSwipes(storyKey);
+    if (!bank?.pending) return;
+    const original = bank.choices.at(-1);
+    if (!turn.userOnly && bank.parent === (previous.at(-1)?.turnId ?? null) &&
+        original?.index === turn.index && original.userMessage?.trim() === turn.userMessage?.trim()) {
+      bank.choices.push(turn);
+    }
+    delete bank.pending;
+    this.saveSwipes(storyKey, bank);
+  }
+
+  swipeReply(
+    storyKey: string, expectedId: string | null, direction: 'left' | 'right' | 'restore',
+    restoreId?: string, currentTables?: TableReplySnapshot,
+  ) {
+    const turns = this.readTurns(storyKey);
+    const latest = turns.at(-1);
+    if ((latest?.turnId ?? null) !== expectedId || !this.checkLatestSnapshot(storyKey, expectedId)) {
+      throw new Error('最新一楼已变化，请刷新后再试');
+    }
+    const saved = this.readSwipes(storyKey);
+    if (direction === 'restore') {
+      const old = saved?.choices.at(-1);
+      if (!saved || !old || !restoreId || saved.pending !== restoreId || old.turnId !== restoreId ||
+          saved.parent !== expectedId || old.index !== turns.length + 1) throw new Error('待恢复的回复已变化');
+      this.rewrite(storyKey, [...turns, old]);
+      delete saved.pending;
+      this.saveSwipes(storyKey, saved);
+      return { changed: true, tables: saved.tablesByTurnId?.[old.turnId] };
+    }
+    if (saved?.pending && saved.parent === expectedId) throw new Error('请先恢复未完成的重 Roll');
+    if (!latest || latest.userOnly) return { changed: false };
+    const parent = turns.at(-2)?.turnId ?? null;
+    const found = saved?.parent === parent
+      ? saved.choices.findIndex(t => t.turnId === latest.turnId) : -1;
+    const choices = saved && found >= 0 ? saved.choices : [latest];
+    const index = Math.max(0, found);
+    // Preserve edits and late MVU writes when switching away from this reply.
+    choices[index] = latest;
+    const next = direction === 'left' ? (index + choices.length - 1) % choices.length : index + 1;
+    if (next === index) return { changed: false };
+    const generate = next === choices.length;
+    if (generate && !latest.userMessage?.trim()) throw new Error('缺少原指令，无法重 Roll');
+    let tablesByTurnId = found >= 0 ? saved?.tablesByTurnId : undefined;
+    if (currentTables) {
+      tablesByTurnId ??= {};
+      tablesByTurnId[latest.turnId] = currentTables;
+    }
+    this.saveSwipes(storyKey, { parent, choices, tablesByTurnId, pending: generate ? latest.turnId : undefined });
+    turns.pop();
+    if (!generate) turns.push(choices[next]);
+    this.rewrite(storyKey, turns);
+    return generate
+      ? { changed: true, prompt: latest.userMessage }
+      : { changed: true, index: next, count: choices.length, tables: tablesByTurnId?.[choices[next].turnId] };
+  }
+
   appendTurn(
     storyKey: string,
     input: Omit<StoryTurn, 'turnId' | 'index' | 'createdAt'>,
@@ -340,6 +437,12 @@ export class StoryLogStore {
       fs.appendFileSync(p, prefix + JSON.stringify(turn) + '\n', 'utf8');
     } finally {
       this.invalidateStoryCache(storyKey);
+    }
+    try {
+      this.recordSwipe(storyKey, existing, turn);
+    } catch {
+      // The turn itself has already committed. Never invite a duplicate submission.
+      console.warn('Failed to update reply swipes');
     }
     return turn;
   }
@@ -404,6 +507,21 @@ export class StoryLogStore {
       }
       turns[idx] = target;
       this.rewrite(storyKey, turns);
+      if (idx === turns.length - 1) {
+        const saved = this.readSwipes(storyKey);
+        const parent = turns.at(-2)?.turnId ?? null;
+        if (saved && saved.parent === parent) {
+          let dirty = false;
+          for (let i = 0; i < saved.choices.length; i += 1) {
+            if (saved.choices[i].turnId === turnId) {
+              saved.choices[i] = { ...saved.choices[i], ...(cleaned ? { userMessage: cleaned } : {}) };
+              if (!cleaned) delete saved.choices[i].userMessage;
+              dirty = true;
+            }
+          }
+          if (dirty) this.saveSwipes(storyKey, saved);
+        }
+      }
     }
     return turns;
   }
@@ -463,6 +581,7 @@ export class StoryLogStore {
     const kept = inclusive ? turns.slice(0, idx + 1) : turns.slice(0, idx);
     const reindexed = kept.map((t, i) => ({ ...t, index: i + 1 }));
     this.rewrite(storyKey, reindexed);
+    if (kept.length < turns.length) this.clearSwipes(storyKey);
     return reindexed;
   }
 
@@ -657,6 +776,7 @@ export class StoryLogStore {
   replaceTurns(storyKey: string, turns: StoryTurn[]): StoryTurn[] {
     const normalized = turns.map((t, i) => ({ ...t, index: i + 1 }));
     this.rewrite(storyKey, normalized);
+    this.clearSwipes(storyKey);
     return normalized;
   }
 

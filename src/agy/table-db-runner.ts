@@ -40,6 +40,7 @@ import {
   parseTableEditResponse,
   planTableDatabaseUpdates,
   rollbackTableDatabaseStateToOrdinal,
+  snapshotTableData,
   type TableUpdatePlanGroup,
 } from '../core/table-db-engine.js';
 import {
@@ -62,6 +63,7 @@ import {
   type PeriodicAnalyzerSubagentModel,
   type StoryTableDatabaseState,
   type StoryTurn,
+  type TableReplySnapshot,
   type TavernConfig,
 } from '../core/types.js';
 import { proxyChatApi } from './external-api-client.js';
@@ -135,24 +137,45 @@ export function loadActiveTableDbLorebook(
   return buildTableDatabaseLorebook(state, dbCfg, options);
 }
 
-/**
- * Atomically syncs TableDB snapshots on story rollback / delete / chat import.
- * Strict zero-footprint if no TableDB file exists for this storyKey.
- */
+export function snapshotReplyTables(storage: TavernStorage, storyKey: string): TableReplySnapshot | undefined {
+  if (!resolveTableDatabaseConfig(storage.getConfig().tableDatabase).enabled) return;
+  const state = storage.getStoryTableDatabase(storyKey);
+  if (!state) return;
+  // Manual edits and locks may be newer than the last automated floor snapshot.
+  return { ...snapshotTableData(state), lockedRowsBySheet: structuredClone(state.lockedRowsBySheet ?? {}) };
+}
+
 export function syncTableDbAfterRollback(
   storage: TavernStorage,
   storyKey: string,
   remainingTurns: ReadonlyArray<StoryTurn>,
   card: CharacterCard | null,
+  swipe?: { generating: boolean; tables?: TableReplySnapshot },
 ): void {
+  const config = storage.getConfig();
+  if (swipe && !resolveTableDatabaseConfig(config.tableDatabase).enabled) return;
   const existing = storage.getStoryTableDatabase(storyKey);
   if (!existing) return;
-  const config = storage.getConfig();
   const openingGreeting = card
     ? resolveActiveOpeningGreeting(card, config.activeGreetingIndices?.[storyKey] ?? 0)
     : '';
-  const maxValidOrdinal = countStoryOrdinals(remainingTurns, openingGreeting);
+  let maxValidOrdinal = countStoryOrdinals(remainingTurns, openingGreeting);
+  if (swipe?.tables) {
+    // Replace the outgoing reply's same-ordinal snapshot, including for future rollbacks.
+    captureTableFloorSnapshot(existing, maxValidOrdinal, swipe.tables);
+    existing.lockedRowsBySheet = swipe.tables.lockedRowsBySheet;
+  } else if (swipe && !swipe.generating) {
+    // Older swipe files have no per-reply memory. Only the parent is shared.
+    maxValidOrdinal = Math.max(0, maxValidOrdinal - 1);
+  }
   rollbackTableDatabaseStateToOrdinal(existing, maxValidOrdinal);
+  if (swipe && !swipe.tables) {
+    // A new candidate may reuse row IDs from the discarded reply.
+    for (const [uid, ids] of Object.entries(existing.lockedRowsBySheet ?? {})) {
+      const rows = new Set(existing.sheets[uid]?.content.slice(1).map(row => row[0]));
+      existing.lockedRowsBySheet[uid] = ids.filter(id => rows.has(id));
+    }
+  }
   storage.saveStoryTableDatabase(storyKey, existing);
 }
 
@@ -501,7 +524,16 @@ export async function runExternalApiTableDbGroups(
         params.signal ?? new AbortController().signal,
       );
 
-      // Re-read fresh state from disk AFTER await so concurrent UI row locks/edits/rollbacks are NEVER clobbered!
+      // Swiping can replace the same floor while the model is filling it. A new
+      // floor appended after this batch, however, does not invalidate its work.
+      const endIndex = effectiveGroup.endOrdinal - (openingGreeting.trim() ? 2 : 1);
+      if (endIndex >= 0 && storyLog.readTurns(params.storyKey)[endIndex]?.turnId !== turns[endIndex]?.turnId) {
+        return {
+          ok: false, summary: '填表期间回复已切换或撤回，已丢弃过期结果。',
+          completedGroups, failedGroups: params.groups.length - completedGroups, appliedOps: totalAppliedOps,
+        };
+      }
+      // Keep concurrent row locks and edits.
       const latestState = loadOrCreateStoryTableDb(storage, params.storyKey, params.card.id);
       const httpStatus = resp.structuredContent?.status ?? 500;
       const body = resp.structuredContent?.body as Record<string, unknown> | undefined;

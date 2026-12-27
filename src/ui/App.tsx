@@ -10,6 +10,9 @@
 
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { App } from '@modelcontextprotocol/ext-apps';
+import { readerArrowAction } from './reader-arrows';
+import { ReaderIcon, ReaderMenu } from './ReaderMenu';
+import { READING_WIDTH_PERCENTAGES } from '../core/types';
 import * as zod4 from 'zod4';
 import * as lodash from 'lodash-es';
 import * as jsYaml from 'js-yaml';
@@ -25,6 +28,7 @@ import type {
   RewriteEngineSettings,
   SensitiveWordFilterConfig,
   ScriptInjectedPrompt,
+  TavernConfig as CoreTavernConfig,
   TavernHelperScript,
   TavernHelperScriptButton,
   UserPersonaChange,
@@ -32,6 +36,7 @@ import type {
 import { UserPersonas, type PersonaSnapshot } from './UserPersonas';
 import { CharacterCardLibrary } from './CharacterCardLibrary';
 import { ImBridgeSettings, type ImBridgeStatusSummary } from './ImBridgeSettings';
+import { usePanelFullscreen } from './PanelFullscreen';
 import { CompanionWebSettings } from './CompanionWebSettings';
 import { CompanionMobileHeader, CompanionMobileToast } from './CompanionMobileChrome';
 import {
@@ -63,8 +68,10 @@ import { RewriteSettings, type RewriteSummary } from './RewriteSettings';
 import { ManagedExtensionsSettings } from './ManagedExtensionsSettings';
 import {
   createAutoCardUpdaterBridge,
+  createResilientPublicReadFetch,
   createStApiFetch,
   executeManagedExtensionModuleGraph,
+  resolveEffectiveHostBaseUrl,
   rewriteStInternalModuleScript,
 } from './st-api-proxy';
 import { createChatApiFetch, type SandboxApiProxy, type SandboxProxyResult } from './sandbox-api-proxy';
@@ -82,6 +89,21 @@ import {
 import { createWorldbookWriteQueue } from './worldbook-write-queue';
 import { stableStringify } from './stable-json';
 import { callAppTool, type AppRpcClient } from './app-rpc';
+import { UpdateAboutCard, UpdateBanner, UpdateProgressNotice } from './UpdatePanel';
+import {
+  blockingActivityItems,
+  describeInstallStatus,
+  describeUpdateStatus,
+  isInstallInProgress,
+  isMajorVersionChange,
+  isUpdateSnapshotStale,
+  resolveUpdateStatus,
+  warningActivityItems,
+  type UpdateActivityItem,
+  type UpdateChannel,
+  type UpdateInstallState,
+  type UpdateSnapshot,
+} from './update-view';
 import { createContextEventSource, createFunctionToolRegistry, ST_EVENT_TYPES } from './st-context';
 import { countStoryFloors, resolveMemoryPluginConfig, splitTurnsByRecentFloors } from '../core/memory-engine';
 import { applyRegexScripts } from '../core/regex-engine';
@@ -131,6 +153,45 @@ const ST_POPUP_TYPE = {
   DISPLAY: 4,
   CROP: 5,
 } as const;
+
+const ST_POPUP_RESULT = {
+  AFFIRMATIVE: 1,
+  NEGATIVE: 0,
+  CANCELLED: null,
+} as const;
+
+function extractPopupMessageText(content: unknown): string {
+  if (content == null) return '';
+  if (typeof content === 'string') {
+    if (/<[a-z][\s\S]*>/i.test(content) && typeof DOMParser !== 'undefined') {
+      try {
+        const doc = new DOMParser().parseFromString(
+          content.replace(/<br\s*\/?>/gi, '\n'),
+          'text/html',
+        );
+        const txt = doc.body?.textContent?.trim();
+        if (txt) return txt;
+      } catch {
+        // fall back to raw string
+      }
+    }
+    return content;
+  }
+  if (typeof Node !== 'undefined' && content instanceof Node) {
+    return content.textContent?.trim() ?? '';
+  }
+  if (typeof content === 'object') {
+    const jqLike = content as { text?: () => unknown; 0?: unknown };
+    if (typeof jqLike.text === 'function') {
+      const t = jqLike.text();
+      if (typeof t === 'string') return t.trim();
+    }
+    if (typeof Node !== 'undefined' && jqLike[0] instanceof Node) {
+      return (jqLike[0] as Node).textContent?.trim() ?? '';
+    }
+  }
+  return String(content);
+}
 
 function hostUuidv4(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -289,7 +350,12 @@ function ensureHostDomCompatShims(): void {
               isExtAsset = true;
             } else {
               try {
-                const base = new URL(document.baseURI);
+                const base = new URL(
+                  resolveEffectiveHostBaseUrl(
+                    document.baseURI,
+                    typeof window.origin === 'string' ? window.origin : undefined,
+                  ),
+                );
                 isExtAsset =
                   `${scheme}://${authority}` === base.origin.toLowerCase() ||
                   (`${scheme}:` === base.protocol.toLowerCase() &&
@@ -521,9 +587,10 @@ interface TavernConfig {
   writerLeaseMaxContextTokens?: number;
   enhancedSubagentAcknowledged?: boolean;
   uiScale?: number;
+  uiTheme?: CoreTavernConfig['uiTheme'];
   proseFontSize?: number;
   proseLineHeight?: number;
-  maxReadingWidth?: number;
+  maxReadingWidth?: CoreTavernConfig['maxReadingWidth'];
   enableRegexBeautify?: boolean;
   unknownTagMode?: 'fold' | 'keep' | 'hide';
   authorsNote?: string;
@@ -539,6 +606,8 @@ interface TavernConfig {
 }
 
 interface BootstrapData {
+  pendingSwipe?: string;
+  swipe?: { changed: boolean; prompt?: string; index?: number; count?: number };
   earlierFloorCount?: number;
   chatVariables?: Record<string, unknown>;
   statBeforePreview?: Record<string, unknown>;
@@ -575,9 +644,18 @@ interface BootstrapData {
     runtimeVersion: string;
     manifestVersion?: string;
   };
+  updateInfo?: UpdateSnapshot;
 }
 
-const UI_VERSION = '0.14.5';
+interface InstallUpdateResponse {
+  status: 'preparing' | 'busy' | 'version-changed';
+  version?: string;
+  attemptId?: string;
+  items?: UpdateActivityItem[];
+  updateInfo?: UpdateSnapshot;
+}
+
+const UI_VERSION = '0.15.0';
 
 export const UPLOAD_CHUNK_SIZE = 64 * 1024;
 export const UPLOAD_CHUNK_CONCURRENCY = 4;
@@ -880,6 +958,8 @@ export function AppView() {
   const extSettingsReadyRef = useRef<boolean>(false);
   const extSettingsDirtyBeforeReadyRef = useRef<boolean>(false);
   const extSettingsSaveTimerRef = useRef<number | null>(null);
+  // SSE can beat the HTTP response that identifies this client's queued send.
+  const earlyCompanionFailures = useRef(new Map<string, string>());
   const companionPendingIdRef = useRef<string | null>(null);
   const paneIdRef = useRef<string>(
     (() => {
@@ -981,7 +1061,7 @@ export function AppView() {
     return work;
   }, []);
   const [memorySubTab, setMemorySubTab] = useState<'window' | 'table_db' | 'plot_planner'>('window');
-  const [stateSubTab, setStateSubTab] = useState<'overview' | 'appearance' | 'text' | 'runtime' | 'extensions' | 'connect'>('overview');
+  const [stateSubTab, setStateSubTab] = useState<'overview' | 'appearance' | 'text' | 'runtime' | 'extensions' | 'connect' | 'about'>('overview');
   const [personaRefresh, setPersonaRefresh] = useState(0);
   const requestPersonas = useCallback(async (change?: UserPersonaChange, revision?: string) => {
     const app = appRef.current;
@@ -1001,11 +1081,68 @@ export function AppView() {
     }));
   }, []);
   const [statusMsg, setStatusMsg] = useState<string>('正在连接 TavernInAGY 本地引擎...');
+  const fullscreenSettings = usePanelFullscreen(appRef, companionMode, setStatusMsg);
   const [helperNotice, setHelperNotice] = useState('');
   const noticeDialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     if (helperNotice && noticeDialog.current && !noticeDialog.current.open) noticeDialog.current.showModal();
   }, [helperNotice]);
+  const [scriptModal, setScriptModal] = useState<{
+    kind: 'confirm' | 'prompt' | 'notice';
+    message: string;
+    asyncResolve: (val: unknown) => void;
+  } | null>(null);
+  const [scriptPromptDraft, setScriptPromptDraft] = useState('');
+  const scriptModalDialog = useRef<HTMLDialogElement>(null);
+  const activeScriptModalRef = useRef<typeof scriptModal>(null);
+  activeScriptModalRef.current = scriptModal;
+  const openOrReplaceScriptModal = useCallback(
+    (
+      next: {
+        kind: 'confirm' | 'prompt' | 'notice';
+        message: string;
+        asyncResolve: (val: unknown) => void;
+      } | null,
+    ) => {
+      setScriptModal((prev) => {
+        if (prev && prev !== next) {
+          prev.asyncResolve(
+            prev.kind === 'prompt'
+              ? ST_POPUP_RESULT.CANCELLED
+              : prev.kind === 'notice'
+                ? ST_POPUP_RESULT.AFFIRMATIVE
+                : ST_POPUP_RESULT.NEGATIVE,
+          );
+        }
+        return next;
+      });
+    },
+    [],
+  );
+  useEffect(() => {
+    const dialog = scriptModalDialog.current;
+    if (scriptModal && dialog && !dialog.open) {
+      if (typeof dialog.showModal === 'function') {
+        dialog.showModal();
+      } else {
+        dialog.setAttribute('open', '');
+      }
+    }
+  }, [scriptModal]);
+  useEffect(() => {
+    return () => {
+      const pending = activeScriptModalRef.current;
+      if (pending) {
+        pending.asyncResolve(
+          pending.kind === 'prompt'
+            ? ST_POPUP_RESULT.CANCELLED
+            : pending.kind === 'notice'
+              ? ST_POPUP_RESULT.AFFIRMATIVE
+              : ST_POPUP_RESULT.NEGATIVE,
+        );
+      }
+    };
+  }, []);
   const [enhancedConfirmOpen, setEnhancedConfirmOpen] = useState(false);
   const [enhancedConfirmBusy, setEnhancedConfirmBusy] = useState(false);
   const [subagentSwitching, setSubagentSwitching] = useState(false);
@@ -1020,7 +1157,14 @@ export function AppView() {
   const readOnly = false;
   const [hostCanMessage, setHostCanMessage] = useState(false);
   const canMessage = hostCanMessage;
-  const [editingTurnId, setEditingTurnId] = useState<string | null>(null);
+  const [editingNarrativeId, setEditingTurnId] = useState<string | null>(null);
+  const [playerEdit, setPlayerEdit] = useState<{
+    turnId: string; original: string; text: string; lastTurnId: string; confirm: boolean;
+  } | null>(null);
+  const editingTurnId = playerEdit?.turnId ?? editingNarrativeId;
+  const playerEditor = useRef<HTMLDivElement>(null);
+  const replayLock = useRef(false);
+  const confirmedReplay = useRef<{ scope: string; parent?: string; text: string } | null>(null);
   const [editingDraft, setEditingDraft] = useState<string>('');
   const [editingOpening, setEditingOpening] = useState<boolean>(false);
   const [editingOpeningDraft, setEditingOpeningDraft] = useState<string>('');
@@ -1030,6 +1174,12 @@ export function AppView() {
   const historyRequest = useRef<symbol | null>(null);
   const [showSavedOpening, setShowSavedOpening] = useState(false);
   const [composerText, setComposerText] = useState<string>('');
+  const stageHelperInput = useCallback((text: string) => {
+    // A second message can trigger generation before React paints this draft.
+    composerTextRef.current = text;
+    if (composerRef.current) composerRef.current.value = text;
+    setComposerText(text);
+  }, []);
   const [pendingSend, setPendingSend] = useState<string | null>(null);
   const sendingRef = useRef<boolean>(false);
   const pendingBaseLastTurnIdRef = useRef<string | null>(null);
@@ -1039,6 +1189,72 @@ export function AppView() {
   const runtimeRef = useRef<MvuZodRuntimeHandle>(null);
   const [runtimeRevision, setRuntimeRevision] = useState(0);
   const [runtimeReady, setRuntimeReady] = useState(false);
+  const frontendRef = useRef<CardFrontendPayload | null>(null);
+  const callToolRef = useRef<
+    ((
+      name: string,
+      args: Record<string, unknown>,
+      options?: { throwOnError?: boolean; timeout?: number },
+    ) => Promise<BootstrapData | undefined>) | null
+  >(null);
+  const collectAvailableWorldbookNames = useCallback((overrideData?: BootstrapData | null): string[] => {
+    const curData = overrideData ?? latestDataForProxyRef.current;
+    const curFrontend = frontendRef.current;
+    const names = new Set<string>();
+    const add = (value: string | null | undefined) => {
+      const trimmed = typeof value === 'string' ? value.trim() : '';
+      if (trimmed) names.add(trimmed);
+    };
+    if (curData) {
+      const curCard = curData.config.activeCardId
+        ? curData.cards.find((c) => c.id === curData.config.activeCardId) ?? null
+        : null;
+      if (curCard?.hasEmbeddedLorebook) add(curCard.embeddedLorebookName);
+      add(curCard?.charWorldbookName);
+      for (const name of curData.globalWorldbookNames ?? []) add(name);
+      add(curData.chatWorldbookName);
+      for (const lb of curData.lorebooks ?? []) add(lb.name);
+    }
+    if (!overrideData) {
+      for (const name of curFrontend?.worldbookNames ?? []) add(name);
+      add(curFrontend?.charWorldbookName);
+    }
+    return Array.from(names);
+  }, []);
+  const syncWorldbookNamesState = useCallback(
+    (names?: string[], globalNames?: string[]) => {
+      const nextNames = Array.isArray(names) ? names : undefined;
+      const nextGlobal = Array.isArray(globalNames) ? globalNames : undefined;
+      if (!nextNames && !nextGlobal) return;
+      if (frontendRef.current) {
+        frontendRef.current = {
+          ...frontendRef.current,
+          ...(nextNames ? { worldbookNames: nextNames } : {}),
+          ...(nextGlobal ? { globalWorldbookNames: nextGlobal } : {}),
+        };
+      }
+      setCardFrontend((prev) =>
+        prev
+          ? {
+              ...prev,
+              payload: {
+                ...prev.payload,
+                ...(nextNames ? { worldbookNames: nextNames } : {}),
+                ...(nextGlobal ? { globalWorldbookNames: nextGlobal } : {}),
+              },
+            }
+          : prev,
+      );
+      if (nextNames) {
+        runtimeRef.current?.syncWorldbookNames?.(nextNames, nextGlobal);
+      } else if (nextGlobal) {
+        runtimeRef.current?.syncWorldbookNames?.(collectAvailableWorldbookNames(), nextGlobal);
+      }
+    },
+    [collectAvailableWorldbookNames],
+  );
+  const swiping = useRef(false);
+  const selectingGreeting = useRef(false);
   const [rollingBack, setRollingBack] = useState(false);
   const pendingUserTextRef = useRef<string | null>(null);
   const submissionIdRef = useRef<string | null>(null);
@@ -1180,7 +1396,29 @@ export function AppView() {
         if (payload.scope === 'preset') invalidatePresetFullCache();
         const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
         if (res?.isError) return { ok: false, error: '保存正则失败' };
-        if (sc.changed) scheduleBootstrapSync();
+        if (sc.changed) {
+          if (Array.isArray(sc.regexes)) {
+            const nextRegexes = sc.regexes as Record<string, unknown>[];
+            const rawScope = String(payload.scope ?? sc.scope ?? '');
+            const field: 'globalRegexes' | 'presetRegexes' | 'charRegexes' | null =
+              rawScope === 'global'
+                ? 'globalRegexes'
+                : rawScope === 'preset'
+                  ? 'presetRegexes'
+                  : rawScope === 'character' || rawScope === 'char' || rawScope === 'scoped'
+                    ? 'charRegexes'
+                    : null;
+            if (field) {
+              if (frontendRef.current) {
+                frontendRef.current = { ...frontendRef.current, [field]: nextRegexes };
+              }
+              setCardFrontend((prev) =>
+                prev ? { ...prev, payload: { ...prev.payload, [field]: nextRegexes } } : prev,
+              );
+            }
+          }
+          scheduleBootstrapSync();
+        }
         return { ok: true, data: sc };
       }
       if (op === 'worldbookCreate') {
@@ -1190,15 +1428,25 @@ export function AppView() {
         });
         const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
         if (res?.isError) return { ok: false, error: '创建世界书失败' };
+        if (Array.isArray(sc.worldbookNames)) {
+          syncWorldbookNamesState(sc.worldbookNames as string[]);
+        }
         if (sc.created) scheduleBootstrapSync();
         return { ok: true, data: sc };
       }
       if (op === 'worldbookDelete') {
+        const targetName = String(payload.name ?? '').trim();
         const res = await callAppTool(app, 'story_app_delete_worldbook', {
-          name: String(payload.name ?? ''),
+          name: targetName,
         });
         const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
         if (res?.isError) return { ok: false, error: '删除世界书失败' };
+        for (const k of Array.from(worldbookCacheRef.current.keys())) {
+          if (k.endsWith(`\0${targetName}`)) worldbookCacheRef.current.delete(k);
+        }
+        if (Array.isArray(sc.worldbookNames)) {
+          syncWorldbookNamesState(sc.worldbookNames as string[]);
+        }
         if (sc.deleted) scheduleBootstrapSync();
         return { ok: true, data: sc };
       }
@@ -1218,6 +1466,12 @@ export function AppView() {
         });
         const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
         if (res?.isError) return { ok: false, error: '重绑全局世界书失败' };
+        if (Array.isArray(sc.worldbookNames) || Array.isArray(sc.globalWorldbookNames)) {
+          syncWorldbookNamesState(
+            Array.isArray(sc.worldbookNames) ? (sc.worldbookNames as string[]) : undefined,
+            Array.isArray(sc.globalWorldbookNames) ? (sc.globalWorldbookNames as string[]) : undefined,
+          );
+        }
         scheduleBootstrapSync();
         return { ok: true, data: sc };
       }
@@ -1344,7 +1598,7 @@ export function AppView() {
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
-  }, [invalidatePresetFullCache, scheduleBootstrapSync]);
+  }, [invalidatePresetFullCache, scheduleBootstrapSync, syncWorldbookNamesState]);
   const handleExportFile = useCallback<SandboxExportHandler>(async (payload) => {
     const app = appRef.current;
     if (!app) return;
@@ -1395,6 +1649,96 @@ export function AppView() {
   const [editingSummaryDraft, setEditingSummaryDraft] = useState<string>('');
   const [dismissedVersionWarning, setDismissedVersionWarning] = useState<boolean>(false);
 
+  // ── 插件内更新（banner / 「关于与更新」/ 安装流程）────────────────────────────
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateCheckMessage, setUpdateCheckMessage] = useState('');
+  const [updateInstall, setUpdateInstall] = useState<UpdateInstallState>({ status: 'idle' });
+  const [updateSubmitting, setUpdateSubmitting] = useState(false);
+  const [updateConfirmOpen, setUpdateConfirmOpen] = useState(false);
+  const [updateConfirmItems, setUpdateConfirmItems] = useState<UpdateActivityItem[]>([]);
+  const updateConfirmDialog = useRef<HTMLDialogElement>(null);
+  const updateHydratedRef = useRef(false);
+  const updateOpenCheckRef = useRef(false);
+  const updateAboutCheckRef = useRef(false);
+  const updateChannel: UpdateChannel = data?.config.updateChannel === 'beta' ? 'beta' : 'stable';
+  const updateFlowLocked = updateSubmitting || isInstallInProgress(updateInstall.status);
+  const updateFlowLockedRef = useRef(updateFlowLocked);
+  updateFlowLockedRef.current = updateFlowLocked;
+  useEffect(() => {
+    if (updateConfirmOpen && updateConfirmDialog.current && !updateConfirmDialog.current.open) {
+      updateConfirmDialog.current.showModal();
+    }
+  }, [updateConfirmOpen]);
+
+  // Re-adopt an in-flight / ready update started before the pane was reopened.
+  useEffect(() => {
+    if (companionMode || !data || updateHydratedRef.current) return;
+    updateHydratedRef.current = true;
+    void (async () => {
+      const sc = await syncUpdateStatusOnce();
+      if (sc && sc.status !== 'idle') applyUpdateStatusPayload(sc);
+    })();
+  }, [Boolean(data), companionMode]);
+
+  // Sidebar open: stale-only check when auto checking is enabled.
+  useEffect(() => {
+    if (companionMode || !data || updateOpenCheckRef.current) return;
+    updateOpenCheckRef.current = true;
+    if (data.config.autoCheckUpdates === false) return;
+    if (isUpdateSnapshotStale(data.updateInfo)) void refreshUpdateInfo(false);
+  }, [Boolean(data), companionMode]);
+
+  // Switching to 「关于与更新」: stale-only check once per visit.
+  useEffect(() => {
+    if (companionMode || tab !== 'state' || stateSubTab !== 'about') {
+      if (tab !== 'state' || stateSubTab !== 'about') updateAboutCheckRef.current = false;
+      return;
+    }
+    if (updateAboutCheckRef.current || !data) return;
+    updateAboutCheckRef.current = true;
+    if (data.config.autoCheckUpdates === false) return;
+    if (isUpdateSnapshotStale(data.updateInfo)) void refreshUpdateInfo(false);
+  }, [tab, stateSubTab, Boolean(data), companionMode]);
+
+  // Progress poll every 1.5 s (skipped while a start/install RPC is still in flight);
+  // while `ready`, refresh activity immediately and every 5 s.
+  useEffect(() => {
+    if (companionMode || updateSubmitting) return;
+    const status = updateInstall.status;
+    if (isInstallInProgress(status)) {
+      let cancelled = false;
+      const poll = async () => {
+        if (cancelled) return;
+        const sc = await syncUpdateStatusOnce();
+        if (!cancelled && sc) applyUpdateStatusPayload(sc);
+      };
+      const timer = window.setInterval(() => {
+        void poll();
+      }, 1500);
+      void poll();
+      return () => {
+        cancelled = true;
+        window.clearInterval(timer);
+      };
+    }
+    if (status === 'ready') {
+      let cancelled = false;
+      const refreshActivity = async () => {
+        if (cancelled) return;
+        await refreshUpdateActivity();
+      };
+      const timer = window.setInterval(() => {
+        void refreshActivity();
+      }, 5000);
+      void refreshActivity();
+      return () => {
+        cancelled = true;
+        window.clearInterval(timer);
+      };
+    }
+    return;
+  }, [updateInstall.status, updateSubmitting, companionMode]);
+
   useEffect(() => {
     if (companionMode) {
       const client = new CompanionAppClient();
@@ -1425,14 +1769,40 @@ export function AppView() {
           return;
         }
         if (ev.type === 'send_failed') {
+          if (!ev.id) return;
+          const error = ev.error || '电脑端未能发起演绎，请返回聊天核对。';
+          if (sendingRef.current) {
+            earlyCompanionFailures.current.set(ev.id, error);
+            return;
+          }
+          if (ev.id !== companionPendingIdRef.current || !imPendingRef.current) return;
           const prevText = imPendingRef.current;
           companionPendingIdRef.current = null;
           setPendingSend(null);
+          const curData = latestDataForProxyRef.current;
+          if (curData?.pendingSwipe) {
+            void (async () => {
+              const restored = await restoreSwipe(curData).catch(() => undefined);
+              if (restored) {
+                setStatusMsg(`发送失败，已恢复原回复（${error}）`);
+                setHelperNotice(`发送失败，已恢复原回复：${error}`);
+                return;
+              }
+              setHelperNotice(error);
+              if (prevText && !composerTextRef.current.trim()) {
+                composerTextRef.current = prevText;
+                setComposerText(prevText);
+              }
+              setStatusMsg(error);
+            })();
+            return;
+          }
+          setHelperNotice(error);
           if (prevText && !composerTextRef.current.trim()) {
             composerTextRef.current = prevText;
             setComposerText(prevText);
           }
-          setStatusMsg(ev.error || '电脑端未能发起本轮演绎，原内容已放回输入框。');
+          setStatusMsg(error);
           return;
         }
         if (ev.type === 'revision') {
@@ -1441,6 +1811,11 @@ export function AppView() {
               if (appRef.current !== client) return;
               const sc = res?.structuredContent as BootstrapData | undefined;
               if (sc && sc.config) {
+                const prevCardId = latestDataForProxyRef.current?.config.activeCardId;
+                const prevSlot = latestDataForProxyRef.current?.activeChatSlot;
+                const scopeChanged =
+                  (prevCardId !== undefined && sc.config.activeCardId !== prevCardId) ||
+                  (prevSlot !== undefined && sc.activeChatSlot !== prevSlot);
                 setData((prev) => ({
                   ...sc,
                   activeDisplayRegexScripts: sc.activeDisplayRegexScripts ?? prev?.activeDisplayRegexScripts,
@@ -1460,8 +1835,8 @@ export function AppView() {
                     companionPendingIdRef.current = null;
                     setPendingSend(null);
                     setStatusMsg(`已同步第 #${latestTurn.index} 楼与最新状态`);
-                  } else if (!latestId && pendingBaseLastTurnIdRef.current) {
-                    // Switched to an empty slot or cleared history on desktop
+                  } else if (scopeChanged || (!latestId && pendingBaseLastTurnIdRef.current)) {
+                    // Switched cards/slots or cleared history on desktop
                     companionPendingIdRef.current = null;
                     setPendingSend(null);
                   }
@@ -1561,6 +1936,7 @@ export function AppView() {
             : prev.storyTurns;
           return {
             ...prev,
+            pendingSwipe: sc.committedTurn ? undefined : prev.pendingSwipe,
             storyTurns: nextTurns.length > 200 ? nextTurns.slice(-200) : nextTurns,
             earlierFloorCount: prev.earlierFloorCount === undefined ? undefined : prev.earlierFloorCount + countStoryFloors(nextTurns.slice(0, -200)),
             statBeforePreview: undefined,
@@ -1599,6 +1975,7 @@ export function AppView() {
         }
         setData((prev) => ({
           ...sc,
+          updateInfo: sc.updateInfo ?? prev?.updateInfo,
           activeDisplayRegexScripts: sc.activeDisplayRegexScripts ?? prev?.activeDisplayRegexScripts,
           cards: sc.cards.map((c) => {
             const old = prev?.cards.find((x) => x.id === c.id);
@@ -1650,6 +2027,7 @@ export function AppView() {
 
   // Reset transient editing & pagination state whenever active card or playthrough slot switches
   useEffect(() => {
+    setPlayerEdit(null);
     setEditingTurnId(null);
     setEditingOpening(false);
     setEditingSummaryTurnId(null);
@@ -1666,6 +2044,8 @@ export function AppView() {
     ensureHostDomCompatShims();
   }, []);
 
+  const hasRealChatData = Boolean(data && !data.panelPreview);
+
   useEffect(() => {
     const el = composerRef.current;
     if (!el) return;
@@ -1679,7 +2059,7 @@ export function AppView() {
       el.removeEventListener('input', onNativeInput);
       el.removeEventListener('change', onNativeInput);
     };
-  }, [tab, Boolean(data)]);
+  }, [tab, hasRealChatData, companionNeedsPair]);
 
   // Reset pagination when switching active card or chat slot
   useEffect(() => {
@@ -1704,7 +2084,6 @@ export function AppView() {
     hadData: false,
   });
   const latestTurnIdForScroll = data?.storyTurns?.[data.storyTurns.length - 1]?.turnId;
-  const hasRealChatData = Boolean(data && !data.panelPreview);
   useLayoutEffect(() => {
     const prev = prevChatScrollRef.current;
     const isInitialOrTabEnter =
@@ -1760,7 +2139,7 @@ export function AppView() {
             const latestTurn = turns[turns.length - 1];
             const latestId = latestTurn?.turnId ?? null;
             if (latestId && latestId !== pendingBaseLastTurnIdRef.current) {
-              setData(sc);
+              setData((prev) => ({ ...sc, updateInfo: sc.updateInfo ?? prev?.updateInfo }));
               setPendingSend(null);
               setStatusMsg(`已自动同步第 #${latestTurn.index} 楼正文`);
               return;
@@ -1802,13 +2181,16 @@ export function AppView() {
         source?: 'ui' | 'im';
         imTarget?: ImTargetRef;
         companionId?: string;
+        helper?: boolean;
         precomputedInjectedPrompts?: ScriptInjectedPrompt[];
       },
-    ) => Promise<void>) | null
+    ) => Promise<boolean>) | null
   >(null);
 
   const imPendingRef = useRef(pendingSend);
   imPendingRef.current = pendingSend;
+  const playerEditActiveRef = useRef(false);
+  playerEditActiveRef.current = Boolean(playerEdit);
   useEffect(() => {
     if (!imRelayActive) return;
     let cancelled = false;
@@ -1819,9 +2201,9 @@ export function AppView() {
       const app = appRef.current;
       if (app && !sendingRef.current) {
         try {
-          // While a local turn is pending keep our heartbeat without taking off the queue.
+          // While a local turn is pending, editing a player message, or an update is running, keep heartbeat without taking off the queue.
           const res = await callAppTool(app, 'story_app_im_poll_inbox', {
-            takeMessage: !imPendingRef.current,
+            takeMessage: !imPendingRef.current && !updateFlowLockedRef.current && !playerEditActiveRef.current,
             paneId: paneIdRef.current,
             ...(rpRelayTokenRef.current ? { rpRelayToken: rpRelayTokenRef.current } : {}),
           });
@@ -1839,7 +2221,7 @@ export function AppView() {
             if (sc.imBridgeStatus) {
               setData((prev) => (prev ? { ...prev, imBridgeStatus: sc.imBridgeStatus } : prev));
             }
-            if (sc.message && !imPendingRef.current && !sendingRef.current && sendTextToChatRef.current) {
+            if (sc.message && !imPendingRef.current && !playerEditActiveRef.current && !sendingRef.current && sendTextToChatRef.current) {
               setStatusMsg(`收到外部 IM 指令（${sc.message.provider}），正在触发演绎...`);
               void sendTextToChatRef.current(sc.message.text, {
                 source: 'im',
@@ -1857,7 +2239,7 @@ export function AppView() {
         }
       }
       if (!cancelled) {
-        timer = window.setTimeout(pollInbox, imPendingRef.current ? 5000 : 2500);
+        timer = window.setTimeout(pollInbox, imPendingRef.current || playerEditActiveRef.current ? 5000 : 2500);
       }
     };
 
@@ -1896,7 +2278,7 @@ export function AppView() {
       if (app && !sendingRef.current) {
         try {
           const res = await callAppTool(app, 'story_app_companion_poll_inbox', {
-            takeMessage: canMessage && !imPendingRef.current,
+            takeMessage: canMessage && !imPendingRef.current && !updateFlowLockedRef.current && !playerEditActiveRef.current,
             heartbeat: canMessage,
             paneId: paneIdRef.current,
             ...(rpRelayTokenRef.current ? { rpRelayToken: rpRelayTokenRef.current } : {}),
@@ -1923,7 +2305,7 @@ export function AppView() {
               }
               setData((prev) => (prev ? { ...prev, companionWebStatus: sc.companionWebStatus } : prev));
             }
-            if (sc.message && !imPendingRef.current && !sendingRef.current && sendTextToChatRef.current) {
+            if (sc.message && !imPendingRef.current && !playerEditActiveRef.current && !sendingRef.current && sendTextToChatRef.current) {
               setStatusMsg(
                 sidePaneRelayStandby
                   ? '收到本机浏览器重前端指令，正在触发 Antigravity 落笔...'
@@ -1943,7 +2325,7 @@ export function AppView() {
       if (!cancelled) {
         timer = window.setTimeout(
           pollCompanion,
-          imPendingRef.current ? 3000 : sidePaneRelayStandby ? 1100 : 2000,
+          imPendingRef.current || playerEditActiveRef.current ? 3500 : sidePaneRelayStandby ? 1100 : 2000,
         );
       }
     };
@@ -2045,6 +2427,23 @@ export function AppView() {
       if (options?.throwOnError) throw new Error('酒馆面板尚未连接');
       return undefined;
     }
+    const isAllowedDuringUpdateLock =
+      name === 'story_app_bootstrap' ||
+      name.startsWith('story_app_get_') ||
+      name.startsWith('story_app_check_') ||
+      name.startsWith('story_app_update_status') ||
+      name === 'story_app_install_update' ||
+      name === 'story_app_dismiss_update' ||
+      name === 'story_app_im_poll_inbox' ||
+      name === 'story_app_companion_poll_inbox' ||
+      name === 'story_app_companion_report_result' ||
+      name === 'story_app_cancel_submission';
+    if (updateFlowLockedRef.current && !isAllowedDuringUpdateLock) {
+      const msg = '插件更新进行中，请等待更新完成或重启后再执行写操作';
+      setStatusMsg(msg);
+      if (options?.throwOnError) throw new Error(msg);
+      return undefined;
+    }
     const caps = app.getHostCapabilities();
     if (caps) {
       setHostCanMessage(Boolean(caps.message));
@@ -2080,7 +2479,14 @@ export function AppView() {
         if (name === 'story_app_bootstrap' || name === 'story_app_replace_worldbook' || name === 'story_app_save_worldinfo' || name.includes('lorebook') || name.startsWith('story_app_import_') || name.startsWith('story_app_delete_')) {
           worldbookCacheRef.current.clear();
         }
-        setData(sc);
+        const prevCardId = latestDataForProxyRef.current?.config.activeCardId;
+        const prevSlot = latestDataForProxyRef.current?.activeChatSlot;
+        const merged: BootstrapData = {
+          ...sc,
+          updateInfo: sc.updateInfo ?? latestDataForProxyRef.current?.updateInfo,
+        };
+        latestDataForProxyRef.current = merged;
+        setData((prev) => ({ ...sc, updateInfo: sc.updateInfo ?? prev?.updateInfo }));
         if (name === 'story_app_bootstrap') {
           setCardAvatarRefresh((rev) => rev + 1);
           setStatusMsg((prev) => (prev === '正在连接 TavernInAGY 本地引擎...' ? '正文与 MVU 状态已同步' : prev));
@@ -2090,9 +2496,14 @@ export function AppView() {
           setNewOrigins(previous => [...new Set([...previous, ...added])]);
         }
         const latestId = sc.storyTurns?.[sc.storyTurns.length - 1]?.turnId ?? null;
+        const scopeChanged =
+          (prevCardId !== undefined && sc.config.activeCardId !== prevCardId) ||
+          (prevSlot !== undefined && sc.activeChatSlot !== prevSlot);
         if (
-          name === 'story_app_bootstrap' ||
           name === 'story_app_rollback_turn' ||
+          name === 'story_app_swipe_reply' ||
+          scopeChanged ||
+          (!latestId && Boolean(pendingBaseLastTurnIdRef.current)) ||
           (latestId && latestId !== pendingBaseLastTurnIdRef.current)
         ) {
           setPendingSend(null);
@@ -2103,6 +2514,269 @@ export function AppView() {
       if (options?.throwOnError) throw err;
       setStatusMsg(`操作失败: ${String(err)}`);
       return undefined;
+    }
+  }
+  callToolRef.current = callTool;
+
+  function appToolErrorText(res: unknown): string {
+    const content = (res as { content?: Array<{ text?: unknown }> } | null)?.content ?? [];
+    const text = content
+      .map((item) => (item && typeof item.text === 'string' ? item.text : ''))
+      .filter(Boolean)
+      .join(' ');
+    return text || '未知工具错误';
+  }
+
+  async function refreshUpdateInfo(force: boolean): Promise<UpdateSnapshot | undefined> {
+    const app = appRef.current;
+    if (!app) return undefined;
+    setUpdateChecking(true);
+    try {
+      const res = await callAppTool(app, 'story_app_check_update', force ? { force: true } : {});
+      if (res?.isError) {
+        setUpdateCheckMessage(`检查失败：${appToolErrorText(res)}`);
+        return undefined;
+      }
+      const sc = res?.structuredContent as UpdateSnapshot | undefined;
+      if (!sc || typeof sc.status !== 'string') return undefined;
+      setData((prev) => (prev ? { ...prev, updateInfo: sc } : prev));
+      setUpdateCheckMessage(
+        describeUpdateStatus(resolveUpdateStatus(sc), {
+          version: sc.version,
+          currentVersion: sc.currentVersion || UI_VERSION,
+        }),
+      );
+      return sc;
+    } catch (err) {
+      setUpdateCheckMessage(`检查失败：${String(err)}`);
+      return undefined;
+    } finally {
+      setUpdateChecking(false);
+    }
+  }
+
+  /** One-shot status read; `null` when the backend answer is unreadable (fail-open). */
+  async function syncUpdateStatusOnce(): Promise<UpdateInstallState | null> {
+    const app = appRef.current;
+    if (!app) return null;
+    try {
+      const res = await callAppTool(app, 'story_app_update_status', {});
+      if (res?.isError) return null;
+      const sc = res?.structuredContent as UpdateInstallState | undefined;
+      return sc && typeof sc.status === 'string' ? sc : null;
+    } catch {
+      // fail-open: update status is optional metadata
+      return null;
+    }
+  }
+
+  function applyUpdateStatusPayload(sc: UpdateInstallState) {
+    if (sc.status === 'idle') {
+      setUpdateInstall({ status: 'idle' });
+      return;
+    }
+    setUpdateInstall({
+      status: sc.status,
+      version: sc.version,
+      attemptId: sc.attemptId,
+      error: sc.error,
+      busyItems: sc.busyItems,
+      at: sc.at,
+    });
+    if (sc.status === 'completed') {
+      setStatusMsg('更新完成，请重启 Antigravity 以启用新版本');
+    } else if (sc.status === 'failed' || sc.status === 'rolled-back') {
+      setStatusMsg(describeInstallStatus(sc.status, { version: sc.version, error: sc.error }));
+    }
+  }
+
+  async function refreshUpdateActivity() {
+    const app = appRef.current;
+    if (!app) return;
+    try {
+      const res = await callAppTool(app, 'story_app_check_activity', {});
+      if (res?.isError) return;
+      const sc = res?.structuredContent as { items?: UpdateActivityItem[] } | undefined;
+      if (sc && Array.isArray(sc.items)) {
+        setUpdateInstall((prev) =>
+          prev.status === 'ready' ? { ...prev, busyItems: sc.items } : prev,
+        );
+      }
+    } catch {
+      // transient activity probe errors are ignored
+    }
+  }
+
+  async function startUpdateConfirm() {
+    const info = data?.updateInfo;
+    if (!info || info.status !== 'available' || !info.canInstall || !info.version) {
+      void refreshUpdateInfo(true);
+      return;
+    }
+    if (pendingSend) {
+      setStatusMsg('侧栏有消息正在发送，请等本轮完成后再更新');
+      return;
+    }
+    if (updateFlowLocked) return;
+    setUpdateConfirmItems([]);
+    const app = appRef.current;
+    if (app) {
+      try {
+        const res = await callAppTool(app, 'story_app_check_activity', {});
+        if (!res?.isError) {
+          const sc = res?.structuredContent as { items?: UpdateActivityItem[] } | undefined;
+          if (sc && Array.isArray(sc.items)) setUpdateConfirmItems(sc.items);
+        }
+      } catch {
+        // activity pre-check is advisory; the backend re-checks on install
+      }
+    }
+    setUpdateConfirmOpen(true);
+  }
+
+  async function submitUpdateInstall(
+    version: string,
+    intent: 'update' | 'install',
+    readyFallback?: { busyItems?: UpdateActivityItem[] },
+  ) {
+    const app = appRef.current;
+    if (!app || updateSubmitting) return;
+    setUpdateSubmitting(true);
+    try {
+      const res = await callAppTool(app, 'story_app_install_update', { version, intent });
+      if (res?.isError) {
+        setUpdateInstall({ status: 'failed', version, error: appToolErrorText(res) });
+        return;
+      }
+      const sc = res?.structuredContent as InstallUpdateResponse | undefined;
+      if (!sc || typeof sc.status !== 'string') {
+        setUpdateInstall(
+          intent === 'install'
+            ? { status: 'ready', version, busyItems: readyFallback?.busyItems }
+            : { status: 'idle' },
+        );
+        return;
+      }
+      if (sc.status === 'version-changed') {
+        setUpdateInstall({ status: 'idle' });
+        if (sc.updateInfo) {
+          setData((prev) => (prev ? { ...prev, updateInfo: sc.updateInfo } : prev));
+          setUpdateCheckMessage(
+            describeUpdateStatus(resolveUpdateStatus(sc.updateInfo), {
+              version: sc.updateInfo.version,
+              currentVersion: sc.updateInfo.currentVersion || UI_VERSION,
+            }),
+          );
+        } else {
+          void refreshUpdateInfo(true);
+        }
+        setStatusMsg('更新版本已变化，请重新确认更新');
+        return;
+      }
+      if (sc.status === 'busy') {
+        const liveStatus = await syncUpdateStatusOnce();
+        const warnLabels = warningActivityItems(sc.items ?? []).map((item) => item.label);
+        const busyHint = warnLabels.length > 0 ? `已有更新进程在运行：${warnLabels.join('；')}` : '';
+        if (intent === 'update') {
+          if (liveStatus && liveStatus.status !== 'idle') {
+            applyUpdateStatusPayload(liveStatus);
+            if (isInstallInProgress(liveStatus.status) || liveStatus.status === 'ready') {
+              setStatusMsg(busyHint || '已有更新进程在运行，已同步当前进度');
+            }
+            return;
+          }
+          setUpdateInstall({ status: 'preparing', version: sc.version || version });
+          setStatusMsg(busyHint || '已有更新进程在运行，正在同步进度…');
+          return;
+        }
+        if (
+          liveStatus &&
+          (isInstallInProgress(liveStatus.status) ||
+            liveStatus.status === 'completed' ||
+            liveStatus.status === 'failed' ||
+            liveStatus.status === 'rolled-back')
+        ) {
+          applyUpdateStatusPayload(liveStatus);
+          if (isInstallInProgress(liveStatus.status)) {
+            setStatusMsg(busyHint || '已有更新进程在运行，已同步当前进度');
+          }
+          return;
+        }
+        setUpdateInstall({
+          status: 'ready',
+          version: sc.version || version,
+          busyItems: sc.items,
+        });
+        setStatusMsg(
+          blockingActivityItems(sc.items ?? []).length > 0
+            ? '仍有进行中的任务，暂未安装'
+            : '已有更新进程在运行，暂未安装',
+        );
+        return;
+      }
+      setUpdateInstall({
+        status: 'preparing',
+        version: sc.version || version,
+        attemptId: sc.attemptId,
+      });
+      const warnLabels = warningActivityItems(sc.items ?? []).map((item) => item.label);
+      if (warnLabels.length > 0) {
+        setStatusMsg(`已开始更新（提示：${warnLabels.join('；')}）`);
+      }
+    } catch (err) {
+      setUpdateInstall({ status: 'failed', version, error: String(err) });
+    } finally {
+      setUpdateSubmitting(false);
+    }
+  }
+
+  async function confirmStartUpdate() {
+    const info = data?.updateInfo;
+    if (!info?.version) return;
+    const version = info.version;
+    updateConfirmDialog.current?.close();
+    setUpdateConfirmOpen(false);
+    if (pendingSend) {
+      setStatusMsg('侧栏有消息正在发送，请等本轮完成后再更新');
+      return;
+    }
+    await submitUpdateInstall(version, 'update');
+  }
+
+  async function installDownloadedUpdate() {
+    const installState = updateInstall;
+    if (installState.status !== 'ready') return;
+    if (pendingSend) {
+      setStatusMsg('侧栏有消息正在发送，请等本轮完成后再安装');
+      return;
+    }
+    if (blockingActivityItems(installState.busyItems ?? []).length > 0) {
+      setStatusMsg('仍有进行中的任务，请等任务结束后再安装');
+      return;
+    }
+    const version = installState.version || data?.updateInfo?.version || '';
+    if (!version) return;
+    await submitUpdateInstall(version, 'install', { busyItems: installState.busyItems });
+  }
+
+  async function dismissUpdateVersion() {
+    const version = data?.updateInfo?.version;
+    if (!version) return;
+    const app = appRef.current;
+    if (!app) return;
+    try {
+      const res = await callAppTool(app, 'story_app_dismiss_update', { version });
+      if (res?.isError) {
+        setStatusMsg(`忽略此版本失败：${appToolErrorText(res)}`);
+        return;
+      }
+      const sc = res?.structuredContent as UpdateSnapshot | undefined;
+      if (sc && typeof sc.status === 'string') {
+        setData((prev) => (prev ? { ...prev, updateInfo: sc } : prev));
+        setUpdateCheckMessage('');
+      }
+    } catch (err) {
+      setStatusMsg(`忽略此版本失败：${String(err)}`);
     }
   }
 
@@ -2169,15 +2843,35 @@ export function AppView() {
       source?: 'ui' | 'im';
       imTarget?: ImTargetRef;
       companionId?: string;
+      helper?: boolean;
       precomputedInjectedPrompts?: ScriptInjectedPrompt[];
     },
+    swipeBase?: BootstrapData,
   ) {
     const text = rawText.trim();
-    if (!text || sendingRef.current || pendingSend) return;
+    if (updateFlowLocked) {
+      const msg = '插件更新进行中，请等更新完成后或重启后再发送消息';
+      setStatusMsg(msg);
+      if (origin?.helper) setHelperNotice(msg);
+      if (origin?.companionId && appRef.current) {
+        void callAppTool(appRef.current, 'story_app_companion_report_result', {
+          id: origin.companionId,
+          ok: false,
+          error: msg,
+        }).catch(() => undefined);
+      }
+      return false;
+    }
+    if (!text) return false;
+    if (sendingRef.current || pendingSend || (swiping.current && !swipeBase)) {
+      if (origin?.helper) setHelperNotice('上一轮仍在处理中，本次行动未发送。');
+      return false;
+    }
     const app = appRef.current;
     if (!app || !canMessage) {
       const msg = '左侧尚未建立对话：请先在左侧发送第一句，再重开或刷新此面板以启用直聊。';
       setStatusMsg(msg);
+      if (origin?.helper) setHelperNotice(msg);
       if (origin?.companionId && app) {
         void callAppTool(app, 'story_app_companion_report_result', {
           id: origin.companionId,
@@ -2185,9 +2879,11 @@ export function AppView() {
           error: msg,
         }).catch(() => undefined);
       }
-      return;
+      return false;
     }
     sendingRef.current = true;
+    const startCardId = swipeBase?.config.activeCardId ?? latestDataForProxyRef.current?.config.activeCardId;
+    const startSlot = swipeBase?.activeChatSlot ?? latestDataForProxyRef.current?.activeChatSlot ?? 'default';
     const useDirector = Boolean(data?.config.directorMode);
     const useStateless = !useDirector && Boolean(data?.config.statelessPerTurn);
     composerTextRef.current = '';
@@ -2195,13 +2891,14 @@ export function AppView() {
     if (composerRef.current) {
       composerRef.current.value = '';
     }
-    const currentTurns = data?.storyTurns ?? [];
+    const currentTurns = swipeBase?.storyTurns ?? data?.storyTurns ?? [];
     pendingBaseLastTurnIdRef.current = currentTurns[currentTurns.length - 1]?.turnId ?? null;
     pendingUserTextRef.current = text;
     let submissionId: string | null = null;
     setPendingSend(text);
     try {
       if (app instanceof CompanionAppClient) {
+        companionPendingIdRef.current = null;
         let browserInjectedPrompts: ScriptInjectedPrompt[] = [];
         if (
           !renderPausedInThisWindow &&
@@ -2217,13 +2914,16 @@ export function AppView() {
             browserInjectedPrompts = [];
           }
         }
-        setStatusMsg('已通过 127.0.0.1 本机加密通道发送至 Antigravity，等待落笔并自动同步...');
+        setStatusMsg('正在通过 127.0.0.1 本机加密通道提交输入…');
         const delivery = await app.sendCompanionInput(text, browserInjectedPrompts);
         if (!delivery.ok) {
           throw new Error(delivery.error ?? 'Antigravity 侧边栏中继未能接收消息，原指令已放回输入框');
         }
+        const failure = delivery.id && earlyCompanionFailures.current.get(delivery.id);
+        if (failure) throw new Error(failure);
         companionPendingIdRef.current = delivery.id ?? null;
-        return;
+        setStatusMsg('已加入电脑端队列，等待侧栏发起演绎。');
+        return true;
       }
       if (useDirector) {
         // getRandomValues also works in restricted/non-secure iframe contexts where randomUUID is absent.
@@ -2245,10 +2945,19 @@ export function AppView() {
       ) {
         setStatusMsg('正在运行卡片战前脚本与副模型解析...');
         try {
-          injectedPrompts = await runtimeRef.current.prepareGeneration(text, 'normal');
+          injectedPrompts = await runtimeRef.current.prepareGeneration(text, swipeBase ? 'swipe' : 'normal');
         } catch {
           injectedPrompts = [];
         }
+      }
+      const curAfterPrepare = latestDataForProxyRef.current;
+      if (
+        startCardId &&
+        curAfterPrepare &&
+        (curAfterPrepare.config.activeCardId !== startCardId ||
+          (curAfterPrepare.activeChatSlot ?? 'default') !== startSlot)
+      ) {
+        throw new Error('角色卡或存档已切换，已取消发送');
       }
       setStatusMsg(
         useDirector
@@ -2301,15 +3010,20 @@ export function AppView() {
             content: [{ type: 'text' as const, text: outboundText }],
           };
       const delivery = await app.sendMessage(payload);
-      if (delivery.isError) throw new Error('宿主未接收消息，原指令已放回输入框');
+      if (delivery.isError) throw new Error('宿主未接收消息');
+      return true;
     } catch (err) {
       if (submissionId) await callAppTool(app, 'story_app_cancel_submission', { submissionId }).catch(() => {});
       if (submissionIdRef.current === submissionId) submissionIdRef.current = null;
       setPendingSend(null);
-      composerTextRef.current = text;
-      setComposerText(text);
+      const restored = swipeBase && await restoreSwipe(swipeBase);
+      if (!restored) {
+        composerTextRef.current = text;
+        setComposerText(text);
+      }
       const errText = err instanceof Error ? err.message : String(err);
-      setStatusMsg(`发送失败: ${errText}`);
+      setStatusMsg(restored ? `发送失败，已恢复原回复（${errText}）` : `发送失败: ${errText}`);
+      if (origin?.helper) setHelperNotice('发送未确认。' + errText + ' 请返回聊天核对后再试。');
       if (origin?.companionId) {
         void callAppTool(app, 'story_app_companion_report_result', {
           id: origin.companionId,
@@ -2318,12 +3032,73 @@ export function AppView() {
         }).catch(() => undefined);
       }
       emitHostEvent(ST_EVENT_TYPES.GENERATION_STOPPED, []);
+      return false;
     } finally {
+      earlyCompanionFailures.current.clear();
       pendingUserTextRef.current = null;
       sendingRef.current = false;
     }
   }
   sendTextToChatRef.current = sendTextToChat;
+
+  // Consume the explicit submit once, after scripts and the send handler see the rolled-back history.
+  useEffect(() => {
+    const replay = confirmedReplay.current;
+    if (!replay || rollingBack || playerEdit) return;
+    confirmedReplay.current = null;
+    replayLock.current = false;
+    if (proxyScope !== replay.scope || data?.storyTurns.at(-1)?.turnId !== replay.parent ||
+        !appRef.current || !canMessage || sendingRef.current || swiping.current || updateFlowLocked ||
+        pendingSend || composerTextRef.current.trim()) {
+      if (proxyScope === replay.scope && !composerTextRef.current.trim()) {
+        composerTextRef.current = replay.text;
+        setComposerText(replay.text);
+      }
+      setStatusMsg(updateFlowLocked ? '插件更新进行中，已将修改后的内容保留在底部输入框。' : '当前存档或连接已变化，请核对楼层。未重发。');
+      return;
+    }
+    void sendTextToChatRef.current?.(replay.text);
+  }, [rollingBack, playerEdit, proxyScope, data, canMessage, pendingSend, updateFlowLocked]);
+
+  // Refreshing or re-paginating can hide the row being edited.
+  useEffect(() => {
+    if (!playerEdit || tab !== 'chat' || replayLock.current) return;
+    if (!playerEditor.current) setPlayerEdit(null);
+    else playerEditor.current.scrollIntoView({ block: 'nearest' });
+  }, [tab, playerEdit?.turnId, playerEdit?.confirm, data?.storyTurns, data?.config.visibleFloorLimit]);
+
+  async function submitPlayerEdit(turn: StoryTurnItem, later: number) {
+    if (!playerEdit || playerEdit.turnId !== turn.turnId || !data || !canMessage || !appRef.current ||
+        pendingSend || sendingRef.current || rollingBack || swiping.current || updateFlowLocked ||
+        Boolean(data.pendingSwipe) || replayLock.current || composerTextRef.current.trim()) return;
+    const text = playerEdit.text.trim();
+    if (!text) return;
+    if (later > 0 && !playerEdit.confirm) {
+      setPlayerEdit({ ...playerEdit, confirm: true });
+      return;
+    }
+    replayLock.current = true;
+    setRollingBack(true);
+    try {
+      const next = await callTool('story_app_rollback_turn', {
+        turnId: turn.turnId, inclusive: false,
+        expected: { cardId: cardKey, chatSlot: slotKey, lastTurnId: playerEdit.lastTurnId, userMessage: playerEdit.original },
+      }, { throwOnError: true });
+      const parent = next?.storyTurns?.at(-1);
+      if (!next?.storyTurns || (next.config.activeCardId ?? '') !== cardKey || (next.activeChatSlot || 'default') !== slotKey ||
+          (parent?.index ?? 0) !== turn.index - 1) {
+        throw new Error('存档或楼层与预期不一致');
+      }
+      confirmedReplay.current = { scope: proxyScope, parent: parent?.turnId, text };
+      setPlayerEdit(null);
+    } catch (error) {
+      // Never retry a write when the host may have lost its acknowledgement.
+      setStatusMsg('未重发，请先复制草稿并核对存档。' + String(error));
+    } finally {
+      if (!confirmedReplay.current) replayLock.current = false;
+      setRollingBack(false);
+    }
+  }
 
   async function restorePendingInput() {
     const app = appRef.current;
@@ -2343,6 +3118,11 @@ export function AppView() {
       if (submissionIdRef.current !== submissionId) return;
       submissionIdRef.current = null;
       setPendingSend(null);
+      if (result.structuredContent.canceled && data?.pendingSwipe && await restoreSwipe(data)) {
+        emitHostEvent(ST_EVENT_TYPES.GENERATION_STOPPED, []);
+        setStatusMsg('已取消重 Roll，恢复原回复。');
+        return;
+      }
       if (result.structuredContent.canceled && !composerTextRef.current.trim()) {
         composerTextRef.current = pendingSend;
         setComposerText(pendingSend);
@@ -2357,7 +3137,7 @@ export function AppView() {
   }
 
   async function prepareReplay(turn: StoryTurnItem | undefined) {
-    if (!turn || !canMessage || rollingBack || pendingSend || sendingRef.current) return;
+    if (!turn || !canMessage || rollingBack || pendingSend || sendingRef.current || swiping.current || updateFlowLocked) return;
     setRollingBack(true);
     try {
       const ok = await callTool('story_app_rollback_turn', { turnId: turn.turnId, inclusive: false });
@@ -2960,7 +3740,8 @@ export function AppView() {
   }
 
   async function handleForkBranch() {
-    await callTool('story_app_prepare_fork', {});
+    const ok = await callTool('story_app_prepare_fork', {});
+    if (!ok) return;
     const app = appRef.current;
     if (app && canMessage) {
       try {
@@ -3114,6 +3895,7 @@ export function AppView() {
     cardFrontend.payload.cardId === (activeCard?.id ?? '') &&
     (!('presetId' in cardFrontend.payload) || (cardFrontend.payload.presetId ?? null) === (activePreset?.id ?? null))
     ? cardFrontend.payload : null;
+  frontendRef.current = frontend;
   const cardKey = data?.config.activeCardId ?? '';
   const slotKey = data?.activeChatSlot ?? 'default';
   const savedSnapshots = useMemo(() => new Map<string, Record<string, unknown> | null>(), [cardKey, slotKey]);
@@ -3194,6 +3976,8 @@ export function AppView() {
   const revisions = useMemo(() => new Map<string, string>(), [cardKey, slotKey]);
   const opening = activeCard?.allGreetings?.[activeCard.activeGreetingIndex ?? 0] ?? activeCard?.firstMessage;
   const chatBuffer = useMemo(() => [] as Array<{ name: string; is_user: boolean; is_system: boolean; mes: string; message: string }>, [cardKey, slotKey]);
+  const chatBufferRef = useRef(chatBuffer);
+  chatBufferRef.current = chatBuffer;
   const chatView = useMemo(() => buildChatRows({
     opening,
     characterName: activeCard?.name || 'Character',
@@ -3245,24 +4029,97 @@ export function AppView() {
     revisions.set(name, result.revision);
     return result.value as NativeWorldInfo;
   }
-  async function persistWorldbook(target: WorldbookTarget, name: string, document: NativeWorldInfo, revision: string) {
+  async function persistWorldbookWithReceipt(
+    target: WorldbookTarget,
+    name: string,
+    document: NativeWorldInfo,
+    opts: { revision?: string; createIfMissing?: boolean },
+  ): Promise<{
+    saved: true;
+    created?: boolean;
+    bookId?: string;
+    bookName?: string;
+    revision: string;
+    worldbookNames?: string[];
+  }> {
     const app = appRef.current;
     if (!app) throw new Error('酒馆面板尚未连接');
     const payload = await stageUploadText(JSON.stringify(document), '世界书 ' + name);
     if (!payload) throw new Error('世界书上传未完成');
-    const result = await callAppTool(app, 'story_app_save_worldinfo', { ...target, revision, ...payload });
-    const receipt = result.structuredContent as { saved?: boolean; revision?: string } | undefined;
-    if (result.isError || !receipt?.saved || !receipt.revision) throw new Error(result.content?.flatMap(x => x.type === 'text' ? [x.text] : []).join(' ') || '世界书保存失败');
+    const result = await callAppTool(app, 'story_app_save_worldinfo', {
+      ...target,
+      ...(opts.revision ? { revision: opts.revision } : {}),
+      ...(opts.createIfMissing ? { createIfMissing: true } : {}),
+      ...payload,
+    });
+    const receipt = result.structuredContent as
+      | {
+          saved?: boolean;
+          created?: boolean;
+          bookId?: string;
+          bookName?: string;
+          revision?: string;
+          worldbookNames?: string[];
+        }
+      | undefined;
+    if (result.isError || !receipt?.saved || !receipt.revision) {
+      throw new Error(
+        result.content?.flatMap(x => x.type === 'text' ? [x.text] : []).join(' ') || '世界书保存失败',
+      );
+    }
+    return { ...receipt, saved: true, revision: receipt.revision };
+  }
+  async function persistWorldbook(target: WorldbookTarget, name: string, document: NativeWorldInfo, revision: string) {
+    const receipt = await persistWorldbookWithReceipt(target, name, document, { revision });
     return receipt.revision;
   }
   async function saveWorldInfo(name: string, document: NativeWorldInfo, _immediately = false) {
     if (!revisions.has(name)) await loadWorldInfo(name);
     const revision = revisions.get(name);
-    if (!revision) throw new Error('找不到要保存的世界书');
-    const savedRevision = await persistWorldbook({ bookName: name, cardId: cardKey }, name, document, revision);
-    revisions.set(name, savedRevision);
+    const receipt = revision
+      ? await persistWorldbookWithReceipt({ bookName: name, cardId: cardKey }, name, document, { revision })
+      : await persistWorldbookWithReceipt({ bookName: name, cardId: cardKey }, name, document, { createIfMissing: true });
+    revisions.set(name, receipt.revision);
     invalidateWorldbookCache(name);
-    await reloadWorldInfoEditor(name);
+    if (receipt.created || Array.isArray(receipt.worldbookNames)) {
+      const nextNames = Array.isArray(receipt.worldbookNames)
+        ? receipt.worldbookNames
+        : Array.from(new Set([...collectAvailableWorldbookNames(), name]));
+      syncWorldbookNamesState(nextNames);
+      if (receipt.created) {
+        scheduleBootstrapSync();
+      } else {
+        await reloadWorldInfoEditor(name);
+      }
+    } else {
+      await reloadWorldInfoEditor(name);
+    }
+  }
+  async function deleteWorldInfo(name: string): Promise<boolean> {
+    const trimmed = String(name ?? '').trim();
+    if (!trimmed) return false;
+    const app = appRef.current;
+    if (!app) throw new Error('酒馆面板尚未连接');
+    const res = await callAppTool(app, 'story_app_delete_worldbook', { name: trimmed });
+    if (res?.isError) {
+      throw new Error(
+        res.content?.flatMap((x) => (x.type === 'text' ? [x.text] : [])).join(' ') || '删除世界书失败',
+      );
+    }
+    const sc = (res?.structuredContent ?? {}) as {
+      deleted?: boolean;
+      worldbookNames?: string[];
+    };
+    revisions.delete(trimmed);
+    invalidateWorldbookCache(trimmed);
+    const nextNames = Array.isArray(sc.worldbookNames)
+      ? sc.worldbookNames
+      : collectAvailableWorldbookNames().filter((n) => n !== trimmed);
+    syncWorldbookNamesState(nextNames);
+    if (sc.deleted !== false) {
+      scheduleBootstrapSync();
+    }
+    return Boolean(sc.deleted);
   }
   async function loadEditableWorldbook(target: WorldbookTarget) {
     const app = appRef.current;
@@ -3477,14 +4334,95 @@ export function AppView() {
         ...enabledManagedNames,
       ]),
     );
+    const syncChatZeroSwipeIfMutated = async (): Promise<boolean> => {
+      const curData = latestDataForProxyRef.current;
+      const curCard = curData?.config.activeCardId
+        ? curData.cards.find((c) => c.id === curData.config.activeCardId) ?? null
+        : null;
+      if (!curCard) return false;
+      const greetings =
+        curCard.allGreetings && curCard.allGreetings.length > 0
+          ? curCard.allGreetings
+          : [curCard.firstMessage];
+      const row0 = chatBuffer[0] as { swipe_id?: unknown } | undefined;
+      const requestedSwipe =
+        typeof row0?.swipe_id === 'number' && Number.isInteger(row0.swipe_id)
+          ? row0.swipe_id
+          : null;
+      const currentIdx = Math.max(0, Math.min(greetings.length - 1, curCard.activeGreetingIndex ?? 0));
+      if (
+        requestedSwipe === null ||
+        requestedSwipe < 0 ||
+        requestedSwipe >= greetings.length ||
+        requestedSwipe === currentIdx
+      ) {
+        return false;
+      }
+      await handleSelectGreeting(requestedSwipe);
+      return true;
+    };
+    const updateWorldInfoList = async (): Promise<string[]> => {
+      const freshData = await callToolRef.current?.('story_app_bootstrap', {});
+      const sourceData = freshData ?? latestDataForProxyRef.current;
+      const freshNames = collectAvailableWorldbookNames(sourceData);
+      const freshGlobalNames = sourceData?.globalWorldbookNames ?? [];
+      syncWorldbookNamesState(freshNames, freshGlobalNames);
+      return freshNames;
+    };
     return {
       name1, name2, chatId, getCurrentChatId: () => chatId, characterId: activeCard ? 0 : undefined, groupId: null,
       characters: activeCard ? [{ ...charData, avatar: frontend?.charData?.avatar || activeCard.avatar || name2 + '.png', data: charData }] : [],
-      chat: chatBuffer, loadWorldInfo, saveWorldInfo, reloadWorldInfoEditor,
+      chat: chatBuffer, loadWorldInfo, saveWorldInfo, deleteWorldInfo, reloadWorldInfoEditor, updateWorldInfoList,
+      getWorldInfoNames: () => collectAvailableWorldbookNames(),
+      writeExtensionField: async (characterId: unknown, key: string, value: unknown): Promise<void> => {
+        if (!key || typeof key !== 'string') return;
+        const app = appRef.current;
+        if (!app || String(characterId ?? '0') !== '0') return;
+        const res = await callAppTool(app, 'story_app_merge_card_attributes', {
+          patch: { data: { extensions: { [key]: value } } },
+        });
+        if (!res?.isError) {
+          if (frontendRef.current) {
+            frontendRef.current = {
+              ...frontendRef.current,
+              customExtensions: { ...frontendRef.current.customExtensions, [key]: value },
+            };
+          }
+          scheduleBootstrapSync();
+        }
+      },
+      writeExtensionFieldBulk: async (
+        characterId: unknown,
+        fields: Record<string, unknown>,
+      ): Promise<void> => {
+        if (!fields || typeof fields !== 'object' || Array.isArray(fields)) return;
+        const app = appRef.current;
+        if (!app || String(characterId ?? '0') !== '0') return;
+        const res = await callAppTool(app, 'story_app_merge_card_attributes', {
+          patch: { data: { extensions: fields } },
+        });
+        if (!res?.isError) {
+          if (frontendRef.current) {
+            frontendRef.current = {
+              ...frontendRef.current,
+              customExtensions: { ...frontendRef.current.customExtensions, ...fields },
+            };
+          }
+          scheduleBootstrapSync();
+        }
+      },
       rowTarget: (row: typeof chatBuffer[number]) => chatView.targets[chatBuffer.indexOf(row)],
       rowExtras, extensionSettings, extensionNames, saveSettingsDebounced, onlineStatus: 'connected',
-      saveChat: async () => { await persistExtensionSettingsNow(); return true; },
-      saveChatConditional: async () => { await persistExtensionSettingsNow(); return true; },
+      saveChat: async () => {
+        await persistExtensionSettingsNow();
+        await syncChatZeroSwipeIfMutated();
+        return true;
+      },
+      saveChatConditional: async () => {
+        await persistExtensionSettingsNow();
+        await syncChatZeroSwipeIfMutated();
+        return true;
+      },
       deleteLastMessage: async () => {
         const lastIdx = chatBuffer.length - 1;
         if (lastIdx > 0) {
@@ -3516,8 +4454,51 @@ export function AppView() {
       uuidv4: hostUuidv4,
       isMobile: () => false,
       POPUP_TYPE: ST_POPUP_TYPE,
-      callGenericPopup: async (..._args: unknown[]) => 0,
-      reloadCurrentChat: async () => {},
+      POPUP_RESULT: ST_POPUP_RESULT,
+      callGenericPopup: async (
+        content: unknown,
+        type?: number,
+        inputValue?: string,
+      ): Promise<unknown> => {
+        if (companionMode) {
+          return type === ST_POPUP_TYPE.INPUT ? ST_POPUP_RESULT.CANCELLED : ST_POPUP_RESULT.NEGATIVE;
+        }
+        const message = extractPopupMessageText(content);
+        const kind: 'confirm' | 'prompt' | 'notice' =
+          type === ST_POPUP_TYPE.CONFIRM
+            ? 'confirm'
+            : type === ST_POPUP_TYPE.INPUT
+              ? 'prompt'
+              : 'notice';
+        const initialDraft = inputValue == null ? '' : String(inputValue);
+        if (kind === 'prompt') {
+          setScriptPromptDraft(initialDraft);
+        }
+        return new Promise<unknown>((resolve) => {
+          let settled = false;
+          const settle = (val: unknown) => {
+            if (settled) return;
+            settled = true;
+            resolve(val);
+          };
+          openOrReplaceScriptModal({
+            kind,
+            message,
+            asyncResolve: settle,
+          });
+        });
+      },
+      reloadCurrentChat: async () => {
+        const switched = await syncChatZeroSwipeIfMutated();
+        const freshChatId = latestDataForProxyRef.current?.activeChatSlot || chatId;
+        if (!switched) {
+          await callToolRef.current?.('story_app_bootstrap', {});
+          emitHostEvent(ST_EVENT_TYPES.CHAT_CHANGED, [latestDataForProxyRef.current?.activeChatSlot || freshChatId]);
+          emitHostEvent(ST_EVENT_TYPES.MESSAGE_UPDATED, [0]);
+        } else {
+          emitHostEvent(ST_EVENT_TYPES.CHAT_CHANGED, [freshChatId]);
+        }
+      },
       substituteParams: (s: unknown) => String(s ?? ''),
       substituteParamsExtended: (s: unknown) => String(s ?? ''),
       renderExtensionTemplateAsync: async (
@@ -3675,7 +4656,10 @@ export function AppView() {
       'onlineStatus', 'getCurrentChatId', 'characters', 'chat', 'chatMetadata', 'chatCompletionSettings',
       'eventSource', 'eventTypes', 'getRequestHeaders', 'ToolManager', 'registerFunctionTool',
       'unregisterFunctionTool', 'canPerformToolCalls',
-      'uuidv4', 'isMobile', 'POPUP_TYPE', 'callGenericPopup', 'reloadCurrentChat',
+      'uuidv4', 'isMobile', 'POPUP_TYPE', 'POPUP_RESULT', 'callGenericPopup',
+      'reloadCurrentChat', 'updateWorldInfoList', 'getWorldInfoNames',
+      'loadWorldInfo', 'saveWorldInfo', 'reloadWorldInfoEditor',
+      'writeExtensionField', 'writeExtensionFieldBulk',
       'substituteParams', 'substituteParamsExtended', 'renderExtensionTemplateAsync', 't',
       'generateRaw', 'generateQuietPrompt',
       'registerSlashCommand', 'SlashCommandParser', 'SlashCommand',
@@ -3746,12 +4730,20 @@ export function AppView() {
         },
       });
     }
+    const effectiveBaseUrl = resolveEffectiveHostBaseUrl(
+      document.baseURI,
+      typeof window.origin === 'string' ? window.origin : undefined,
+    );
+    const resilientFetch = createResilientPublicReadFetch(originalFetch.bind(window));
     const stFetch = createStApiFetch(
-      originalFetch.bind(window),
+      resilientFetch,
       {
         getApp: () => appRef.current,
         readWorldInfo: (name) => contextReader.current().loadWorldInfo(name),
         saveWorldInfo: (name, doc) => contextReader.current().saveWorldInfo(name, doc),
+        deleteWorldInfo: (name) => contextReader.current().deleteWorldInfo(name),
+        getWorldbookNames: collectAvailableWorldbookNames,
+        getPresetNames: () => (latestDataForProxyRef.current?.presets ?? []).map((p) => p.name),
         getActiveCard: () => {
           const cur = latestDataForProxyRef.current;
           if (!cur?.config.activeCardId) return null;
@@ -3776,9 +4768,9 @@ export function AppView() {
         getChatBuffer: () => contextReader.current().chat as unknown as Array<Record<string, unknown>>,
         onAfterSaveChat: () => { saveSettingsDebounced(); },
       },
-      document.baseURI,
+      effectiveBaseUrl,
     );
-    window.fetch = createChatApiFetch(stFetch, handleApiProxy, document.baseURI);
+    window.fetch = createChatApiFetch(stFetch, handleApiProxy, effectiveBaseUrl);
     const uninstallExportBridge = installWindowExportBridge(window, handleExportFile);
 
     return () => {
@@ -3787,7 +4779,7 @@ export function AppView() {
       if (previousEjsTemplate) host.EjsTemplate = previousEjsTemplate; else delete host.EjsTemplate;
       window.fetch = originalFetch;
     };
-  }, [handleApiProxy, handleExportFile, saveSettingsDebounced]);
+  }, [handleApiProxy, handleExportFile, saveSettingsDebounced, collectAvailableWorldbookNames]);
 
   const hostMountEnabled = !mobileCompanionMode && !renderPausedInThisWindow && Boolean(data) && !data!.panelPreview && data!.config.allowHostDomHelperMount !== false;
   hostMountEnabledRef.current = hostMountEnabled;
@@ -4002,7 +4994,12 @@ export function AppView() {
           const executed = await executeManagedExtensionModuleGraph(
             { id: ext.id, jsFile: sc.entryJsFile || ext.jsFile },
             sc.modules,
-            window.location.origin,
+            new URL(
+              resolveEffectiveHostBaseUrl(
+                document.baseURI,
+                typeof window.origin === 'string' ? window.origin : undefined,
+              ),
+            ).origin,
           );
           if (!isExtStillDesired(ext.id)) {
             executed.dispose();
@@ -4055,7 +5052,7 @@ export function AppView() {
     const observer = new MutationObserver(sync);
     observer.observe(el, { childList: true, subtree: true, characterData: true });
     return () => observer.disconnect();
-  }, [hostMountEnabled, tab]);
+  }, [hostMountEnabled, tab, hasRealChatData, companionNeedsPair]);
 
   const cardRegexRevision = activeCard?.regexRevision;
 
@@ -4194,6 +5191,80 @@ export function AppView() {
       void eventSource.emit(event, ...args).catch(() => {});
     },
     [broadcastScopedVars, eventSource],
+  );
+
+  const handleSelectGreeting = useCallback(
+    async (targetIdx: number) => {
+      if (
+        !Number.isFinite(targetIdx) ||
+        selectingGreeting.current ||
+        swiping.current ||
+        Boolean(imPendingRef.current) ||
+        updateFlowLockedRef.current
+      ) {
+        return;
+      }
+      const curData = latestDataForProxyRef.current;
+      if (curData?.pendingSwipe) return;
+      const curCard = curData?.config.activeCardId
+        ? curData.cards.find((c) => c.id === curData.config.activeCardId) ?? null
+        : null;
+      if (!curCard) return;
+      const greetings =
+        curCard.allGreetings && curCard.allGreetings.length > 0
+          ? curCard.allGreetings
+          : [curCard.firstMessage];
+      if (greetings.length === 0) return;
+      const prevIdx = Math.max(0, Math.min(greetings.length - 1, curCard.activeGreetingIndex ?? 0));
+      const prevOpening = greetings[prevIdx] || curCard.firstMessage || '';
+      const wrapped = ((Math.trunc(targetIdx) % greetings.length) + greetings.length) % greetings.length;
+      selectingGreeting.current = true;
+      setJumpingGreeting(false);
+      setEditingOpening(false);
+      try {
+        const ok = await callToolRef.current?.('story_app_select_greeting', { index: wrapped });
+        if (ok) {
+          latestDataForProxyRef.current = ok;
+          const nextOpening = greetings[wrapped] || '';
+          const row0 = chatBufferRef.current[0] as
+            | { swipe_id?: number; mes?: string; message?: string }
+            | undefined;
+          if (row0) {
+            row0.swipe_id = wrapped;
+            row0.mes = nextOpening;
+            row0.message = nextOpening;
+          } else {
+            chatBufferRef.current[0] = {
+              name: curCard.name,
+              is_user: false,
+              is_system: false,
+              mes: nextOpening,
+              message: nextOpening,
+              swipe_id: wrapped,
+              swipes: greetings.slice(),
+            };
+          }
+          const updatedCard =
+            ok.cards.find((c) => c.id === ok.config.activeCardId) ?? {
+              ...curCard,
+              activeGreetingIndex: wrapped,
+            };
+          emitHostEvent(ST_EVENT_TYPES.MESSAGE_SWIPED, [0]);
+          emitHostEvent(ST_EVENT_TYPES.MESSAGE_UPDATED, [0]);
+          emitHostEvent(ST_EVENT_TYPES.CHARACTER_FIRST_MESSAGE_SELECTED, [
+            {
+              input: prevOpening,
+              output: nextOpening,
+              character: updatedCard,
+            },
+          ]);
+          setStatusMsg(`已切换至第 ${wrapped + 1}/${greetings.length} 个开场白`);
+        }
+      } finally {
+        selectingGreeting.current = false;
+      }
+    },
+    [emitHostEvent],
   );
 
   // Global cross-iframe event relay: forward eventEmit() from one sandbox iframe to all peer iframes & host eventSource
@@ -4417,13 +5488,25 @@ export function AppView() {
     if (!app) return;
     invalidateWorldbookCache(bookName);
     try {
-      const res = await callAppTool(app, 'story_app_replace_worldbook', {
-        bookName,
-        entries,
-        allowEmpty,
-        cardId,
-        receiptOnly: true,
-      });
+      const serialized = JSON.stringify(entries);
+      let replaceArgs: Record<string, unknown>;
+      if (serialized.length > 240_000) {
+        const staged = await stageUploadText(serialized, '世界书 ' + bookName);
+        if (!staged) {
+          setStatusMsg((prev) =>
+            prev.startsWith('上传失败') || prev.startsWith('分片上传失败')
+              ? prev
+              : `操作失败: 世界书 ${bookName} 上传未完成`,
+          );
+          return;
+        }
+        replaceArgs = staged.uploadId
+          ? { bookName, uploadId: staged.uploadId, allowEmpty, cardId, receiptOnly: true }
+          : { bookName, entries, allowEmpty, cardId, receiptOnly: true };
+      } else {
+        replaceArgs = { bookName, entries, allowEmpty, cardId, receiptOnly: true };
+      }
+      const res = await callAppTool(app, 'story_app_replace_worldbook', replaceArgs);
       if (res?.isError) {
         const errText =
           (res.content ?? [])
@@ -4564,8 +5647,7 @@ export function AppView() {
           const text = op.message ?? '';
           if (op.role === 'user') {
             // Matches SillyTavern: the text only lands in the input box, no generation is started.
-            composerTextRef.current = text;
-            setComposerText(text);
+            stageHelperInput(text);
             return { ok: true };
           }
           if (op.role === 'assistant') {
@@ -4648,6 +5730,142 @@ export function AppView() {
     if (current.items.length > 0) groups.push(current);
     return groups;
   }, [activePreset, presetSearch]);
+
+  const runtimeFrontend =
+    needsScriptHistory && historicalIds !== '[]' && hydratedSnapshots !== savedSnapshots ? null : frontend;
+  const panelScope =
+    hostMountEnabled && activeCard && runtimeFrontend?.helperScripts.length
+      ? JSON.stringify([enabledHelperSig, slotKey, runtimeRevision, data?.config.userName])
+      : undefined;
+  const currentTurns = data?.storyTurns ?? [];
+  const allStoryTurns = earlierPage ? [...earlierPage.turns, ...currentTurns] : currentTurns;
+  let panelNarrative = opening ?? '';
+  if (panelScope) {
+    for (let i = allStoryTurns.length - 1; i >= 0; i--) {
+      if (!allStoryTurns[i].userOnly) {
+        panelNarrative = allStoryTurns[i].narrative;
+        break;
+      }
+    }
+  }
+  const compatMesTextRef = useRef<HTMLDivElement | null>(null);
+  const compatProbeSigRef = useRef<string>('');
+  const [compatMesTextHasExternalUi, setCompatMesTextHasExternalUi] = useState(false);
+
+  useEffect(() => {
+    if (!panelScope) {
+      compatProbeSigRef.current = '';
+      return;
+    }
+    const host = compatMesTextRef.current;
+    if (!host) return;
+    const urls = extractLatestImageUrls(panelNarrative);
+    const sig = JSON.stringify([panelScope, urls]);
+    if (compatProbeSigRef.current === sig) return;
+    compatProbeSigRef.current = sig;
+    host.querySelectorAll('img[data-tavern-probe-img="1"]').forEach((node) => node.remove());
+    for (const url of urls) {
+      const img = document.createElement('img');
+      img.dataset.tavernProbeImg = '1';
+      img.loading = 'lazy';
+      img.alt = '';
+      img.src = url;
+      img.style.display = 'none';
+      host.appendChild(img);
+    }
+  }, [panelScope, panelNarrative]);
+
+  useEffect(() => {
+    setCompatMesTextHasExternalUi(false);
+    if (!panelScope) return;
+    const host = compatMesTextRef.current;
+    if (!host) return;
+    const checkExternalUi = () =>
+      Array.from(host.childNodes).some((node) => {
+        if (node.nodeType === 1) return (node as Element).getAttribute('data-tavern-probe-img') !== '1';
+        if (node.nodeType === 3) return Boolean(node.textContent && node.textContent.trim().length > 0);
+        return false;
+      });
+    setCompatMesTextHasExternalUi(checkExternalUi());
+    if (typeof MutationObserver === 'undefined') return;
+    const observer = new MutationObserver(() => {
+      setCompatMesTextHasExternalUi(checkExternalUi());
+    });
+    observer.observe(host, { childList: true, characterData: true, subtree: true });
+    return () => observer.disconnect();
+  }, [panelScope]);
+
+  const allGreetings = activeCard?.allGreetings?.length ? activeCard.allGreetings : [activeCard?.firstMessage ?? ''];
+  const gIdx = Math.max(0, Math.min(allGreetings.length - 1, activeCard?.activeGreetingIndex ?? 0));
+
+  function restoreSwipe(base: BootstrapData) {
+    if (!base.pendingSwipe) return;
+    return callTool('story_app_swipe_reply', {
+      cardId: base.config.activeCardId, chatSlot: base.activeChatSlot || 'default',
+      turnId: base.storyTurns.at(-1)?.turnId ?? null, direction: 'restore', restoreId: base.pendingSwipe,
+    });
+  }
+
+  async function swipeReply(direction: -1 | 1) {
+    if (!data || swiping.current || pendingSend || sendingRef.current || updateFlowLocked) return;
+    const restoreFocus = typeof document !== 'undefined' && document.activeElement === composerRef.current;
+    let triggeredGeneration = false;
+    swiping.current = true;
+    setRollingBack(true);
+    try {
+      if (data.pendingSwipe) {
+        if (await restoreSwipe(data)) setStatusMsg('已恢复原回复');
+        return;
+      }
+      const result = await callTool('story_app_swipe_reply', {
+        cardId: cardKey, chatSlot: slotKey, turnId: data.storyTurns.at(-1)?.turnId ?? null,
+        direction: direction === -1 ? 'left' : 'right',
+      });
+      if (!result?.swipe?.changed) return;
+      if (result.swipe.prompt) {
+        triggeredGeneration = true;
+        // A single trusted ArrowRight requests one new candidate, never a background retry.
+        await sendTextToChat(result.swipe.prompt, undefined, result);
+      } else {
+        emitHostEvent(ST_EVENT_TYPES.MESSAGE_SWIPED, [chatView.rows.length - 1]);
+        setStatusMsg(`已切换至第 ${(result.swipe.index ?? 0) + 1}/${result.swipe.count} 条回复`);
+      }
+    } finally {
+      swiping.current = false;
+      setRollingBack(false);
+      if (restoreFocus && !triggeredGeneration && typeof window !== 'undefined') {
+        window.requestAnimationFrame(() => {
+          if (!document.querySelector('dialog[open]')) composerRef.current?.focus();
+        });
+      }
+    }
+  }
+
+  const readerArrowEnabled = Boolean(
+    tab === 'chat' && data && !data.panelPreview && activeCard && canMessage &&
+    !pendingSend && !rollingBack && !updateFlowLocked && !editingOpening && !editingTurnId && !jumpingGreeting,
+  );
+  const readerArrowHandlerRef = useRef<(event: KeyboardEvent) => void>(() => {});
+  readerArrowHandlerRef.current = (event: KeyboardEvent) => {
+    if (!readerArrowEnabled || !data) return;
+    if (sendingRef.current || swiping.current || selectingGreeting.current || composerTextRef.current) return;
+    const latest = data.storyTurns.at(-1);
+    const restore = data.pendingSwipe;
+    const canCycle = Boolean(opening && !data.earlierFloorCount && allGreetings.length > 1);
+    const direction = readerArrowAction(event, composerRef.current);
+    if (!direction) return;
+    if (restore && direction !== -1) return;
+    if (!restore && (latest ? latest.userOnly : !canCycle)) return;
+    event.preventDefault();
+    if (latest || restore) void swipeReply(direction);
+    else void handleSelectGreeting(gIdx + direction);
+  };
+  useEffect(() => {
+    if (!readerArrowEnabled) return;
+    const onKeyDown = (event: KeyboardEvent) => readerArrowHandlerRef.current(event);
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [readerArrowEnabled]);
 
   if (companionMode && companionNeedsPair) {
     const submitPair = async (e: React.FormEvent) => {
@@ -4735,21 +5953,9 @@ export function AppView() {
       data.sessionState.affection !== 0,
   );
 
-  const runtimeFrontend = needsScriptHistory && historicalIds !== '[]' && hydratedSnapshots !== savedSnapshots ? null : frontend;
-  const panelScope = hostMountEnabled && activeCard && runtimeFrontend?.helperScripts.length
-    ? JSON.stringify([enabledHelperSig, slotKey, runtimeRevision, data.config.userName])
-    : undefined;
   const enableRegexBeautify = data.config.enableRegexBeautify !== false;
   const unknownTagMode = data.config.unknownTagMode ?? 'fold';
   const visibleFloorLimit = Math.max(2, Math.min(200, data.config.visibleFloorLimit ?? 10));
-  const currentTurns = data.storyTurns ?? [];
-  const allStoryTurns = earlierPage ? [...earlierPage.turns, ...currentTurns] : currentTurns;
-  let panelNarrative = opening ?? '';
-  if (panelScope) {
-    for (let i = allStoryTurns.length - 1; i >= 0; i--) {
-      if (!allStoryTurns[i].userOnly) { panelNarrative = allStoryTurns[i].narrative; break; }
-    }
-  }
   const floorScopeKey = `${data.config.activeCardId ?? ''}:${data.activeChatSlot ?? 'default'}`;
   const floorStatMap = (() => {
     let bucket = floorStatCacheRef.current.get(floorScopeKey);
@@ -4812,16 +6018,23 @@ export function AppView() {
     }
   }
   const uiScale = Math.max(80, Math.min(130, draftUiScale ?? data.config.uiScale ?? 100));
+  const uiTheme = data.config.uiTheme ?? 'classic';
   const proseFontSize = Math.max(12, Math.min(22, draftFontSize ?? data.config.proseFontSize ?? 14));
   const proseLineHeight = Math.max(1.4, Math.min(2.2, draftLineHeight ?? data.config.proseLineHeight ?? 1.7));
-  const maxReadingWidth = data.config.maxReadingWidth ?? 0;
+  const maxReadingWidth = data.config.maxReadingWidth || '100%';
+  const readingWidth = typeof maxReadingWidth === 'number' ? `${maxReadingWidth}px` : maxReadingWidth;
+  const activeSlotLabel = data.chatSlots?.find(slot => slot.slotId === (data.activeChatSlot || 'default'))?.label || '存档';
+  const writerLabel = data.config.directorSubagentType === 'self'
+    ? 'self'
+    : !data.config.writerModel || data.config.writerModel === 'inherit' ? '跟随主窗' : data.config.writerModel;
+  const writerReuse = data.config.writerLeaseMaxTurns !== 1;
 
   const shellStyle = {
     zoom: uiScale / 100,
     height: `${(10000 / uiScale).toFixed(2)}vh`,
     '--prose-font-size': `${proseFontSize}px`,
     '--prose-line-height': String(proseLineHeight),
-    '--reading-max-width': maxReadingWidth > 0 ? `${maxReadingWidth}px` : '100%',
+    '--reading-max-width': readingWidth,
   } as React.CSSProperties;
 
   const activeScopedVars: SandboxScopedVariables =
@@ -4837,15 +6050,125 @@ export function AppView() {
       .filter((s) => s.enabled)
       .reduce((sum, s) => sum + (s.charLength || 0), 0);
 
+  const updateStatusText = updateChecking
+    ? '正在检查更新…'
+    : updateCheckMessage ||
+      describeUpdateStatus(resolveUpdateStatus(data.updateInfo), {
+        version: data.updateInfo?.version,
+        currentVersion: data.updateInfo?.currentVersion || UI_VERSION,
+      });
+  const updateConfirmBlocking = blockingActivityItems(updateConfirmItems);
+  const updateConfirmWarnings = warningActivityItems(updateConfirmItems);
+
   return (
     <div
       className={`app-shell${mobileCompanionMode ? ' is-companion-web' : ''}${desktopBrowserMode ? ' is-desktop-browser' : ''}`}
+      data-ui-theme={uiTheme}
       style={shellStyle}
     >
       {helperNotice && (
         <dialog ref={noticeDialog} aria-label="卡片提示" className="card-box helper-notice" onClose={() => setHelperNotice('')}>
           <p>{helperNotice}</p>
           <button className="btn" onClick={() => noticeDialog.current?.close()}>关闭</button>
+        </dialog>
+      )}
+      {scriptModal && (
+        <dialog
+          ref={scriptModalDialog}
+          aria-label={
+            scriptModal.kind === 'confirm'
+              ? '脚本操作确认'
+              : scriptModal.kind === 'prompt'
+                ? '脚本输入提示'
+                : '脚本提示'
+          }
+          className="card-box helper-notice"
+          onClose={() => {
+            if (scriptModalDialog.current?.open) return;
+            setScriptModal((prev) => {
+              if (prev) {
+                prev.asyncResolve(
+                  prev.kind === 'prompt'
+                    ? ST_POPUP_RESULT.CANCELLED
+                    : prev.kind === 'notice'
+                      ? ST_POPUP_RESULT.AFFIRMATIVE
+                      : ST_POPUP_RESULT.NEGATIVE,
+                );
+              }
+              return null;
+            });
+          }}
+        >
+          <strong style={{ display: 'block', marginBottom: 8 }}>
+            {scriptModal.kind === 'confirm'
+              ? '脚本操作确认'
+              : scriptModal.kind === 'prompt'
+                ? '脚本输入提示'
+                : '脚本提示'}
+          </strong>
+          <p style={{ margin: '0 0 12px', lineHeight: 1.6, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+            {scriptModal.message}
+          </p>
+          {scriptModal.kind === 'prompt' && (
+            <input
+              className="input"
+              type="text"
+              autoFocus
+              style={{ width: '100%', marginBottom: 12 }}
+              value={scriptPromptDraft}
+              onChange={(e) => setScriptPromptDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  scriptModal.asyncResolve(scriptPromptDraft);
+                  if (scriptModalDialog.current?.open && typeof scriptModalDialog.current.close === 'function') {
+                    scriptModalDialog.current.close();
+                  }
+                  setScriptModal(null);
+                }
+              }}
+            />
+          )}
+          <div className="row" style={{ justifyContent: 'flex-end', gap: 8 }}>
+            {scriptModal.kind !== 'notice' && (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  scriptModal.asyncResolve(
+                    scriptModal.kind === 'prompt'
+                      ? ST_POPUP_RESULT.CANCELLED
+                      : ST_POPUP_RESULT.NEGATIVE,
+                  );
+                  if (scriptModalDialog.current?.open && typeof scriptModalDialog.current.close === 'function') {
+                    scriptModalDialog.current.close();
+                  }
+                  setScriptModal(null);
+                }}
+              >
+                取消
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => {
+                scriptModal.asyncResolve(
+                  scriptModal.kind === 'prompt' ? scriptPromptDraft : ST_POPUP_RESULT.AFFIRMATIVE,
+                );
+                if (scriptModalDialog.current?.open && typeof scriptModalDialog.current.close === 'function') {
+                  scriptModalDialog.current.close();
+                }
+                setScriptModal(null);
+              }}
+            >
+              {scriptModal.kind === 'confirm'
+                ? '确认执行'
+                : scriptModal.kind === 'notice'
+                  ? '关闭'
+                  : '确定'}
+            </button>
+          </div>
         </dialog>
       )}
       {enhancedConfirmOpen && (
@@ -4902,12 +6225,72 @@ export function AppView() {
           </div>
         </dialog>
       )}
+      {updateConfirmOpen && (
+        <dialog
+          ref={updateConfirmDialog}
+          aria-label="确认更新插件"
+          className="card-box helper-notice"
+          onCancel={() => setUpdateConfirmOpen(false)}
+          onClose={() => setUpdateConfirmOpen(false)}
+        >
+          <strong style={{ display: 'block', marginBottom: 8 }}>确认更新插件</strong>
+          <p style={{ margin: '0 0 10px', lineHeight: 1.6 }}>
+            将下载 v{data?.updateInfo?.version}；没有进行中的任务时直接安装，完成后需重启 Antigravity。
+          </p>
+          {isMajorVersionChange(
+            data?.updateInfo?.currentVersion || UI_VERSION,
+            data?.updateInfo?.version,
+          ) && (
+            <p className="muted" style={{ margin: '0 0 10px' }}>
+              本次更新跨越大版本号，请先确认更新说明与兼容性。
+            </p>
+          )}
+          {updateConfirmBlocking.map((item) => (
+            <div key={item.id} className="muted">
+              进行中的任务：{item.label}（本次将只下载，不安装）
+            </div>
+          ))}
+          {updateConfirmWarnings.map((item) => (
+            <div key={item.id} className="muted">
+              提示：{item.label}
+            </div>
+          ))}
+          <div className="row" style={{ justifyContent: 'flex-end', gap: 8, marginTop: 10 }}>
+            <button
+              className="btn"
+              onClick={() => {
+                updateConfirmDialog.current?.close();
+                setUpdateConfirmOpen(false);
+              }}
+            >
+              取消
+            </button>
+            <button
+              className="btn btn-primary"
+              onClick={() => {
+                void confirmStartUpdate();
+              }}
+            >
+              开始下载
+            </button>
+          </div>
+        </dialog>
+      )}
       <div id="form_sheld" style={{ display: 'contents' }} />
       {hostMountEnabled && <div id="sheld" style={{ display: 'contents' }} />}
       {!renderPausedInThisWindow && (
       <MvuZodRuntimeHost
         ref={runtimeRef}
         onNotice={setHelperNotice}
+        onSetInput={readOnly ? undefined : stageHelperInput}
+        onSendMessage={readOnly ? undefined : (text) => {
+          const draft = text ?? composerRef.current?.value ?? composerTextRef.current;
+          if (!draft.trim()) {
+            setHelperNotice('未收到待发送的文本，请先输入内容或重新选择选项。');
+            return Promise.resolve(false);
+          }
+          return sendTextToChat(draft, { helper: true });
+        }}
         onRestartRequested={() => setRuntimeRevision((r) => r + 1)}
         runtimeRevision={runtimeRevision}
         onReadyChange={setRuntimeReady}
@@ -4931,6 +6314,7 @@ export function AppView() {
         onSettlementPreview={readOnly ? showSettlementPreview : undefined}
         onGetWorldbook={handleGetWorldbook}
         onReplaceWorldbook={handleReplaceWorldbook}
+        onSelectGreeting={handleSelectGreeting}
         onMutateMessages={readOnly ? undefined : handleMutateMessages}
         onSchemaCountChange={setMvuSchemaCount}
         onScriptError={handleScriptError}
@@ -5069,7 +6453,11 @@ export function AppView() {
         if (dismissedVersionWarning) return null;
         const manifestVersion = data.versionInfo?.manifestVersion;
         const runtimeVersion = data.versionInfo?.runtimeVersion;
-        const hasMismatch = Boolean(
+        const completedPendingRestart =
+          updateInstall.status === 'completed' &&
+          Boolean(updateInstall.version) &&
+          manifestVersion === updateInstall.version;
+        const hasMismatch = !completedPendingRestart && Boolean(
           (manifestVersion && manifestVersion !== UI_VERSION) ||
           (manifestVersion && runtimeVersion && manifestVersion !== runtimeVersion) ||
           (runtimeVersion && runtimeVersion !== UI_VERSION),
@@ -5100,6 +6488,41 @@ export function AppView() {
           </aside>
         );
       })()}
+
+      {updateInstall.status === 'idle' && (
+        <UpdateBanner
+          updateInfo={data.updateInfo}
+          companionMode={companionMode}
+          updateDisabled={Boolean(pendingSend) || updateFlowLocked}
+          checking={updateChecking}
+          onLoadNotes={() => {
+            void refreshUpdateInfo(true);
+          }}
+          onUpdate={() => {
+            void startUpdateConfirm();
+          }}
+          onDismiss={() => {
+            void dismissUpdateVersion();
+          }}
+        />
+      )}
+
+      <UpdateProgressNotice
+        install={updateInstall}
+        updateInfo={data.updateInfo}
+        pendingSend={Boolean(pendingSend)}
+        submitting={updateSubmitting}
+        companionMode={companionMode}
+        onInstallReady={() => {
+          void installDownloadedUpdate();
+        }}
+        onRefreshActivity={() => {
+          void refreshUpdateActivity();
+        }}
+        onUpdate={() => {
+          void startUpdateConfirm();
+        }}
+      />
 
       {newOrigins.length > 0 && (
         <aside className="resource-notice" role="status">
@@ -5309,10 +6732,26 @@ export function AppView() {
 
         </>
       )}
-      {((tab === 'chat' && !renderPausedInThisWindow) || panelScope) && <div className="chat-stream" style={tab === 'chat' && !renderPausedInThisWindow ? undefined : { display: 'none' }}>
-        {tab === 'chat' && (
-          <>
-            {!activeCard && (
+      {((tab === 'chat' && !renderPausedInThisWindow) || panelScope) && (() => {
+        const showOpeningChrome = tab === 'chat' && !renderPausedInThisWindow && hiddenFloors === 0 && Boolean(activeCard && opening);
+        const allOpeningGreetings = activeCard
+          ? (activeCard.allGreetings && activeCard.allGreetings.length > 0
+              ? activeCard.allGreetings
+              : [activeCard.firstMessage])
+          : [];
+        const openingGreetingIdx = allOpeningGreetings.length > 0
+          ? Math.max(0, Math.min(allOpeningGreetings.length - 1, activeCard?.activeGreetingIndex ?? 0))
+          : 0;
+        const currentOpeningText = allOpeningGreetings[openingGreetingIdx] || activeCard?.firstMessage || '';
+        const displayOpeningText = activeCard?.renderedOpening ?? currentOpeningText;
+        const hidePlaceholderOpening =
+          compatMesTextHasExternalUi &&
+          openingGreetingIdx === 0 &&
+          (/\[开局占位符\]|请检测是否正确安装酒馆助手/.test(currentOpeningText) ||
+            (currentOpeningText.length < 300 && /占位|酒馆助手/.test(currentOpeningText)));
+        return (
+          <div className="chat-stream" style={tab === 'chat' && !renderPausedInThisWindow ? undefined : { display: 'none' }}>
+            {tab === 'chat' && !renderPausedInThisWindow && !activeCard && (
               <div className="story-paper">
                 <div className="story-prose">
                   <p>欢迎来到暖墨书房。请先前往顶部「角色」与「预设」页导入角色卡与社区预设，即可在此直接落笔开演。</p>
@@ -5328,7 +6767,7 @@ export function AppView() {
               </div>
             )}
 
-            {hiddenFloors > 0 && (
+            {tab === 'chat' && hiddenFloors > 0 && (
               <button
                 className="load-more-floors-btn"
                 disabled={loadingEarlier}
@@ -5338,36 +6777,24 @@ export function AppView() {
               </button>
             )}
 
-            {hiddenFloors === 0 && activeCard && opening && (() => {
-              const allGreetings = activeCard.allGreetings && activeCard.allGreetings.length > 0
-                ? activeCard.allGreetings
-                : [activeCard.firstMessage];
-              const gIdx = Math.max(0, Math.min(allGreetings.length - 1, activeCard.activeGreetingIndex ?? 0));
-              const currentOpening = allGreetings[gIdx] || activeCard.firstMessage;
-              const displayOpening = activeCard.renderedOpening ?? currentOpening;
-              const selectGreeting = async (targetIdx: number) => {
-                const wrapped = ((targetIdx % allGreetings.length) + allGreetings.length) % allGreetings.length;
-                setJumpingGreeting(false);
-                setEditingOpening(false);
-                const ok = await callTool('story_app_select_greeting', { index: wrapped });
-                if (ok) {
-                  emitHostEvent(ST_EVENT_TYPES.MESSAGE_SWIPED, [0]);
-                  emitHostEvent(ST_EVENT_TYPES.MESSAGE_UPDATED, [0]);
-                  emitHostEvent(ST_EVENT_TYPES.CHARACTER_FIRST_MESSAGE_SELECTED, [{
-                    input: currentOpening,
-                    output: allGreetings[wrapped] || '',
-                    character: activeCard,
-                  }]);
+            {/* Keep #chat > .mes[mesid="0"] .mes_text alive & visible in chat even when hiddenFloors > 0. */}
+            {(showOpeningChrome || panelScope) && (
+              <div
+                className={
+                  showOpeningChrome
+                    ? 'story-paper'
+                    : `st-compat-opening-shell${compatMesTextHasExternalUi ? ' has-external-ui' : ''}`
                 }
-                setStatusMsg(`已切换至第 ${wrapped + 1}/${allGreetings.length} 个开场白`);
-              };
-              return (
-                <div className="story-paper">
+                style={tab === 'chat' ? undefined : { display: 'none' }}
+              >
+                {showOpeningChrome && activeCard && (
                   <div className="row">
                     <span className="muted">#0 · 开场白 · {activeCard.name}</span>
                     <div className="floor-actions floor-actions-visible">
                       <span className="badge">
-                        {allGreetings.length > 1 ? `Opening ${gIdx + 1}/${allGreetings.length}` : 'Opening'}
+                        {allOpeningGreetings.length > 1
+                          ? `Opening ${openingGreetingIdx + 1}/${allOpeningGreetings.length}`
+                          : 'Opening'}
                       </span>
                       {!editingOpening ? (
                         <button
@@ -5375,7 +6802,7 @@ export function AppView() {
                           title="编辑本层开场白正文"
                           onClick={() => {
                             setEditingOpening(true);
-                            setEditingOpeningDraft(currentOpening);
+                            setEditingOpeningDraft(currentOpeningText);
                           }}
                         >
                           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -5389,7 +6816,7 @@ export function AppView() {
                             className="btn btn-xs btn-primary"
                             onClick={async () => {
                               const ok = await callTool('story_app_edit_greeting', {
-                                index: gIdx,
+                                index: openingGreetingIdx,
                                 content: editingOpeningDraft,
                               });
                               if (ok) {
@@ -5412,119 +6839,142 @@ export function AppView() {
                       )}
                     </div>
                   </div>
-                  {editingOpening ? (
-                    <textarea
-                      className="textarea"
-                      style={{ minHeight: 140 }}
-                      value={editingOpeningDraft}
-                      onChange={(e) => setEditingOpeningDraft(e.target.value)}
-                    />
-                  ) : allStoryTurns.length > 0 && !showSavedOpening ? (
-                    <button className="btn btn-xs" onClick={() => setShowSavedOpening(true)}>展开开场白</button>
-                  ) : (
-                    <FloorRenderer
-                      cardContext={floorCardContext}
-                      onApiProxy={handleApiProxy}
-                      onHelperControl={handleHelperControl}
-                      onExportFile={handleExportFile}
-                      key={`opening-${activeCard.id}-${gIdx}`}
-                      narrative={displayOpening
-                        .replace(/\{\{char\}\}|<char>/gi, activeCard.name)
-                        .replace(/\{\{user\}\}|<user>/gi, data.config.userName || 'User')}
-                      messageId={0}
-                      depth={allStoryTurns.length}
-                      regexScripts={data.activeDisplayRegexScripts ?? []}
-                      enableRegex={enableRegexBeautify}
-                      proseBeautifierScripts={activeProseBeautifierScripts}
-                      unknownTagMode={unknownTagMode}
-                      charName={activeCard.name}
-                      userName={data.config.userName || 'User'}
-                      statData={data.statData ?? {}}
-                      scopedVariables={activeScopedVars}
-                      storyTurns={turnsWithCachedStat}
-                      greetings={allGreetings}
-                      activeGreetingIndex={gIdx}
-                      worldbookNames={frontend?.worldbookNames}
-                      charWorldbookName={activeCard.charWorldbookName || frontend?.charWorldbookName}
-                      onSendMessage={sendTextToChat}
-                      onSetInput={(txt) => {
-                        composerTextRef.current = txt;
-                        setComposerText(txt);
-                        setStatusMsg('已将选项填入下方输入框');
-                      }}
-                      onUpdateStatData={handleSilentStatUpdate}
-                      onGetWorldbook={handleGetWorldbook}
-                      onReplaceWorldbook={handleReplaceWorldbook}
-                      onMutateMessages={handleMutateMessages}
-                      onSelectGreeting={selectGreeting}
-                      onNotice={setHelperNotice}
-                    />
-                  )}
-                  {allGreetings.length > 1 && (
-                    <div className="greeting-swipe-bar">
-                      <button
-                        className="btn btn-xs"
-                        title="上一个开场白"
-                        onClick={() => selectGreeting(gIdx - 1)}
+                )}
+
+                <div className="st-opening-body">
+                  {panelScope && (
+                    <div key={panelScope} id="chat" className="st-compat-chat-host">
+                      <div
+                        className="mes"
+                        {...{ mesid: '0', is_user: 'false', is_system: 'false', ch_name: activeCard?.name ?? '' }}
                       >
-                        ‹
-                      </button>
-                      {jumpingGreeting ? (
-                        <form
-                          style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
-                          onSubmit={(e) => {
-                            e.preventDefault();
-                            const n = parseInt(jumpGreetingInput, 10);
-                            if (Number.isFinite(n) && n >= 1 && n <= allGreetings.length) {
-                              selectGreeting(n - 1);
-                            } else {
-                              setJumpingGreeting(false);
-                            }
-                          }}
-                        >
-                          <input
-                            type="number"
-                            className="input"
-                            style={{ width: 54, height: 22, padding: '1px 5px', fontSize: 11, textAlign: 'center' }}
-                            min={1}
-                            max={allGreetings.length}
-                            autoFocus
-                            value={jumpGreetingInput}
-                            onChange={(e) => setJumpGreetingInput(e.target.value)}
-                            onBlur={() => setJumpingGreeting(false)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Escape') setJumpingGreeting(false);
-                            }}
-                          />
-                          <span className="muted">/ {allGreetings.length}</span>
-                        </form>
-                      ) : (
-                        <button
-                          className="greeting-counter-btn"
-                          title="点击输入序号直接跳转到指定开场白"
-                          onClick={() => {
-                            setJumpGreetingInput(String(gIdx + 1));
-                            setJumpingGreeting(true);
-                          }}
-                        >
-                          {gIdx + 1}/{allGreetings.length}
-                        </button>
-                      )}
-                      <button
-                        className="btn btn-xs"
-                        title="下一个开场白"
-                        onClick={() => selectGreeting(gIdx + 1)}
-                      >
-                        ›
-                      </button>
+                        <div className="mes_block">
+                          <div ref={compatMesTextRef} className="mes_text" />
+                        </div>
+                      </div>
                     </div>
                   )}
+
+                  {showOpeningChrome && activeCard && (
+                    editingOpening ? (
+                      <textarea
+                        className="textarea"
+                        style={{ minHeight: 140 }}
+                        value={editingOpeningDraft}
+                        onChange={(e) => setEditingOpeningDraft(e.target.value)}
+                      />
+                    ) : allStoryTurns.length > 0 && !showSavedOpening ? (
+                      <button className="btn btn-xs" onClick={() => setShowSavedOpening(true)}>展开开场白</button>
+                    ) : hidePlaceholderOpening ? null : (
+                      <FloorRenderer
+                        cardContext={floorCardContext}
+                        onApiProxy={handleApiProxy}
+                        onHelperControl={handleHelperControl}
+                        onExportFile={handleExportFile}
+                        key={`opening-${activeCard.id}-${openingGreetingIdx}`}
+                        narrative={displayOpeningText
+                          .replace(/\{\{char\}\}|<char>/gi, activeCard.name)
+                          .replace(/\{\{user\}\}|<user>/gi, data.config.userName || 'User')}
+                        messageId={0}
+                        depth={allStoryTurns.length}
+                        regexScripts={data.activeDisplayRegexScripts ?? []}
+                        enableRegex={enableRegexBeautify}
+                        proseBeautifierScripts={activeProseBeautifierScripts}
+                        unknownTagMode={unknownTagMode}
+                        charName={activeCard.name}
+                        userName={data.config.userName || 'User'}
+                        statData={data.statData ?? {}}
+                        scopedVariables={activeScopedVars}
+                        storyTurns={turnsWithCachedStat}
+                        greetings={allOpeningGreetings}
+                        activeGreetingIndex={openingGreetingIdx}
+                        worldbookNames={frontend?.worldbookNames}
+                        charWorldbookName={activeCard.charWorldbookName || frontend?.charWorldbookName}
+                        onSendMessage={sendTextToChat}
+                        onSetInput={(txt) => {
+                          composerTextRef.current = txt;
+                          setComposerText(txt);
+                          setStatusMsg('已将选项填入下方输入框');
+                        }}
+                        onUpdateStatData={handleSilentStatUpdate}
+                        onGetWorldbook={handleGetWorldbook}
+                        onReplaceWorldbook={handleReplaceWorldbook}
+                        onMutateMessages={handleMutateMessages}
+                        onSelectGreeting={handleSelectGreeting}
+                      />
+                    )
+                  )}
                 </div>
-              );
-            })()}
+
+                {showOpeningChrome && allOpeningGreetings.length > 1 && (
+                  <div className="greeting-swipe-bar">
+                    <button
+                      className="btn btn-xs"
+                      title="上一个开场白"
+                      onClick={() => void handleSelectGreeting(openingGreetingIdx - 1)}
+                    >
+                      ‹
+                    </button>
+                    {jumpingGreeting ? (
+                      <form
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          const n = parseInt(jumpGreetingInput, 10);
+                          if (Number.isFinite(n) && n >= 1 && n <= allOpeningGreetings.length) {
+                            void handleSelectGreeting(n - 1);
+                          } else {
+                            setJumpingGreeting(false);
+                          }
+                        }}
+                      >
+                        <input
+                          type="number"
+                          className="input"
+                          style={{ width: 54, height: 22, padding: '1px 5px', fontSize: 11, textAlign: 'center' }}
+                          min={1}
+                          max={allOpeningGreetings.length}
+                          autoFocus
+                          value={jumpGreetingInput}
+                          onChange={(e) => setJumpGreetingInput(e.target.value)}
+                          onBlur={() => setJumpingGreeting(false)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') setJumpingGreeting(false);
+                          }}
+                        />
+                        <span className="muted">/ {allOpeningGreetings.length}</span>
+                      </form>
+                    ) : (
+                      <button
+                        className="greeting-counter-btn"
+                        title="点击输入序号直接跳转到指定开场白"
+                        onClick={() => {
+                          setJumpGreetingInput(String(openingGreetingIdx + 1));
+                          setJumpingGreeting(true);
+                        }}
+                      >
+                        {openingGreetingIdx + 1}/{allOpeningGreetings.length}
+                      </button>
+                    )}
+                    <button
+                      className="btn btn-xs"
+                      title="下一个开场白"
+                      onClick={() => void handleSelectGreeting(openingGreetingIdx + 1)}
+                    >
+                      ›
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {tab === 'chat' && (
+              <>
 
             {visible.fullEntries.map(({ turn: t, includeUserFull }, idx, arr) => {
-              const isEditing = editingTurnId === t.turnId;
+              const isEditing = editingNarrativeId === t.turnId;
+              const editingPlayer = playerEdit?.turnId === t.turnId;
+              const later = arr.length - idx - 1;
               const depth = arr.length - 1 - idx;
               const userDisplayName = t.userName || data.config.legacyUserName || data.config.userName || 'User';
               const displayRegexList = data.activeDisplayRegexScripts ?? [];
@@ -5547,8 +6997,49 @@ export function AppView() {
                 }) !== userText;
               return (
                 <React.Fragment key={t.turnId}>
-                  {includeUserFull && (
-                    <div className="user-bubble">
+                  {includeUserFull && (editingPlayer && playerEdit ? (
+                    <div className="user-bubble" ref={playerEditor}>
+                      <div className="muted">{userDisplayName} · 第 #{t.index} 楼</div>
+                      <textarea
+                        className="textarea" aria-label="我的发言" autoFocus rows={5}
+                        value={playerEdit.text} disabled={rollingBack}
+                        onChange={e => setPlayerEdit({ ...playerEdit, text: e.target.value, confirm: false })}
+                        onKeyDown={e => {
+                          if (e.key === 'Escape' && !e.nativeEvent.isComposing) setPlayerEdit(null);
+                        }}
+                      />
+                      {playerEdit.confirm && (
+                        <div role="alert">将撤回本楼和后续 {later} 楼，确认后立即重新生成。</div>
+                      )}
+                      <div className="row">
+                        <span className="muted">
+                          {composerText.trim() ? '请先保存或清空底部草稿。' : '重Roll 会撤回原回复，使用当前玩家身份发送。'}
+                        </span>
+                        <div className="floor-actions floor-actions-visible">
+                          <button className="btn btn-xs" disabled={rollingBack} onClick={() => setPlayerEdit(null)}>取消</button>
+                          <button className="btn btn-xs btn-primary"
+                            disabled={!canMessage || rollingBack || Boolean(pendingSend) || updateFlowLocked || Boolean(data.pendingSwipe) || !playerEdit.text.trim() || Boolean(composerText.trim())}
+                            onClick={() => void submitPlayerEdit(t, later)}>
+                            {playerEdit.confirm ? '确认重Roll' : '修改并重Roll'}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className={canMessage ? 'user-bubble editable-player-message' : 'user-bubble'}>
+                      {canMessage && (
+                        <button className="pencil-btn" title="编辑我的发言" aria-label="编辑我的发言"
+                          disabled={rollingBack || Boolean(pendingSend) || Boolean(editingTurnId) || editingOpening || Boolean(data.pendingSwipe) || updateFlowLocked}
+                          onClick={() => setPlayerEdit({
+                            turnId: t.turnId, original: userText, text: userText,
+                            lastTurnId: data.storyTurns.at(-1)?.turnId ?? t.turnId, confirm: false,
+                          })}>
+                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                            <path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
+                            <path d="m15 5 4 4" />
+                          </svg>
+                        </button>
+                      )}
                       <span className="muted">{userDisplayName}：</span>
                       {userRegexHit ? (
                         <FloorRenderer
@@ -5588,7 +7079,7 @@ export function AppView() {
                         t.userMessage
                       )}
                     </div>
-                  )}
+                  ))}
                   {!t.userOnly && <div className="story-paper">
                     <div className="row">
                       <span className="muted">
@@ -5600,6 +7091,7 @@ export function AppView() {
                           <button
                             className="pencil-btn"
                             title="编辑本层正文"
+                            disabled={Boolean(playerEdit) || rollingBack || updateFlowLocked}
                             onClick={() => {
                               setEditingTurnId(t.turnId);
                               setEditingDraft(t.displayNarrative ?? t.narrative);
@@ -5641,26 +7133,29 @@ export function AppView() {
                             </button>
                           </>
                         )}
-                        <button
-                          className="btn btn-xs"
-                          onClick={async () => {
-                            const ok = await callTool('story_app_rollback_turn', {
-                              turnId: t.turnId,
-                              inclusive: true,
-                            });
-                            if (ok) setStatusMsg(`已保留至第 #${t.index} 楼（可点分支续写）`);
-                          }}
-                        >
-                          保留至此
-                        </button>
-                        <button
-                          className="btn btn-xs btn-danger"
-                          disabled={!canMessage || rollingBack || Boolean(pendingSend)}
-                          title={canMessage ? '撤回本楼及后续楼层，把本楼原指令填回输入框' : '在已绑定对话的可写酒馆中重发'}
-                          onClick={() => prepareReplay(t)}
-                        >
-                          重Roll
-                        </button>
+                        <ReaderMenu kind="floor" inline={companionMode} title="楼层操作">
+                          <button
+                            className="btn btn-xs"
+                            disabled={Boolean(playerEdit) || rollingBack || updateFlowLocked}
+                            onClick={async () => {
+                              const ok = await callTool('story_app_rollback_turn', {
+                                turnId: t.turnId,
+                                inclusive: true,
+                              });
+                              if (ok) setStatusMsg(`已保留至第 #${t.index} 楼（可点分支续写）`);
+                            }}
+                          >
+                            保留至此
+                          </button>
+                          <button
+                            className="btn btn-xs btn-danger"
+                            disabled={!canMessage || rollingBack || Boolean(pendingSend) || Boolean(playerEdit) || updateFlowLocked}
+                            title={canMessage ? '撤回本楼及后续楼层，把本楼原指令填回输入框' : '在已绑定对话的可写酒馆中重发'}
+                            onClick={() => prepareReplay(t)}
+                          >
+                            重Roll
+                          </button>
+                        </ReaderMenu>
                       </div>
                     </div>
                     {isEditing ? (
@@ -5729,26 +7224,36 @@ export function AppView() {
               </>
             )}
 
-          </>
-        )}
-        {/* Keep the mount alive across tabs. A stage change discards the whole subtree. */}
-        {panelScope && (
-          <div key={panelScope} id="chat" className="st-compat-chat-host">
-            <div className="mes" {...{ mesid: '0', is_user: 'false', is_system: 'false', ch_name: activeCard?.name }}>
-              <div className="mes_block">
-                <div className="mes_text" hidden>
-                  {extractLatestImageUrls(panelNarrative)
-                    .map((url, i) => <img loading="lazy" key={i} src={url} alt="" />)}
-                </div>
-              </div>
-            </div>
+              </>
+            )}
+            {tab === 'chat' && <div ref={chatEndRef} />}
           </div>
-        )}
-        {tab === 'chat' && <div ref={chatEndRef} />}
-      </div>}
+        );
+      })()}
+      {hostMountEnabled && (
+        <div
+          ref={extMenuRef}
+          id="extensionsMenu"
+          hidden={tab !== 'chat' || !extMenuOpen || !extMenuHasItems}
+          style={{
+            display: tab === 'chat' && extMenuOpen && extMenuHasItems ? 'flex' : 'none',
+            flexDirection: 'column',
+            gap: 4,
+            padding: '6px 8px',
+            marginBottom: 4,
+            borderRadius: 6,
+            border: '1px solid var(--border, rgba(128,128,128,.25))',
+            background: 'var(--bg-card, rgba(0,0,0,.06))',
+            maxHeight: 220,
+            overflowY: 'auto',
+          }}
+        />
+      )}
       {tab === 'chat' && !renderPausedInThisWindow && (
         <>
-          <div id="send_form" className={`composer-dock${mobileCompanionMode && mobileToolsOpen ? ' cm-tools-open' : ''}`}>
+          <div id="send_form" className={mobileCompanionMode
+            ? `composer-dock${mobileToolsOpen ? ' cm-tools-open' : ''}`
+            : 'composer-dock desktop-composer'}>
             <div id="qr--bar" className="script-shortcuts">
               {hostMountEnabled && (
                 <button
@@ -5779,24 +7284,10 @@ export function AppView() {
                 ));
               })}
             </div>
-            {hostMountEnabled && (
-              <div
-                ref={extMenuRef}
-                id="extensionsMenu"
-                hidden={!extMenuOpen || !extMenuHasItems}
-                style={{
-                  display: extMenuOpen && extMenuHasItems ? 'flex' : 'none',
-                  flexDirection: 'column',
-                  gap: 4,
-                  padding: '6px 8px',
-                  marginBottom: 4,
-                  borderRadius: 6,
-                  border: '1px solid var(--border, rgba(128,128,128,.25))',
-                  background: 'var(--bg-card, rgba(0,0,0,.06))',
-                  maxHeight: 220,
-                  overflowY: 'auto',
-                }}
-              />
+            {data.pendingSwipe && !pendingSend && !rollingBack && !playerEdit && canMessage && !updateFlowLocked && (
+              <div style={{ marginBottom: 4 }}>
+                <button className="btn btn-xs" onClick={() => void swipeReply(-1)}>← 恢复原回复</button>
+              </div>
             )}
             {generationReceipt?.scope === proxyScope && (
               <details className="muted">
@@ -5821,18 +7312,16 @@ export function AppView() {
                 id="send_textarea"
                 ref={composerRef}
                 className="composer-input"
-                rows={mobileCompanionMode ? 1 : undefined}
+                rows={1}
                 placeholder={
                   canMessage
-                    ? mobileCompanionMode
-                      ? '输入对话或行动...'
-                      : '请在本框内直接输入发送'
+                    ? mobileCompanionMode ? '输入对话或行动...' : '输入对话或行动…'
                     : readOnly
                       ? '只读预览中，重开面板并点「载入酒馆」即可编辑'
                       : '请从已有对话打开酒馆侧栏以发送消息'
                 }
                 value={composerText}
-                disabled={!canMessage}
+                disabled={!canMessage || rollingBack || updateFlowLocked}
                 onChange={(e) => {
                   composerTextRef.current = e.target.value;
                   setComposerText(e.target.value);
@@ -5840,6 +7329,7 @@ export function AppView() {
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                     e.preventDefault();
+                    if (playerEdit || rollingBack) return;
                     setMobileToolsOpen(false);
                     sendTextToChat(composerRef.current?.value ?? composerTextRef.current);
                   }
@@ -5848,8 +7338,8 @@ export function AppView() {
               <button
                 id="send_but"
                 className="btn btn-primary composer-send"
-                disabled={!canMessage || Boolean(pendingSend)}
-                style={{ opacity: composerText.trim() ? 1 : 0.65 }}
+                disabled={!canMessage || Boolean(pendingSend) || Boolean(playerEdit) || rollingBack || updateFlowLocked}
+                style={companionMode ? { opacity: composerText.trim() ? 1 : 0.65 } : undefined}
                 onClick={() => {
                   setMobileToolsOpen(false);
                   sendTextToChat(composerRef.current?.value ?? composerTextRef.current);
@@ -5861,134 +7351,157 @@ export function AppView() {
 
             <div className="composer-toolbar">
               <div className="composer-toolbar-group">
-                {activeCard && (data.chatSlots?.length ?? 0) > 0 && (
-                  <select
-                    className="input composer-tool-select"
-                    style={{ minWidth: 96 }}
-                    value={data.activeChatSlot || 'default'}
-                    disabled={Boolean(pendingSend)}
-                    onChange={(e) =>
-                      callTool('story_app_switch_chat_slot', { slotId: e.target.value }).then(() =>
-                        setStatusMsg('已切换至选定存档'),
-                      )
-                    }
-                    title="切换该角色卡的历史聊天存档（旧记录全部保留）"
-                  >
-                    {(data.chatSlots ?? []).map((slot) => (
-                      <option key={slot.slotId} value={slot.slotId}>
-                        {slot.label}
-                      </option>
-                    ))}
-                  </select>
+                {companionMode && data.pendingSwipe && !pendingSend && !rollingBack && !playerEdit && canMessage && !updateFlowLocked && (
+                  <button className="btn composer-tool-btn" onClick={() => void swipeReply(-1)}>← 恢复原回复</button>
                 )}
                 {activeCard && (
-                  <button
-                    className="btn composer-tool-btn"
-                    disabled={Boolean(pendingSend)}
-                    onClick={async () => {
-                      await callTool('story_app_new_chat_slot', {});
-                      setStatusMsg('已开启新存档（旧记录完好保留，随时可在下拉栏切回）');
-                    }}
-                    title="保留旧聊天记录，新建一个干净存档并重置初始状态"
-                  >
-                    + 新存档
-                  </button>
-                )}
-                {activeCard && (
-                  <label
-                    className={`btn composer-tool-btn${pendingSend ? ' is-disabled' : ''}`}
-                    title="导入 SillyTavern 导出的 .jsonl 聊天记录（当前存档非空时自动创建新存档，绝不覆盖旧记录）"
-                  >
-                    导入ST记录
-                    <input
-                      type="file"
-                      accept=".jsonl,application/x-ndjson,text/plain"
-                      disabled={Boolean(pendingSend)}
-                      style={{ display: 'none' }}
-                      onChange={handleImportChatHistory}
-                    />
-                  </label>
+                  <ReaderMenu kind="save" inline={companionMode} title={`存档 · ${activeSlotLabel}`} label={activeSlotLabel}>
+                    {!!data.chatSlots?.length && (
+                      <label className="reader-field">
+                        {!companionMode && <span>当前存档</span>}
+                        <select
+                          className="input composer-tool-select"
+                          aria-label="当前存档"
+                          style={companionMode ? { minWidth: 96 } : undefined}
+                          value={data.activeChatSlot || 'default'}
+                          disabled={Boolean(pendingSend) || rollingBack || Boolean(playerEdit) || updateFlowLocked}
+                          onChange={(e) =>
+                            callTool('story_app_switch_chat_slot', { slotId: e.target.value }).then(() =>
+                              setStatusMsg('已切换至选定存档'),
+                            )
+                          }
+                          title="切换该角色卡的历史聊天存档（旧记录全部保留）"
+                        >
+                          {(data.chatSlots ?? []).map((slot) => (
+                            <option key={slot.slotId} value={slot.slotId}>
+                              {slot.label}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
+                    <button
+                      className="btn composer-tool-btn"
+                      disabled={Boolean(pendingSend) || rollingBack || Boolean(playerEdit) || updateFlowLocked}
+                      onClick={async () => {
+                        await callTool('story_app_new_chat_slot', {});
+                        setStatusMsg('已开启新存档（旧记录完好保留，随时可在下拉栏切回）');
+                      }}
+                      title="保留旧聊天记录，新建一个干净存档并重置初始状态"
+                    >
+                      {companionMode ? '+ 新存档' : '新建存档'}
+                    </button>
+                    <label
+                      className={`btn composer-tool-btn${pendingSend || rollingBack || playerEdit || updateFlowLocked ? ' is-disabled' : ''}`}
+                      title="导入 SillyTavern 导出的 .jsonl 聊天记录（当前存档非空时自动创建新存档，绝不覆盖旧记录）"
+                    >
+                      {companionMode ? '导入ST记录' : '导入 ST 记录'}
+                      <input
+                        type="file"
+                        accept=".jsonl,application/x-ndjson,text/plain"
+                        disabled={Boolean(pendingSend) || rollingBack || Boolean(playerEdit) || updateFlowLocked}
+                        style={{ display: 'none' }}
+                        onChange={handleImportChatHistory}
+                      />
+                    </label>
+                  </ReaderMenu>
                 )}
                 <button
-                  className="btn composer-tool-btn"
-                  disabled={!canMessage || rollingBack || Boolean(pendingSend) || (data.storyTurns?.length ?? 0) === 0}
+                  className="btn composer-tool-btn composer-replay"
+                  disabled={!canMessage || rollingBack || Boolean(pendingSend) || Boolean(playerEdit) || updateFlowLocked || (data.storyTurns?.length ?? 0) === 0}
                   onClick={() => prepareReplay(data.storyTurns.at(-1))}
                   title={canMessage ? '撤回最新一楼并将原指令填回输入框，按 Enter 重发' : '在已绑定对话的可写酒馆中重发'}
                 >
-                  {rollingBack ? '撤回中...' : '↻ 重Roll本楼'}
+                  {companionMode ? '↻ ' : <ReaderIcon name="replay" />}
+                  {rollingBack ? '撤回中...' : '重Roll本楼'}
                 </button>
               </div>
 
               <div className="composer-toolbar-group">
-                <select
-                  className="input composer-tool-select"
-                  aria-label="写作子智能体类型"
-                  value={data.config.directorSubagentType ?? 'story-writer'}
-                  disabled={Boolean(pendingSend) || enhancedConfirmBusy || subagentSwitching}
-                  onChange={(e) => {
-                    void handleSelectDirectorSubagent(e.target.value);
-                  }}
-                  title="切换写作子智能体（同步联动后台分析子体）：纯净默认版 / 加强破甲版 / 内置 self"
-                >
-                  <option value="story-writer">纯净子体</option>
-                  <option value="story-writer-enhanced">加强破甲</option>
-                  <option value="self">内置 self</option>
-                </select>
-                <select
-                  className="input composer-tool-select"
-                  aria-label="写手模型档位"
-                  value={data.config.writerModel ?? 'inherit'}
-                  disabled={
-                    Boolean(pendingSend) ||
-                    enhancedConfirmBusy ||
-                    subagentSwitching ||
-                    data.config.directorSubagentType === 'self'
-                  }
-                  onChange={(e) => {
-                    void callTool('story_app_update_config', { writerModel: e.target.value });
-                  }}
-                  title="写手子智能体的模型档位：inherit 跟随主窗口模型（默认）；内置 self 始终跟随主窗口，不受此项影响"
-                >
-                  <option value="inherit">写手 · 跟随主窗</option>
-                  <option value="pro">写手 · pro</option>
-                  <option value="flash">写手 · flash</option>
-                  <option value="flash_lite">写手 · flash_lite</option>
-                </select>
-                <button
-                  className="btn composer-tool-btn"
-                  disabled={Boolean(pendingSend) || enhancedConfirmBusy || subagentSwitching}
-                  onClick={() => {
-                    const currentMax = data.config.writerLeaseMaxTurns ?? 8;
-                    const nextMax = currentMax === 1 ? 8 : 1;
-                    void callTool('story_app_update_config', { writerLeaseMaxTurns: nextMax });
-                  }}
-                  title={
-                    (data.config.writerLeaseMaxTurns ?? 8) === 1
-                      ? '当前已关闭写手复用（每轮新建干净写手）。点击开启跨轮复用（默认 8 轮，可在 设置 → 运行与存档 调整上限）'
-                      : `当前已开启写手跨轮复用（上限 ${(data.config.writerLeaseMaxTurns ?? 8) === 0 ? '不限' : `${data.config.writerLeaseMaxTurns ?? 8} 轮`}）。点击关闭并切回每轮新建`
-                  }
-                >
-                  {(data.config.writerLeaseMaxTurns ?? 8) === 1 ? '复用：关' : '复用：开'}
-                </button>
-                <button
-                  className="btn composer-tool-btn"
-                  onClick={() =>
-                    callTool('story_app_update_config', {
-                      enableRegexBeautify: !enableRegexBeautify,
-                    })
-                  }
-                  title="切换全局、预设和角色卡的正则美化（已持久化）"
-                >
-                  {enableRegexBeautify ? '正则：开' : '正则：关'}
-                </button>
+                <ReaderMenu kind="writer" inline={companionMode} title={`写手 · ${writerLabel}`}
+                  label={<>写手<span className="writer-model"> · {writerLabel}</span></>}>
+                  <label className="reader-field">
+                    {!companionMode && <span>写手类型</span>}
+                    <select
+                      className="input composer-tool-select"
+                      aria-label="写作子智能体类型"
+                      value={data.config.directorSubagentType ?? 'story-writer'}
+                      disabled={Boolean(pendingSend) || enhancedConfirmBusy || subagentSwitching}
+                      onChange={(e) => {
+                        void handleSelectDirectorSubagent(e.target.value);
+                      }}
+                      title="切换写作子智能体（同步联动后台分析子体）：纯净默认版 / 加强破甲版 / 内置 self"
+                    >
+                      <option value="story-writer">纯净子体</option>
+                      <option value="story-writer-enhanced">加强破甲</option>
+                      <option value="self">内置 self</option>
+                    </select>
+                  </label>
+                  <label className="reader-field">
+                    {!companionMode && <span>写手模型</span>}
+                    <select
+                      className="input composer-tool-select"
+                      aria-label="写手模型档位"
+                      value={data.config.writerModel ?? 'inherit'}
+                      disabled={
+                        Boolean(pendingSend) ||
+                        enhancedConfirmBusy ||
+                        subagentSwitching ||
+                        data.config.directorSubagentType === 'self'
+                      }
+                      onChange={(e) => {
+                        void callTool('story_app_update_config', { writerModel: e.target.value });
+                      }}
+                      title="写手子智能体的模型档位：inherit 跟随主窗口模型（默认）；内置 self 始终跟随主窗口，不受此项影响"
+                    >
+                      {['inherit', 'pro', 'flash', 'flash_lite'].map(model => (
+                        <option key={model} value={model}>
+                          {companionMode && '写手 · '}{model === 'inherit' ? '跟随主窗' : model}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <div className="reader-field">
+                    {!companionMode && <span>跨轮复用</span>}
+                    <button
+                      className="btn composer-tool-btn"
+                      aria-label="跨轮复用"
+                      aria-pressed={writerReuse}
+                      disabled={Boolean(pendingSend) || enhancedConfirmBusy || subagentSwitching}
+                      onClick={() => {
+                        const currentMax = data.config.writerLeaseMaxTurns ?? 8;
+                        const nextMax = currentMax === 1 ? 8 : 1;
+                        void callTool('story_app_update_config', { writerLeaseMaxTurns: nextMax });
+                      }}
+                      title={
+                        !writerReuse
+                          ? '当前已关闭写手复用（每轮新建干净写手）。点击开启跨轮复用（默认 8 轮，可在 设置 → 运行与存档 调整上限）'
+                          : `当前已开启写手跨轮复用（上限 ${(data.config.writerLeaseMaxTurns ?? 8) === 0 ? '不限' : `${data.config.writerLeaseMaxTurns ?? 8} 轮`}）。点击关闭并切回每轮新建`
+                      }
+                    >
+                      {companionMode ? (writerReuse ? '复用：开' : '复用：关') : (writerReuse ? '开启' : '关闭')}
+                    </button>
+                  </div>
+                  <div className="reader-field">
+                    {!companionMode && <span>正则美化</span>}
+                    <button
+                      className="btn composer-tool-btn"
+                      aria-label="正则美化"
+                      aria-pressed={enableRegexBeautify}
+                      onClick={() =>
+                        callTool('story_app_update_config', {
+                          enableRegexBeautify: !enableRegexBeautify,
+                        })
+                      }
+                      title="切换全局、预设和角色卡的正则美化（已持久化）"
+                    >
+                      {companionMode ? (enableRegexBeautify ? '正则：开' : '正则：关') : (enableRegexBeautify ? '开启' : '关闭')}
+                    </button>
+                  </div>
+                </ReaderMenu>
               </div>
+              {!mobileCompanionMode && <div className="composer-status" title={statusMsg}>{statusMsg}</div>}
             </div>
-
-            {!mobileCompanionMode && (
-              <div className="muted" style={{ fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {statusMsg}
-              </div>
-            )}
           </div>
         </>
       )}
@@ -6018,9 +7531,9 @@ export function AppView() {
                 cards={data.cards}
                 avatarRefresh={cardAvatarRefresh}
                 activeId={data.config.activeCardId}
-                activateDisabled={regexBusy || Boolean(pendingSend)}
-                deleteDisabled={regexBusy}
-                replaceDisabled={regexBusy || Boolean(pendingSend)}
+                activateDisabled={regexBusy || Boolean(pendingSend) || updateFlowLocked}
+                deleteDisabled={regexBusy || Boolean(pendingSend) || updateFlowLocked}
+                replaceDisabled={regexBusy || Boolean(pendingSend) || updateFlowLocked}
                 loadAvatars={loadCardAvatars}
                 requestFavorites={requestCardFavorites}
                 onSelect={(id) => void callTool('story_app_update_config', { activeCardId: id })}
@@ -6652,6 +8165,10 @@ export function AppView() {
                     setStatusMsg('当前正在落笔生成正文，请等本轮完成后再手动触发后台分析');
                     return;
                   }
+                  if (updateFlowLocked) {
+                    setStatusMsg('插件更新进行中，请等更新完成后再手动触发后台分析');
+                    return;
+                  }
                   const app = appRef.current;
                   if (!app) return;
                   const res = await callAppTool(
@@ -6812,6 +8329,11 @@ export function AppView() {
                 </div>
 
                 {memorySubTab !== 'window' ? (
+                  <div
+                    style={
+                      updateFlowLocked ? { pointerEvents: 'none', opacity: 0.55 } : undefined
+                    }
+                  >
                   <TableDatabaseSettings
                     mode={memorySubTab}
                     status={data.tableDbStatus}
@@ -6819,6 +8341,10 @@ export function AppView() {
                     onRunFill={async (targetSheetKeys) => {
                       if (pendingSend) {
                         setStatusMsg('当前正在落笔生成正文，请等本轮完成后再手动触发填表');
+                        return;
+                      }
+                      if (updateFlowLocked) {
+                        setStatusMsg('插件更新进行中，请等更新完成后再手动触发填表');
                         return;
                       }
                       const app = appRef.current;
@@ -6905,6 +8431,7 @@ export function AppView() {
                     afterOverview={memorySubTab === 'table_db' ? analyzerSettingsNode : undefined}
                     executorSection={memorySubTab === 'table_db' ? executorSettingsNode : undefined}
                   />
+                  </div>
                 ) : (
               <>
                 <div className="card-box">
@@ -7217,6 +8744,14 @@ export function AppView() {
                   >
                     🔌 外部连接{data.config.imBridge?.enabled ? ' ●' : ''}
                   </button>
+                  {!companionMode && (
+                    <button
+                      className={`btn btn-xs ${stateSubTab === 'about' ? 'btn-primary' : ''}`}
+                      onClick={() => setStateSubTab('about')}
+                    >
+                      🔄 关于与更新
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -7604,8 +9139,51 @@ export function AppView() {
                 </>
               )}
 
+              {stateSubTab === 'about' && (
+                <UpdateAboutCard
+                  uiVersion={UI_VERSION}
+                  versionInfo={data.versionInfo}
+                  updateInfo={data.updateInfo}
+                  channel={updateChannel}
+                  autoCheckUpdates={data.config.autoCheckUpdates !== false}
+                  checking={updateChecking}
+                  statusText={updateStatusText}
+                  install={updateInstall}
+                  pendingSend={Boolean(pendingSend)}
+                  submitting={updateSubmitting}
+                  companionMode={companionMode}
+                  onChannelChange={(nextChannel) => {
+                    void (async () => {
+                      const ok = await callTool('story_app_update_config', {
+                        updateChannel: nextChannel,
+                      });
+                      if (ok !== undefined) void refreshUpdateInfo(false);
+                    })();
+                  }}
+                  onAutoCheckChange={(enabled) => {
+                    void callTool('story_app_update_config', { autoCheckUpdates: enabled });
+                  }}
+                  onCheckNow={() => {
+                    void refreshUpdateInfo(true);
+                  }}
+                  onUpdate={() => {
+                    void startUpdateConfirm();
+                  }}
+                  onInstallReady={() => {
+                    void installDownloadedUpdate();
+                  }}
+                  onDismiss={() => {
+                    void dismissUpdateVersion();
+                  }}
+                  onRefreshActivity={() => {
+                    void refreshUpdateActivity();
+                  }}
+                />
+              )}
+
               {stateSubTab === 'appearance' && (
                 <>
+              {fullscreenSettings}
               <div className="card-box">
                 <div className="row">
                   <strong>外观与页面尺寸</strong>
@@ -7616,6 +9194,7 @@ export function AppView() {
                       setDraftFontSize(null);
                       setDraftLineHeight(null);
                       callTool('story_app_update_config', {
+                        uiTheme: 'classic',
                         uiScale: 100,
                         proseFontSize: 14,
                         proseLineHeight: 1.7,
@@ -7625,6 +9204,23 @@ export function AppView() {
                   >
                     恢复默认
                   </button>
+                </div>
+                <div className="theme-picker" role="group" aria-label="界面皮肤">
+                  {([['classic', '原版'], ['day', '米白日间'], ['agy', 'AGY 伪装']] as const).map(([id, name]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      className="btn"
+                      data-swatch={id}
+                      aria-pressed={uiTheme === id}
+                      disabled={updateFlowLocked}
+                      onClick={() => {
+                        if (uiTheme !== id) void callTool('story_app_update_config', { uiTheme: id });
+                      }}
+                    >
+                      {name}
+                    </button>
+                  ))}
                 </div>
                 <div className="row">
                   <span className="muted">页面整体缩放：{uiScale}%</span>
@@ -7702,23 +9298,27 @@ export function AppView() {
                   />
                 </div>
                 <div className="row">
-                  <span className="muted">阅读版心宽度</span>
+                  <label htmlFor="reading-width" className="muted">阅读版心宽度</label>
                   <select
+                    id="reading-width"
                     className="input"
                     style={{ width: 150 }}
-                    value={maxReadingWidth}
+                    value={readingWidth}
                     onChange={(e) =>
                       callTool('story_app_update_config', {
-                        maxReadingWidth: Number(e.target.value),
+                        maxReadingWidth: e.target.value,
                       })
                     }
                   >
-                    <option value={0}>自适应全宽</option>
-                    <option value={720}>书卷窄版 (720px)</option>
-                    <option value={860}>书卷标准 (860px)</option>
-                    <option value={1000}>书卷宽版 (1000px)</option>
+                    {typeof maxReadingWidth === 'number' && (
+                      <option value={readingWidth} disabled>原设置（{readingWidth}）</option>
+                    )}
+                    {READING_WIDTH_PERCENTAGES.map(width => (
+                      <option key={width} value={width}>{width}</option>
+                    ))}
                   </select>
                 </div>
+                <div className="muted reading-width-note">窄侧栏自动用满宽度，展开后按所选比例显示。</div>
               </div>
 
               <div className="card-box">
@@ -7846,10 +9446,10 @@ export function AppView() {
                     <strong>多周目存档管理（{activeCard.name}）</strong>
                     <button
                       className="btn btn-xs btn-primary"
-                      disabled={Boolean(pendingSend)}
+                      disabled={Boolean(pendingSend) || updateFlowLocked}
                       onClick={async () => {
-                        await callTool('story_app_new_chat_slot', {});
-                        setStatusMsg('已开启新周目（旧周目记录完好保留）');
+                        const ok = await callTool('story_app_new_chat_slot', {});
+                        if (ok) setStatusMsg('已开启新周目（旧周目记录完好保留）');
                       }}
                     >
                       + 开启新周目
@@ -7867,7 +9467,7 @@ export function AppView() {
                           {!isCurrent && (
                             <button
                               className="btn btn-xs"
-                              disabled={Boolean(pendingSend)}
+                              disabled={Boolean(pendingSend) || updateFlowLocked}
                               onClick={() =>
                                 callTool('story_app_switch_chat_slot', { slotId: slot.slotId })
                               }
@@ -7878,6 +9478,7 @@ export function AppView() {
                           {slot.slotId !== 'default' && (
                             <button
                               className="btn btn-xs btn-danger"
+                              disabled={Boolean(pendingSend) || updateFlowLocked}
                               onClick={() =>
                                 callTool('story_app_delete_chat_slot', { slotId: slot.slotId })
                               }

@@ -465,7 +465,7 @@ describe('Synthetic MVU + EJS + Extension Card Integration', () => {
       statData: {},
     });
     expect(helperHtml).toContain("type: 'tavern:alert'");
-    expect(helperHtml).toContain('window.parent.requestAnimationFrame.bind(window.parent)');
+    expect(helperHtml).toContain('originalParent.requestAnimationFrame.bind(originalParent)');
     expect(helperHtml).toContain('installSafeStorageFallback');
   });
 

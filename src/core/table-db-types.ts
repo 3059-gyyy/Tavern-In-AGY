@@ -91,6 +91,11 @@ export interface TableFloorSnapshot {
   lastProcessedOrdinalBySheet: Record<string, number>;
 }
 
+/** Only the live data varies between replies. Keep templates and history shared. */
+export type TableReplySnapshot = Pick<TableFloorSnapshot, 'sheets' | 'lastProcessedOrdinalBySheet'> & {
+  lockedRowsBySheet: Record<string, string[]>;
+};
+
 export interface TableDbRunLogEntry {
   at: number;
   kind: 'table_db' | 'plot_plan';
