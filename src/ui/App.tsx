@@ -5780,18 +5780,32 @@ export function AppView() {
     if (!panelScope) return;
     const host = compatMesTextRef.current;
     if (!host) return;
-    const checkExternalUi = () =>
-      Array.from(host.childNodes).some((node) => {
+    const chatRoot = host.closest('#chat') ?? host;
+    const hasExternalInMesText = (el: Element) =>
+      Array.from(el.childNodes).some((node) => {
         if (node.nodeType === 1) return (node as Element).getAttribute('data-tavern-probe-img') !== '1';
         if (node.nodeType === 3) return Boolean(node.textContent && node.textContent.trim().length > 0);
         return false;
       });
+    const checkExternalUi = () => {
+      if (hasExternalInMesText(host)) return true;
+      for (const mesBlock of Array.from(chatRoot.querySelectorAll('.mes_block'))) {
+        for (const child of Array.from(mesBlock.children)) {
+          if (child.classList.contains('mes_text')) {
+            if (child !== host && hasExternalInMesText(child)) return true;
+          } else {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
     setCompatMesTextHasExternalUi(checkExternalUi());
     if (typeof MutationObserver === 'undefined') return;
     const observer = new MutationObserver(() => {
       setCompatMesTextHasExternalUi(checkExternalUi());
     });
-    observer.observe(host, { childList: true, characterData: true, subtree: true });
+    observer.observe(chatRoot, { childList: true, characterData: true, subtree: true });
     return () => observer.disconnect();
   }, [panelScope]);
 
@@ -6842,7 +6856,16 @@ export function AppView() {
                 )}
 
                 <div className="st-opening-body">
-                  {panelScope && (
+                  {panelScope && (() => {
+                    let latestAssistantMesId = 0;
+                    for (let i = storedChat.length - 1; i >= 0; i--) {
+                      const row = storedChat[i];
+                      if (row && !row.is_user && !row.is_system) {
+                        latestAssistantMesId = i;
+                        break;
+                      }
+                    }
+                    return (
                     <div key={panelScope} id="chat" className="st-compat-chat-host">
                       <div
                         className="mes"
@@ -6852,8 +6875,25 @@ export function AppView() {
                           <div ref={compatMesTextRef} className="mes_text" />
                         </div>
                       </div>
+                      {latestAssistantMesId > 0 && (
+                        <div
+                          key={`compat-latest-mes-${latestAssistantMesId}`}
+                          className="mes"
+                          {...{
+                            mesid: String(latestAssistantMesId),
+                            is_user: 'false',
+                            is_system: 'false',
+                            ch_name: activeCard?.name ?? '',
+                          }}
+                        >
+                          <div className="mes_block">
+                            <div className="mes_text" />
+                          </div>
+                        </div>
+                      )}
                     </div>
-                  )}
+                    );
+                  })()}
 
                   {showOpeningChrome && activeCard && (
                     editingOpening ? (
