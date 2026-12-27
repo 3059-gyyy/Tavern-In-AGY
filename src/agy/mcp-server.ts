@@ -56,7 +56,7 @@ import type {
   TavernHelperScript,
 } from '../core/types.js';
 
-export const RUNTIME_VERSION = '0.14.5';
+export const RUNTIME_VERSION = '0.15.0-rc.1';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);

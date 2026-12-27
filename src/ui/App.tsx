@@ -640,7 +640,7 @@ interface InstallUpdateResponse {
   updateInfo?: UpdateSnapshot;
 }
 
-const UI_VERSION = '0.14.5';
+const UI_VERSION = '0.15.0-rc.1';
 
 export const UPLOAD_CHUNK_SIZE = 64 * 1024;
 export const UPLOAD_CHUNK_CONCURRENCY = 4;
