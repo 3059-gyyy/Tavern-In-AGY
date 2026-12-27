@@ -452,7 +452,7 @@ export function handleSessionStart(
     (config.writerCommitMode ?? 'plain_text_stop_hook') === 'plain_text_stop_hook' &&
     Boolean(session.isWriterSubagent);
   const handoff = plainTextStopMode
-    ? '[Plain-Text Stop-Hook Delivery Mode Active] Override any default instruction to call `story_commit_turn`. Do NOT call `story_commit_turn` or any other tool in this turn. Keep internal thinking brief (key outline only) and output the complete story turn—including all preset/card tags, `<update>`, `<StatusPlaceHolderImpl/>`, `<memory_summary>`, and prose—directly as normal plain-text assistant output. A local Stop hook will automatically commit your reply to the side-pane and prompt you for a 1-line receipt.'
+    ? '[Plain-Text Stop-Hook Delivery Mode Active] Override any default instruction to call `story_commit_turn`. Do NOT call `story_commit_turn` or any other tool in this turn. Keep internal thinking brief (key outline only) and output the complete story turn—including all preset/card tags, `<update>`, `<StatusPlaceHolderImpl/>`, any preset-defined summary tags, and prose—directly as normal plain-text assistant output. A local Stop hook will automatically commit your reply to the side-pane and prompt you for a 1-line receipt.'
     : turnId
       ? hostBoundWriter
         ? `The host normally attaches this turn ID. Omit it on the first tool call. Only if the hook was unavailable and this exact turn is still active, use its fixed fallback: ${turnId}. Do not retry a stale reply.`
