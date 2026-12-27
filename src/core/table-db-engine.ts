@@ -1015,20 +1015,28 @@ export function applyTableEditCommands(
   return { appliedCount, blockedByLockCount, warnings };
 }
 
-export function captureTableFloorSnapshot(
-  state: StoryTableDatabaseState,
-  ordinal: number,
-): void {
-  if (!Number.isFinite(ordinal) || ordinal <= 0) return;
+export function snapshotTableData(state: StoryTableDatabaseState) {
   const sheetsCopy: Record<string, string[][]> = {};
   for (const [uid, sheet] of Object.entries(state.sheets)) {
     sheetsCopy[uid] = cloneSheetContent(sheet.content);
   }
+  return {
+    sheets: sheetsCopy,
+    lastProcessedOrdinalBySheet: { ...state.lastProcessedOrdinalBySheet },
+  };
+}
+
+export function captureTableFloorSnapshot(
+  state: StoryTableDatabaseState,
+  ordinal: number,
+  data = snapshotTableData(state),
+): void {
+  if (!Number.isFinite(ordinal) || ordinal <= 0) return;
   const snap: TableFloorSnapshot = {
     ordinal,
     capturedAt: new Date().toISOString(),
-    sheets: sheetsCopy,
-    lastProcessedOrdinalBySheet: { ...state.lastProcessedOrdinalBySheet },
+    sheets: data.sheets,
+    lastProcessedOrdinalBySheet: data.lastProcessedOrdinalBySheet,
   };
   state.floorSnapshots[ordinal] = snap;
 

@@ -1,3 +1,5 @@
+@import './themes.css';
+
 :root {
   --ink-bg: #191714;
   --ink-surface: #211e1a;
@@ -157,7 +159,7 @@ body {
 
 .user-bubble {
   padding: 8px 12px;
-  background: rgba(184, 163, 131, 0.08);
+  background: var(--ink-player-bg, rgba(184, 163, 131, 0.08));
   border: 1px solid var(--ink-border);
   border-left: 2px solid var(--ink-accent);
   border-radius: 2px;
@@ -477,7 +479,7 @@ body {
 }
 
 .card-box {
-  background: rgba(33, 30, 26, 0.9);
+  background: var(--bg-card, rgba(33, 30, 26, 0.9));
   border: 1px solid var(--ink-border);
   border-radius: 3px;
   padding: 10px;
@@ -517,17 +519,17 @@ body {
 }
 
 .btn-primary:hover {
-  background: #7c7161;
+  background: var(--ink-primary-hover, #7c7161);
 }
 
 .btn-danger {
-  color: #c87a73;
+  color: var(--ink-danger-text, #c87a73);
   border-color: rgba(168, 85, 78, 0.4);
 }
 
 .btn-danger:hover {
-  border-color: #c87a73;
-  color: #e6a39c;
+  border-color: var(--ink-danger-text, #c87a73);
+  color: var(--ink-danger-hover, #e6a39c);
 }
 
 .input,
@@ -607,6 +609,289 @@ body {
 
 .composer-toolbar .composer-tool-select:hover:not(:disabled) {
   border-color: var(--ink-accent);
+}
+
+/* The Companion tray keeps its existing flat controls. */
+.is-companion-web .reader-field {
+  display: contents;
+}
+
+.reader-menu-trigger,
+.desktop-composer .composer-toolbar .composer-replay {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 0;
+  height: 31px;
+  padding: 0 5px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  font: 13px/1.4 var(--font-serif);
+  color: var(--ink-text);
+  cursor: pointer;
+}
+
+.reader-menu-trigger > span,
+.composer-status {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.reader-menu-trigger svg,
+.composer-replay svg {
+  flex: none;
+  color: var(--ink-accent);
+}
+
+.story-paper > .row:has(.reader-menu-trigger) {
+  flex-wrap: wrap;
+  row-gap: 2px;
+  overflow-wrap: anywhere;
+}
+
+.floor-actions:has(.reader-menu-trigger) {
+  gap: 3px;
+  opacity: 1;
+  margin-left: auto;
+  margin-right: -6px;
+}
+
+.floor-actions:has(.reader-menu-trigger) .pencil-btn,
+.floor-actions .reader-menu-trigger {
+  width: 30px;
+  height: 26px;
+  color: var(--ink-quote-text);
+}
+
+.floor-actions .reader-menu-trigger svg {
+  color: inherit;
+}
+
+/* Native auto popovers sit above the scrolling transcript and dismiss on Escape or outside click. */
+.reader-menu {
+  width: min(284px, calc(100% - 24px));
+  max-height: 85vh;
+  padding: 6px 11px;
+  background: var(--ink-surface);
+  color: var(--ink-text-bright);
+  border: 1px solid var(--ink-border-strong);
+  border-radius: 6px;
+  box-shadow: 0 8px 26px var(--ink-menu-shadow, #0006);
+  font: 13px/1.45 var(--font-serif);
+}
+
+.reader-menu-floor {
+  width: 132px;
+  padding: 4px;
+}
+
+@supports (position-area: top) {
+  .reader-menu {
+    inset: auto;
+    position-area: top;
+    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+    margin: 5px 0;
+    justify-self: anchor-center;
+  }
+
+  .reader-menu-save {
+    position-area: top span-right;
+    justify-self: start;
+  }
+
+  .reader-menu-floor {
+    position-area: bottom span-left;
+    justify-self: end;
+  }
+}
+
+.reader-menu .reader-field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 42px;
+  gap: 9px;
+  padding: 4px;
+  border-bottom: 1px solid var(--ink-border);
+}
+
+.reader-menu .reader-field:last-child {
+  border-bottom: 0;
+}
+
+.composer-toolbar .reader-field .composer-tool-select {
+  width: 52%;
+  min-width: 0;
+  height: 28px;
+  border-color: var(--ink-border-strong);
+  font-size: 12.5px;
+}
+
+.reader-menu .btn,
+.composer-toolbar .reader-menu .composer-tool-btn {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  width: 100%;
+  height: 35px;
+  padding: 0 4px;
+  font-size: 13px;
+  background: none;
+  border: 0;
+  border-radius: 4px;
+}
+
+.reader-menu-floor .btn {
+  padding-inline: 13px;
+}
+
+.reader-menu .btn:disabled {
+  opacity: .5;
+  cursor: default;
+}
+
+.reader-menu .btn:hover:not(:disabled),
+.reader-menu-trigger:hover,
+.reader-menu-trigger:has(+ :popover-open),
+.desktop-composer .composer-toolbar .composer-replay:hover:not(:disabled) {
+  background: var(--ink-surface-2);
+  color: var(--ink-text-bright);
+}
+
+.reader-menu .btn-danger:hover:not(:disabled) {
+  color: var(--ink-danger-hover, #e6a39c);
+  background: rgba(168, 85, 78, .12);
+}
+
+.composer-toolbar .reader-field .composer-tool-btn {
+  width: auto;
+  height: 30px;
+  gap: 8px;
+  color: var(--ink-quote-text);
+}
+
+.reader-menu [aria-pressed]::after {
+  content: '';
+  width: 23px;
+  height: 13px;
+  border-radius: 8px;
+  background: radial-gradient(circle at 7px, var(--ink-bg) 4px, transparent 5px), var(--ink-toggle-track, var(--ink-quote-bar));
+}
+
+.reader-menu [aria-pressed="true"]::after {
+  background: radial-gradient(circle at 16px, var(--ink-bg) 4px, transparent 5px), var(--ink-accent);
+}
+
+.desktop-composer {
+  container-type: inline-size;
+  padding: 9px 1px 0;
+  gap: 4px;
+  width: 100%;
+  max-width: var(--reading-max-width);
+  margin-inline: auto;
+}
+
+.desktop-composer .composer-row {
+  padding: 7px 8px 7px 12px;
+  gap: 8px;
+  border: 1px solid var(--ink-border-strong);
+  background: var(--ink-header);
+  border-radius: 6px;
+}
+
+.desktop-composer .composer-row:focus-within {
+  border-color: var(--ink-accent);
+}
+
+.desktop-composer .composer-input {
+  field-sizing: content;
+  min-width: 0;
+  min-height: 35px;
+  padding: 6px 0;
+  line-height: 22px;
+  background: transparent;
+  border: 0;
+}
+
+.desktop-composer .composer-input::placeholder {
+  color: var(--ink-quote-text);
+}
+
+.desktop-composer .composer-send {
+  height: 34px;
+  padding-inline: 14px;
+  border-radius: 4px;
+  font-size: 12.5px;
+  background: var(--ink-accent);
+  color: var(--ink-header);
+}
+
+.desktop-composer .composer-send:disabled,
+.desktop-composer .composer-input:placeholder-shown + .composer-send {
+  background: var(--ink-surface-2);
+  border-color: var(--ink-toggle-on);
+  color: var(--ink-text);
+}
+
+.desktop-composer .composer-toolbar {
+  display: grid;
+  grid-template-columns: minmax(0, max-content) max-content max-content;
+  row-gap: 4px;
+}
+
+.desktop-composer .composer-toolbar-group {
+  display: contents;
+}
+
+.desktop-composer .composer-replay {
+  grid-column: 3;
+  grid-row: 1;
+}
+
+.composer-status {
+  grid-column: 1 / -1;
+  font-size: 11.5px;
+  line-height: 18px;
+  color: var(--ink-quote-text);
+  padding-inline: 5px;
+}
+
+@container (max-width: 355px) {
+  .composer-toolbar .reader-menu-trigger,
+  .desktop-composer .composer-toolbar .composer-replay {
+    gap: 4px;
+    padding-inline: 2px;
+    font-size: 12px;
+  }
+
+  .writer-model { display: none; }
+}
+
+@container (max-width: 302px) {
+  .composer-toolbar .reader-menu-trigger > svg:first-child,
+  .composer-replay svg { display: none; }
+}
+
+.reading-width-note { display: none; }
+
+@container (width < 640px) {
+  .chat-stream, .desktop-composer { --reading-max-width: 100%; }
+  .reading-width-note { display: block; }
+}
+
+@container (min-width: 640px) {
+  .desktop-composer .composer-toolbar {
+    grid-template-columns: fit-content(200px) max-content auto minmax(0, 1fr);
+    column-gap: 22px;
+  }
+
+  .composer-status {
+    grid-column: 4;
+    text-align: right;
+  }
 }
 
 .avatar {
@@ -1128,7 +1413,7 @@ body {
     to bottom,
     transparent,
     transparent 27px,
-    rgba(235, 224, 204, 0.035) 28px
+    var(--ink-paper-line, rgba(235, 224, 204, 0.035)) 28px
   );
   border: 1px solid var(--ink-border);
   border-radius: 2px;
@@ -1153,7 +1438,7 @@ body {
 .story-prose p:last-child {
   margin-bottom: 0;
 }
-.story-prose q { quotes: none; color: #99c69b; }
+.story-prose q { quotes: none; color: var(--ink-dialogue, #99c69b); }
 
 .story-quote {
   margin: 0.7em 0;

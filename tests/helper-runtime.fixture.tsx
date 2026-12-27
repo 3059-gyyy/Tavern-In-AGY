@@ -54,16 +54,33 @@ async function run() {
   const input = document.querySelector<HTMLTextAreaElement>('#send_textarea')!;
   const button = document.querySelector<HTMLButtonElement>('#send_but')!;
   const dialog = () => document.querySelector<HTMLDialogElement>('dialog[open]');
-  await helper.triggerSlash('/setinput draft');
-  await until(() => input.value === 'draft', 'host did not receive /setinput');
+  const editInput = (text: string) => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, text);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  await helper.triggerSlash('/setinput {{user}} draft');
+  await until(() => input.value === 'User draft', 'host did not receive expanded /setinput');
   check(!sends.length, 'draft was sent');
 
-  for (const reason of ['busy', 'early rejection']) {
-    await helper.createChatMessages([{ role: 'user', message: 'A || B' }]);
+  editInput('');
+  check(await helper.triggerSlash('/trigger') === undefined, 'cleared draft accepted');
+  await until(() => dialog()?.innerText.includes('未收到待发送的文本'), 'empty draft warning missing');
+  check(!sends.length && !input.value, 'cleared draft was resurrected');
+  dialog()!.close();
+  await until(() => !dialog(), 'empty draft warning still open');
+
+  for (const [reason, expected] of [['busy', '玩家修改 || B'], ['early rejection', 'A || B']]) {
+    if (reason === 'busy') {
+      await helper.triggerSlash('/setinput old');
+      await until(() => input.value === 'old', 'missing initial draft');
+      editInput(expected);
+    } else {
+      await helper.createChatMessages([{ role: 'user', message: expected }]);
+    }
     const result = await helper.triggerSlash('/trigger');
     check(result === undefined, 'false success on ' + reason);
     await until(() => dialog()?.innerText.includes(reason) && !button.disabled, 'missing failure: ' + reason);
-    check(input.value === 'A || B', 'lost rejected input');
+    check(sends.at(-1) === expected && input.value === expected, 'sent or restored the wrong draft');
     const notice = dialog()!;
     notice.close();
     await until(() => !notice.isConnected, 'dialog still mounted');
@@ -77,7 +94,7 @@ async function run() {
   client.onRemoteEvent?.({ type: 'send_failed', id: 'queued', error: 'late rejection' });
   await until(() => dialog()?.innerText.includes('late rejection') && !button.disabled, 'relay failure hidden');
   check(input.value === 'next', 'lost queued input');
-  check(JSON.stringify(sends) === JSON.stringify(['A || B', 'A || B', 'next']), 'unexpected sends: ' + sends);
+  check(JSON.stringify(sends) === JSON.stringify(['玩家修改 || B', 'A || B', 'next']), 'unexpected sends: ' + sends);
 }
 
 const report = (message: string) => fetch('/result', { method: 'POST', body: message });

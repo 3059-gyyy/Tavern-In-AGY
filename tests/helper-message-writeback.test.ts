@@ -263,7 +263,7 @@ describe('/trigger plumbing', () => {
     expect(slashCmds(posted)).toContain('/send 公布赏金');
   });
 
-  it('keeps literal delimiters and reports an empty second helper trigger', async () => {
+  it('delegates a standalone trigger to the host without forwarding a stale copy of the draft', async () => {
     const { TH, posted, reply } = await runShim({ chat: CHAT, helperRuntime: true });
     const text = '向左 || 向右';
     const created = TH.createChatMessages([{ role: 'user', message: text }]);
@@ -272,12 +272,16 @@ describe('/trigger plumbing', () => {
     await created;
     const sent = TH.triggerSlash('/trigger');
     const slash = posted.find(msg => msg.type === 'tavern:slash');
-    expect(slash?.triggerText).toBe(text);
+    expect(slash?.triggerComposer).toBe(true);
+    expect(slash?.triggerText).toBeUndefined();
+    expect(slash?.cmd).toBe('/trigger');
     reply({ type: 'tavern:slashResult', widgetId: slash?.widgetId, requestId: slash?.requestId, ok: true });
     expect(await sent).toBe('');
-    expect(await TH.triggerSlash('/trigger')).toBeUndefined();
-    expect(slashCmds(posted)).toHaveLength(1);
-    expect(posted.some(msg => msg.type === 'tavern:alert')).toBe(true);
+    const empty = TH.triggerSlash('/trigger');
+    const second = posted.filter(msg => msg.type === 'tavern:slash').at(-1)!;
+    reply({ type: 'tavern:slashResult', widgetId: second.widgetId, requestId: second.requestId, ok: false });
+    expect(await empty).toBeUndefined();
+    expect(slashCmds(posted)).toEqual(['/trigger', '/trigger']);
   });
 
   it('does not report success when the companion rejects a helper submission', async () => {

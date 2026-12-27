@@ -4,7 +4,9 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { resolveImBridgeConfig } from '../src/core/types.js';
+import { resolveImBridgeConfig, resolveTableDatabaseConfig } from '../src/core/types.js';
+import { captureTableFloorSnapshot } from '../src/core/table-db-engine.js';
+import { loadActiveTableDbLorebook, loadOrCreateStoryTableDb } from '../src/agy/table-db-runner.js';
 import { TavernStorage } from '../src/core/storage.js';
 import { StoryLogStore } from '../src/core/story-log.js';
 import { handlePreInvocation } from '../src/agy/hook-pre-invocation.js';
@@ -62,6 +64,21 @@ describe('turn and save integrity across the host hooks', () => {
     fs.rmSync(dataDir, {recursive: true, force: true});
   });
 
+  it('keeps the selected UI theme across bootstrap and independent reading changes', async () => {
+    expect((await call('story_app_bootstrap')).config.uiTheme).toBe('classic');
+    storage.saveConfig({maxReadingWidth: 860});
+    expect((await call('story_app_update_config', { uiTheme: 'day' })).config.maxReadingWidth).toBe(860);
+    for (const uiTheme of ['day', 'agy', 'classic']) {
+      expect((await call('story_app_update_config', { uiTheme })).config.uiTheme).toBe(uiTheme);
+      await call('story_app_update_config', { proseFontSize: 16 });
+      expect((await call('story_app_bootstrap')).config).toMatchObject({ uiTheme, proseFontSize: 16 });
+    }
+    for (const maxReadingWidth of ['60%', '70%', '80%', '90%', '100%']) {
+      await call('story_app_update_config', { maxReadingWidth });
+      expect((await call('story_app_bootstrap')).config.maxReadingWidth).toBe(maxReadingWidth);
+    }
+  });
+
   it('cycles saved replies with their snapshots and requests generation only past the last one', async () => {
     const first = log.appendTurn('hero', { userMessage: 'look', narrative: 'one', statData: { n: 1 } });
     const swipe = (turnId: string, direction: string) =>
@@ -94,6 +111,73 @@ describe('turn and save integrity across the host hooks', () => {
     const afterEditLeft = await swipe(second.turnId, 'left');
     expect(afterEditLeft.swipe).toEqual({ changed: true, index: 0, count: 2 });
     expect(afterEditLeft.storyTurns[0].turnId).toBe(first.turnId);
+  });
+
+  it('restores live table edits, locks and prompt memory when canceling or switching replies', async () => {
+    storage.saveConfig({ tableDatabase: resolveTableDatabaseConfig({ enabled: true }) });
+    const read = () => loadOrCreateStoryTableDb(storage, 'hero', 'hero');
+    const uid = read().sheetOrder[0];
+    const remember = (place: string, ordinal: number) => {
+      const db = read();
+      db.sheets[uid].content = [db.sheets[uid].content[0], ['1', place, place, place]];
+      db.lastProcessedOrdinalBySheet[uid] = ordinal;
+      captureTableFloorSnapshot(db, ordinal);
+      storage.saveStoryTableDatabase('hero', db);
+    };
+    const swipe = (turnId: string | null, direction: string, restoreId?: string) =>
+      call('story_app_swipe_reply', { cardId: 'hero', chatSlot: 'default', turnId, direction, restoreId });
+    const a = log.appendTurn('hero', { userMessage: 'go', narrative: 'A', statData: { n: 1 } });
+    remember('original', 2); // opening + first reply
+    const edited = read();
+    edited.sheets[uid].content[1][1] = 'Library-A';
+    edited.lockedRowsBySheet[uid] = ['1'];
+    storage.saveStoryTableDatabase('hero', edited);
+    await swipe(a.turnId, 'right');
+    expect(read().sheets[uid].content).toHaveLength(1);
+    expect(read().lockedRowsBySheet[uid]).not.toContain('1');
+    await swipe(null, 'restore', a.turnId);
+    expect(read().sheets[uid].content[1][1]).toBe('Library-A');
+    expect(read().lastProcessedOrdinalBySheet[uid]).toBe(2);
+    expect(read().lockedRowsBySheet[uid]).toEqual(['1']);
+
+    await swipe(a.turnId, 'right');
+    const b = log.appendTurn('hero', { userMessage: 'go', narrative: 'B', statData: { n: 2 } });
+    remember('Cafe-B', 2);
+    const left = await swipe(b.turnId, 'left');
+    expect(left.statData.n).toBe(1);
+    expect(left.swipe).toEqual({ changed: true, index: 0, count: 2 });
+    const lore = JSON.stringify(loadActiveTableDbLorebook(storage, 'hero'));
+    expect(lore).toContain('Library-A');
+    expect(lore).not.toContain('Cafe-B');
+    expect(read().floorSnapshots[2].sheets[uid][1][1]).toBe('Library-A');
+    await swipe(a.turnId, 'right');
+    expect(read().sheets[uid].content[1][1]).toBe('Cafe-B');
+    expect(read().lockedRowsBySheet[uid]).not.toContain('1');
+    const next = log.appendTurn('hero', { userMessage: 'continue', narrative: 'next' });
+    remember('Next', 3);
+    await call('story_app_rollback_turn', { turnId: next.turnId, inclusive: false });
+    expect(read().sheets[uid].content[1][1]).toBe('Cafe-B');
+  });
+
+  it('uses only shared parent memory for older replies saved without tables', async () => {
+    const a = log.appendTurn('hero', { userMessage: 'go', narrative: 'A' });
+    await call('story_app_swipe_reply', { cardId: 'hero', chatSlot: 'default', turnId: a.turnId, direction: 'right' });
+    const b = log.appendTurn('hero', { userMessage: 'go', narrative: 'B' });
+    storage.saveConfig({ tableDatabase: resolveTableDatabaseConfig({ enabled: true }) });
+    const db = loadOrCreateStoryTableDb(storage, 'hero', 'hero');
+    const uid = db.sheetOrder[0];
+    db.sheets[uid].content.push(['1', 'Opening']);
+    db.lastProcessedOrdinalBySheet[uid] = 1;
+    captureTableFloorSnapshot(db, 1);
+    db.sheets[uid].content.push(['2', 'B']);
+    db.lastProcessedOrdinalBySheet[uid] = 2;
+    captureTableFloorSnapshot(db, 2);
+    storage.saveStoryTableDatabase('hero', db);
+    await call('story_app_swipe_reply', { cardId: 'hero', chatSlot: 'default', turnId: b.turnId, direction: 'left' });
+    const restored = storage.getStoryTableDatabase('hero')!;
+    expect(restored.sheets[uid].content.slice(1)).toEqual([['1', 'Opening']]);
+    expect(restored.lastProcessedOrdinalBySheet[uid]).toBe(1);
+    expect(restored.floorSnapshots[2]).toBeUndefined();
   });
 
   it('rejects stale and busy reply swipes without removing a floor', async () => {

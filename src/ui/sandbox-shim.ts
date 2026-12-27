@@ -3059,6 +3059,8 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     let lastResult = '';
     const forwarded = [];
     let hasSendCommand = false;
+    let inlineInput;
+    let triggerComposer = false;
     let triggerText;
     for (let i = 0; i < segments.length; i++){
       const seg = segments[i];
@@ -3255,7 +3257,10 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         continue;
       }
       const setInputMatch = part.match(/^\\/setinput\\s+([\\s\\S]+)$/i);
-      if (setInputMatch) STAGED_INPUT = substitudeMacros(setInputMatch[1].trim());
+      if (setInputMatch) {
+        inlineInput = substitudeMacros(setInputMatch[1].trim());
+        STAGED_INPUT = inlineInput;
+      }
       if (/^\\/(?:send|sendas)\\b/i.test(part)) {
         hasSendCommand = true;
       } else if (/^\\/trigger\\b/i.test(part) && hasSendCommand) {
@@ -3265,8 +3270,19 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         // SillyTavern's /trigger sends whatever is currently in the composer. Card scripts almost
         // always reach here right after createChatMessages(), /setinput, or #send_textarea.value = ...
         if (pendingHelperSend) return undefined;
-        let staged = String(STAGED_INPUT || '');
-        if (!staged.trim()) {
+        const waitForReply = /\\bawait\\s*=\\s*true\\b/i.test(part);
+        if (waitForReply) console.warn('[TavernSlash] /trigger await=true 暂无法等待生成结束，已按非等待方式发送。');
+        // An independent helper trigger must use the live host draft, even if the
+        // user cleared it. Only an inline /setinput has not reached the host yet.
+        if (${Boolean(opts.helperRuntime)} && inlineInput === undefined) {
+          triggerComposer = true;
+          forwarded.push('/trigger');
+          clearVirtualComposerInput();
+          hasSendCommand = true;
+          continue;
+        }
+        let staged = String(inlineInput ?? STAGED_INPUT ?? '');
+        if (!staged.trim() && inlineInput === undefined) {
           try {
             const hostInput =
               originalParent &&
@@ -3275,7 +3291,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
               typeof originalParent.document.getElementById === 'function'
                 ? originalParent.document.getElementById('send_textarea')
                 : null;
-            if (hostInput && typeof hostInput.value === 'string' && hostInput.value.trim()) {
+            if (hostInput && typeof hostInput.value === 'string') {
               staged = hostInput.value;
             }
           } catch {}
@@ -3288,8 +3304,6 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
           console.warn('[TavernSlash] /trigger 需要先用 createChatMessages 或 /setinput 提供输入文本。');
           continue;
         }
-        const waitForReply = /\\bawait\\s*=\\s*true\\b/i.test(part);
-        if (waitForReply) console.warn('[TavernSlash] /trigger await=true 暂无法等待生成结束，已按非等待方式发送。');
         // A preceding /setinput would win the host's first-match dispatch, so fold it into this send.
         for (let f = forwarded.length - 1; f >= 0; f--){
           if (/^\\/setinput\\b/i.test(forwarded[f])) forwarded.splice(f, 1);
@@ -3304,11 +3318,11 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       if (part.startsWith('/') && !/^\\/(?:send|sendas|setinput|swipes-go|trigger)\\b/i.test(part)) {
         console.warn('[TavernSlash] Unsupported slash command:', part);
       }
-      forwarded.push(part);
+      forwarded.push(setInputMatch && ${Boolean(opts.helperRuntime)} ? '/setinput ' + inlineInput : part);
     }
     if (forwarded.length > 0) {
       const msg = { widgetId: WID, type: 'tavern:slash', cmd: forwarded.join(' || ') };
-      if (triggerText) {
+      if (triggerText || triggerComposer) {
         // postMessage only queues the command. Do not report success until the host accepts it.
         const requestId = 'trigger-' + (++msgReqSeq) + '-' + Date.now();
         const ok = await new Promise(resolve => {
@@ -3322,7 +3336,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
             window.alert('发送结果未知，请先核对主窗口，避免重复发送。');
           }, 210000); // Allow the desktop prepareGeneration timeout (195 s) plus transport time.
           pendingHelperSend = { requestId, finish };
-          try { originalParent.postMessage({ ...msg, triggerText, requestId, chatSlot: chatId }, '*'); }
+          try { originalParent.postMessage({ ...msg, triggerText, triggerComposer, requestId, chatSlot: chatId }, '*'); }
           catch { finish(false); window.alert('消息未能发往宿主。'); }
         });
         return ok ? lastResult : undefined;

@@ -52,6 +52,7 @@ import type {
   RegexScript,
   ScopedVariablesSnapshot,
   SessionRuntime,
+  TableReplySnapshot,
   TavernConfig,
   TavernHelperScript,
 } from '../core/types.js';
@@ -343,6 +344,7 @@ const [
   },
   { buildPromptPaddingBlock, resolvePromptPaddingConfig },
   {
+    READING_WIDTH_PERCENTAGES,
     createDefaultState,
     resolveCompanionWebConfig,
     resolveDirectorSubagentTypes,
@@ -4269,9 +4271,10 @@ registerAppAction(
       plannerLeaseMaxContextTokens: z.number().int().min(0).max(1_000_000).optional(),
       enhancedSubagentAcknowledged: z.boolean().optional(),
       uiScale: z.number().min(80).max(130).optional(),
+      uiTheme: z.enum(['classic', 'day', 'agy']).optional(),
       proseFontSize: z.number().min(12).max(22).optional(),
       proseLineHeight: z.number().min(1.4).max(2.2).optional(),
-      maxReadingWidth: z.number().min(0).max(1400).optional(),
+      maxReadingWidth: z.union([z.enum(READING_WIDTH_PERCENTAGES), z.number().min(0).max(1400)]).optional(),
       enableRegexBeautify: z.boolean().optional(),
       unknownTagMode: z.enum(['fold', 'keep', 'hide']).optional(),
       authorsNote: z.string().optional(),
@@ -5447,6 +5450,7 @@ registerAppAction(
 function syncAfterHistoryChange(
   config: TavernConfig, storyKey: string,
   beforeRollback: ReturnType<typeof storyLog.readTurns>, remainingAfterRollback: ReturnType<typeof storyLog.readTurns>,
+  swipe?: { generating: boolean; tables?: TableReplySnapshot },
 ) {
   // Only dropped floors shift the director schedule. Switching candidates preserves floor numbers.
   const survivingIds = new Set(remainingAfterRollback.map((t) => t.turnId));
@@ -5460,7 +5464,7 @@ function syncAfterHistoryChange(
   }
   const activeCardForRollback = config.activeCardId ? storage.getCard(config.activeCardId) : null;
   syncAnalyzerOnHistoryMutation(storage, activeCardForRollback, storyKey, remainingAfterRollback);
-  syncTableDbAfterRollback(storage, storyKey, remainingAfterRollback, activeCardForRollback);
+  syncTableDbAfterRollback(storage, storyKey, remainingAfterRollback, activeCardForRollback, swipe);
 
   // Restore MVU stat_data (including alternate greeting index), live state, and latestOptions atomically
   syncSessionToStoryKey(config, storyKey);
@@ -5498,8 +5502,14 @@ registerAppAction(
     }
     const storyKey = getActiveStoryKey(config);
     const before = storyLog.readTurns(storyKey);
-    const swipe = storyLog.swipeReply(storyKey, turnId, direction, restoreId);
-    if (swipe.changed) syncAfterHistoryChange(config, storyKey, before, storyLog.readTurns(storyKey));
+    const currentTables = direction === 'restore' ? undefined
+      : getHeavySubsystems().tableDbRunner.snapshotReplyTables(storage, storyKey);
+    const { tables, ...swipe } = storyLog.swipeReply(storyKey, turnId, direction, restoreId, currentTables);
+    if (swipe.changed) {
+      syncAfterHistoryChange(config, storyKey, before, storyLog.readTurns(storyKey), {
+        generating: Boolean(swipe.prompt), tables,
+      });
+    }
     return { content: [], structuredContent: { ...buildBootstrapPayload(), swipe } };
   },
 );

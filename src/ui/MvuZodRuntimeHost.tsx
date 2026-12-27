@@ -55,7 +55,8 @@ interface MvuZodRuntimeHostProps {
   onSelectGreeting?: (index: number) => void;
   onSchemaCountChange?: (count: number) => void;
   onScriptError?: (scriptName: string, message: string, detail?: string) => void;
-  onSendMessage?: (text: string) => Promise<boolean>;
+  /** No explicit text means a bare /trigger on the live composer. */
+  onSendMessage?: (text?: string) => Promise<boolean>;
   onSetInput?: (text: string) => void;
   onNotice?: (text: string) => void;
   onRestartRequested?: () => void;
@@ -200,7 +201,7 @@ export function MvuZodRuntimeHost({
       } else if (msg.type === 'tavern:slash' && typeof msg.cmd === 'string') {
         // The helper runtime owns its own iframe, separate from the floor renderers.
         const action = typeof msg.triggerText === 'string' && msg.triggerText.trim()
-          ? { action: 'send', text: msg.triggerText }
+          ? { action: 'send' as const, text: msg.triggerText }
           : parseSlashCommandAction(msg.cmd);
         const source = evt.source as Window;
         const reply = (ok: boolean) => {
@@ -211,7 +212,9 @@ export function MvuZodRuntimeHost({
           reply(false);
           return;
         }
-        if (action?.action === 'send' && onSendMessage) {
+        if (msg.triggerComposer === true && onSendMessage) {
+          void onSendMessage().then(reply, () => reply(false));
+        } else if (action?.action === 'send' && onSendMessage) {
           void onSendMessage(action.text).then(reply, () => reply(false));
         } else if (action?.action === 'setInput' && onSetInput) {
           onSetInput(action.text);

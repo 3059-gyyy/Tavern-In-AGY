@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { App } from '@modelcontextprotocol/ext-apps';
 import { readerArrowAction } from './reader-arrows';
+import { ReaderIcon, ReaderMenu } from './ReaderMenu';
+import { READING_WIDTH_PERCENTAGES } from '../core/types';
 import * as zod4 from 'zod4';
 import * as lodash from 'lodash-es';
 import * as jsYaml from 'js-yaml';
@@ -16,6 +18,7 @@ import type {
   RewriteEngineSettings,
   SensitiveWordFilterConfig,
   ScriptInjectedPrompt,
+  TavernConfig as CoreTavernConfig,
   TavernHelperScript,
   TavernHelperScriptButton,
   UserPersonaChange,
@@ -573,9 +576,10 @@ interface TavernConfig {
   writerLeaseMaxContextTokens?: number;
   enhancedSubagentAcknowledged?: boolean;
   uiScale?: number;
+  uiTheme?: CoreTavernConfig['uiTheme'];
   proseFontSize?: number;
   proseLineHeight?: number;
-  maxReadingWidth?: number;
+  maxReadingWidth?: CoreTavernConfig['maxReadingWidth'];
   enableRegexBeautify?: boolean;
   unknownTagMode?: 'fold' | 'keep' | 'hide';
   authorsNote?: string;
@@ -1150,6 +1154,12 @@ export function AppView() {
   const historyRequest = useRef<symbol | null>(null);
   const [showSavedOpening, setShowSavedOpening] = useState(false);
   const [composerText, setComposerText] = useState<string>('');
+  const stageHelperInput = useCallback((text: string) => {
+    // A second message can trigger generation before React paints this draft.
+    composerTextRef.current = text;
+    if (composerRef.current) composerRef.current.value = text;
+    setComposerText(text);
+  }, []);
   const [pendingSend, setPendingSend] = useState<string | null>(null);
   const sendingRef = useRef<boolean>(false);
   const pendingBaseLastTurnIdRef = useRef<string | null>(null);
@@ -5457,8 +5467,7 @@ export function AppView() {
           const text = op.message ?? '';
           if (op.role === 'user') {
             // Matches SillyTavern: the text only lands in the input box, no generation is started.
-            composerTextRef.current = text;
-            setComposerText(text);
+            stageHelperInput(text);
             return { ok: true };
           }
           if (op.role === 'assistant') {
@@ -5829,16 +5838,23 @@ export function AppView() {
     }
   }
   const uiScale = Math.max(80, Math.min(130, draftUiScale ?? data.config.uiScale ?? 100));
+  const uiTheme = data.config.uiTheme ?? 'classic';
   const proseFontSize = Math.max(12, Math.min(22, draftFontSize ?? data.config.proseFontSize ?? 14));
   const proseLineHeight = Math.max(1.4, Math.min(2.2, draftLineHeight ?? data.config.proseLineHeight ?? 1.7));
-  const maxReadingWidth = data.config.maxReadingWidth ?? 0;
+  const maxReadingWidth = data.config.maxReadingWidth || '100%';
+  const readingWidth = typeof maxReadingWidth === 'number' ? `${maxReadingWidth}px` : maxReadingWidth;
+  const activeSlotLabel = data.chatSlots?.find(slot => slot.slotId === (data.activeChatSlot || 'default'))?.label || '存档';
+  const writerLabel = data.config.directorSubagentType === 'self'
+    ? 'self'
+    : !data.config.writerModel || data.config.writerModel === 'inherit' ? '跟随主窗' : data.config.writerModel;
+  const writerReuse = data.config.writerLeaseMaxTurns !== 1;
 
   const shellStyle = {
     zoom: uiScale / 100,
     height: `${(10000 / uiScale).toFixed(2)}vh`,
     '--prose-font-size': `${proseFontSize}px`,
     '--prose-line-height': String(proseLineHeight),
-    '--reading-max-width': maxReadingWidth > 0 ? `${maxReadingWidth}px` : '100%',
+    '--reading-max-width': readingWidth,
   } as React.CSSProperties;
 
   const activeScopedVars: SandboxScopedVariables =
@@ -5857,7 +5873,7 @@ export function AppView() {
   const updateConfirmWarnings = warningActivityItems(updateConfirmItems);
 
   return (
-    <div className={`app-shell${companionMode ? ' is-companion-web' : ''}`} style={shellStyle}>
+    <div className={`app-shell${companionMode ? ' is-companion-web' : ''}`} data-ui-theme={uiTheme} style={shellStyle}>
       {helperNotice && (
         <dialog ref={noticeDialog} aria-label="卡片提示" className="card-box helper-notice" onClose={() => setHelperNotice('')}>
           <p>{helperNotice}</p>
@@ -6073,11 +6089,15 @@ export function AppView() {
       <MvuZodRuntimeHost
         ref={runtimeRef}
         onNotice={setHelperNotice}
-        onSetInput={readOnly ? undefined : (text) => {
-          composerTextRef.current = text;
-          setComposerText(text);
+        onSetInput={readOnly ? undefined : stageHelperInput}
+        onSendMessage={readOnly ? undefined : (text) => {
+          const draft = text ?? composerRef.current?.value ?? composerTextRef.current;
+          if (!draft.trim()) {
+            setHelperNotice('未收到待发送的文本，请先输入内容或重新选择选项。');
+            return Promise.resolve(false);
+          }
+          return sendTextToChat(draft, { helper: true });
         }}
-        onSendMessage={readOnly ? undefined : (text) => sendTextToChat(text, { helper: true })}
         onRestartRequested={() => setRuntimeRevision((r) => r + 1)}
         runtimeRevision={runtimeRevision}
         onReadyChange={setRuntimeReady}
@@ -6722,27 +6742,29 @@ export function AppView() {
                             </button>
                           </>
                         )}
-                        <button
-                          className="btn btn-xs"
-                          disabled={Boolean(playerEdit) || rollingBack || updateFlowLocked}
-                          onClick={async () => {
-                            const ok = await callTool('story_app_rollback_turn', {
-                              turnId: t.turnId,
-                              inclusive: true,
-                            });
-                            if (ok) setStatusMsg(`已保留至第 #${t.index} 楼（可点分支续写）`);
-                          }}
-                        >
-                          保留至此
-                        </button>
-                        <button
-                          className="btn btn-xs btn-danger"
-                          disabled={!canMessage || rollingBack || Boolean(pendingSend) || Boolean(playerEdit) || updateFlowLocked}
-                          title={canMessage ? '撤回本楼及后续楼层，把本楼原指令填回输入框' : '在已绑定对话的可写酒馆中重发'}
-                          onClick={() => prepareReplay(t)}
-                        >
-                          重Roll
-                        </button>
+                        <ReaderMenu kind="floor" inline={companionMode} title="楼层操作">
+                          <button
+                            className="btn btn-xs"
+                            disabled={Boolean(playerEdit) || rollingBack || updateFlowLocked}
+                            onClick={async () => {
+                              const ok = await callTool('story_app_rollback_turn', {
+                                turnId: t.turnId,
+                                inclusive: true,
+                              });
+                              if (ok) setStatusMsg(`已保留至第 #${t.index} 楼（可点分支续写）`);
+                            }}
+                          >
+                            保留至此
+                          </button>
+                          <button
+                            className="btn btn-xs btn-danger"
+                            disabled={!canMessage || rollingBack || Boolean(pendingSend) || Boolean(playerEdit) || updateFlowLocked}
+                            title={canMessage ? '撤回本楼及后续楼层，把本楼原指令填回输入框' : '在已绑定对话的可写酒馆中重发'}
+                            onClick={() => prepareReplay(t)}
+                          >
+                            重Roll
+                          </button>
+                        </ReaderMenu>
                       </div>
                     </div>
                     {isEditing ? (
@@ -6837,7 +6859,9 @@ export function AppView() {
       )}
       {tab === 'chat' && (
         <>
-          <div id="send_form" className={`composer-dock${companionMode && mobileToolsOpen ? ' cm-tools-open' : ''}`}>
+          <div id="send_form" className={companionMode
+            ? `composer-dock${mobileToolsOpen ? ' cm-tools-open' : ''}`
+            : 'composer-dock desktop-composer'}>
             <div id="qr--bar" className="script-shortcuts">
               {hostMountEnabled && (
                 <button
@@ -6868,7 +6892,7 @@ export function AppView() {
                 ));
               })}
             </div>
-            {companionMode && data.pendingSwipe && !pendingSend && !rollingBack && !playerEdit && canMessage && !updateFlowLocked && (
+            {data.pendingSwipe && !pendingSend && !rollingBack && !playerEdit && canMessage && !updateFlowLocked && (
               <div style={{ marginBottom: 4 }}>
                 <button className="btn btn-xs" onClick={() => void swipeReply(-1)}>← 恢复原回复</button>
               </div>
@@ -6896,12 +6920,10 @@ export function AppView() {
                 id="send_textarea"
                 ref={composerRef}
                 className="composer-input"
-                rows={companionMode ? 1 : undefined}
+                rows={1}
                 placeholder={
                   canMessage
-                    ? companionMode
-                      ? '输入对话或行动...'
-                      : '请在本框内直接输入发送'
+                    ? companionMode ? '输入对话或行动...' : '输入对话或行动…'
                     : readOnly
                       ? '只读预览中，重开面板并点「载入酒馆」即可编辑'
                       : '请从已有对话打开酒馆侧栏以发送消息'
@@ -6925,7 +6947,7 @@ export function AppView() {
                 id="send_but"
                 className="btn btn-primary composer-send"
                 disabled={!canMessage || Boolean(pendingSend) || Boolean(playerEdit) || rollingBack || updateFlowLocked}
-                style={{ opacity: composerText.trim() ? 1 : 0.65 }}
+                style={companionMode ? { opacity: composerText.trim() ? 1 : 0.65 } : undefined}
                 onClick={() => {
                   setMobileToolsOpen(false);
                   sendTextToChat(composerRef.current?.value ?? composerTextRef.current);
@@ -6937,137 +6959,157 @@ export function AppView() {
 
             <div className="composer-toolbar">
               <div className="composer-toolbar-group">
-                {data.pendingSwipe && !pendingSend && !rollingBack && !playerEdit && canMessage && !updateFlowLocked && (
+                {companionMode && data.pendingSwipe && !pendingSend && !rollingBack && !playerEdit && canMessage && !updateFlowLocked && (
                   <button className="btn composer-tool-btn" onClick={() => void swipeReply(-1)}>← 恢复原回复</button>
                 )}
-                {activeCard && (data.chatSlots?.length ?? 0) > 0 && (
-                  <select
-                    className="input composer-tool-select"
-                    style={{ minWidth: 96 }}
-                    value={data.activeChatSlot || 'default'}
-                    disabled={Boolean(pendingSend) || rollingBack || Boolean(playerEdit) || updateFlowLocked}
-                    onChange={(e) =>
-                      callTool('story_app_switch_chat_slot', { slotId: e.target.value }).then(() =>
-                        setStatusMsg('已切换至选定存档'),
-                      )
-                    }
-                    title="切换该角色卡的历史聊天存档（旧记录全部保留）"
-                  >
-                    {(data.chatSlots ?? []).map((slot) => (
-                      <option key={slot.slotId} value={slot.slotId}>
-                        {slot.label}
-                      </option>
-                    ))}
-                  </select>
-                )}
                 {activeCard && (
-                  <button
-                    className="btn composer-tool-btn"
-                    disabled={Boolean(pendingSend) || rollingBack || Boolean(playerEdit) || updateFlowLocked}
-                    onClick={async () => {
-                      await callTool('story_app_new_chat_slot', {});
-                      setStatusMsg('已开启新存档（旧记录完好保留，随时可在下拉栏切回）');
-                    }}
-                    title="保留旧聊天记录，新建一个干净存档并重置初始状态"
-                  >
-                    + 新存档
-                  </button>
-                )}
-                {activeCard && (
-                  <label
-                    className={`btn composer-tool-btn${pendingSend || rollingBack || playerEdit || updateFlowLocked ? ' is-disabled' : ''}`}
-                    title="导入 SillyTavern 导出的 .jsonl 聊天记录（当前存档非空时自动创建新存档，绝不覆盖旧记录）"
-                  >
-                    导入ST记录
-                    <input
-                      type="file"
-                      accept=".jsonl,application/x-ndjson,text/plain"
+                  <ReaderMenu kind="save" inline={companionMode} title={`存档 · ${activeSlotLabel}`} label={activeSlotLabel}>
+                    {!!data.chatSlots?.length && (
+                      <label className="reader-field">
+                        {!companionMode && <span>当前存档</span>}
+                        <select
+                          className="input composer-tool-select"
+                          aria-label="当前存档"
+                          style={companionMode ? { minWidth: 96 } : undefined}
+                          value={data.activeChatSlot || 'default'}
+                          disabled={Boolean(pendingSend) || rollingBack || Boolean(playerEdit) || updateFlowLocked}
+                          onChange={(e) =>
+                            callTool('story_app_switch_chat_slot', { slotId: e.target.value }).then(() =>
+                              setStatusMsg('已切换至选定存档'),
+                            )
+                          }
+                          title="切换该角色卡的历史聊天存档（旧记录全部保留）"
+                        >
+                          {(data.chatSlots ?? []).map((slot) => (
+                            <option key={slot.slotId} value={slot.slotId}>
+                              {slot.label}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
+                    <button
+                      className="btn composer-tool-btn"
                       disabled={Boolean(pendingSend) || rollingBack || Boolean(playerEdit) || updateFlowLocked}
-                      style={{ display: 'none' }}
-                      onChange={handleImportChatHistory}
-                    />
-                  </label>
+                      onClick={async () => {
+                        await callTool('story_app_new_chat_slot', {});
+                        setStatusMsg('已开启新存档（旧记录完好保留，随时可在下拉栏切回）');
+                      }}
+                      title="保留旧聊天记录，新建一个干净存档并重置初始状态"
+                    >
+                      {companionMode ? '+ 新存档' : '新建存档'}
+                    </button>
+                    <label
+                      className={`btn composer-tool-btn${pendingSend || rollingBack || playerEdit || updateFlowLocked ? ' is-disabled' : ''}`}
+                      title="导入 SillyTavern 导出的 .jsonl 聊天记录（当前存档非空时自动创建新存档，绝不覆盖旧记录）"
+                    >
+                      {companionMode ? '导入ST记录' : '导入 ST 记录'}
+                      <input
+                        type="file"
+                        accept=".jsonl,application/x-ndjson,text/plain"
+                        disabled={Boolean(pendingSend) || rollingBack || Boolean(playerEdit) || updateFlowLocked}
+                        style={{ display: 'none' }}
+                        onChange={handleImportChatHistory}
+                      />
+                    </label>
+                  </ReaderMenu>
                 )}
                 <button
-                  className="btn composer-tool-btn"
+                  className="btn composer-tool-btn composer-replay"
                   disabled={!canMessage || rollingBack || Boolean(pendingSend) || Boolean(playerEdit) || updateFlowLocked || (data.storyTurns?.length ?? 0) === 0}
                   onClick={() => prepareReplay(data.storyTurns.at(-1))}
                   title={canMessage ? '撤回最新一楼并将原指令填回输入框，按 Enter 重发' : '在已绑定对话的可写酒馆中重发'}
                 >
-                  {rollingBack ? '撤回中...' : '↻ 重Roll本楼'}
+                  {companionMode ? '↻ ' : <ReaderIcon name="replay" />}
+                  {rollingBack ? '撤回中...' : '重Roll本楼'}
                 </button>
               </div>
 
               <div className="composer-toolbar-group">
-                <select
-                  className="input composer-tool-select"
-                  aria-label="写作子智能体类型"
-                  value={data.config.directorSubagentType ?? 'story-writer'}
-                  disabled={Boolean(pendingSend) || enhancedConfirmBusy || subagentSwitching}
-                  onChange={(e) => {
-                    void handleSelectDirectorSubagent(e.target.value);
-                  }}
-                  title="切换写作子智能体（同步联动后台分析子体）：纯净默认版 / 加强破甲版 / 内置 self"
-                >
-                  <option value="story-writer">纯净子体</option>
-                  <option value="story-writer-enhanced">加强破甲</option>
-                  <option value="self">内置 self</option>
-                </select>
-                <select
-                  className="input composer-tool-select"
-                  aria-label="写手模型档位"
-                  value={data.config.writerModel ?? 'inherit'}
-                  disabled={
-                    Boolean(pendingSend) ||
-                    enhancedConfirmBusy ||
-                    subagentSwitching ||
-                    data.config.directorSubagentType === 'self'
-                  }
-                  onChange={(e) => {
-                    void callTool('story_app_update_config', { writerModel: e.target.value });
-                  }}
-                  title="写手子智能体的模型档位：inherit 跟随主窗口模型（默认）；内置 self 始终跟随主窗口，不受此项影响"
-                >
-                  <option value="inherit">写手 · 跟随主窗</option>
-                  <option value="pro">写手 · pro</option>
-                  <option value="flash">写手 · flash</option>
-                  <option value="flash_lite">写手 · flash_lite</option>
-                </select>
-                <button
-                  className="btn composer-tool-btn"
-                  disabled={Boolean(pendingSend) || enhancedConfirmBusy || subagentSwitching}
-                  onClick={() => {
-                    const currentMax = data.config.writerLeaseMaxTurns ?? 8;
-                    const nextMax = currentMax === 1 ? 8 : 1;
-                    void callTool('story_app_update_config', { writerLeaseMaxTurns: nextMax });
-                  }}
-                  title={
-                    (data.config.writerLeaseMaxTurns ?? 8) === 1
-                      ? '当前已关闭写手复用（每轮新建干净写手）。点击开启跨轮复用（默认 8 轮，可在 设置 → 运行与存档 调整上限）'
-                      : `当前已开启写手跨轮复用（上限 ${(data.config.writerLeaseMaxTurns ?? 8) === 0 ? '不限' : `${data.config.writerLeaseMaxTurns ?? 8} 轮`}）。点击关闭并切回每轮新建`
-                  }
-                >
-                  {(data.config.writerLeaseMaxTurns ?? 8) === 1 ? '复用：关' : '复用：开'}
-                </button>
-                <button
-                  className="btn composer-tool-btn"
-                  onClick={() =>
-                    callTool('story_app_update_config', {
-                      enableRegexBeautify: !enableRegexBeautify,
-                    })
-                  }
-                  title="切换全局、预设和角色卡的正则美化（已持久化）"
-                >
-                  {enableRegexBeautify ? '正则：开' : '正则：关'}
-                </button>
+                <ReaderMenu kind="writer" inline={companionMode} title={`写手 · ${writerLabel}`}
+                  label={<>写手<span className="writer-model"> · {writerLabel}</span></>}>
+                  <label className="reader-field">
+                    {!companionMode && <span>写手类型</span>}
+                    <select
+                      className="input composer-tool-select"
+                      aria-label="写作子智能体类型"
+                      value={data.config.directorSubagentType ?? 'story-writer'}
+                      disabled={Boolean(pendingSend) || enhancedConfirmBusy || subagentSwitching}
+                      onChange={(e) => {
+                        void handleSelectDirectorSubagent(e.target.value);
+                      }}
+                      title="切换写作子智能体（同步联动后台分析子体）：纯净默认版 / 加强破甲版 / 内置 self"
+                    >
+                      <option value="story-writer">纯净子体</option>
+                      <option value="story-writer-enhanced">加强破甲</option>
+                      <option value="self">内置 self</option>
+                    </select>
+                  </label>
+                  <label className="reader-field">
+                    {!companionMode && <span>写手模型</span>}
+                    <select
+                      className="input composer-tool-select"
+                      aria-label="写手模型档位"
+                      value={data.config.writerModel ?? 'inherit'}
+                      disabled={
+                        Boolean(pendingSend) ||
+                        enhancedConfirmBusy ||
+                        subagentSwitching ||
+                        data.config.directorSubagentType === 'self'
+                      }
+                      onChange={(e) => {
+                        void callTool('story_app_update_config', { writerModel: e.target.value });
+                      }}
+                      title="写手子智能体的模型档位：inherit 跟随主窗口模型（默认）；内置 self 始终跟随主窗口，不受此项影响"
+                    >
+                      {['inherit', 'pro', 'flash', 'flash_lite'].map(model => (
+                        <option key={model} value={model}>
+                          {companionMode && '写手 · '}{model === 'inherit' ? '跟随主窗' : model}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <div className="reader-field">
+                    {!companionMode && <span>跨轮复用</span>}
+                    <button
+                      className="btn composer-tool-btn"
+                      aria-label="跨轮复用"
+                      aria-pressed={writerReuse}
+                      disabled={Boolean(pendingSend) || enhancedConfirmBusy || subagentSwitching}
+                      onClick={() => {
+                        const currentMax = data.config.writerLeaseMaxTurns ?? 8;
+                        const nextMax = currentMax === 1 ? 8 : 1;
+                        void callTool('story_app_update_config', { writerLeaseMaxTurns: nextMax });
+                      }}
+                      title={
+                        !writerReuse
+                          ? '当前已关闭写手复用（每轮新建干净写手）。点击开启跨轮复用（默认 8 轮，可在 设置 → 运行与存档 调整上限）'
+                          : `当前已开启写手跨轮复用（上限 ${(data.config.writerLeaseMaxTurns ?? 8) === 0 ? '不限' : `${data.config.writerLeaseMaxTurns ?? 8} 轮`}）。点击关闭并切回每轮新建`
+                      }
+                    >
+                      {companionMode ? (writerReuse ? '复用：开' : '复用：关') : (writerReuse ? '开启' : '关闭')}
+                    </button>
+                  </div>
+                  <div className="reader-field">
+                    {!companionMode && <span>正则美化</span>}
+                    <button
+                      className="btn composer-tool-btn"
+                      aria-label="正则美化"
+                      aria-pressed={enableRegexBeautify}
+                      onClick={() =>
+                        callTool('story_app_update_config', {
+                          enableRegexBeautify: !enableRegexBeautify,
+                        })
+                      }
+                      title="切换全局、预设和角色卡的正则美化（已持久化）"
+                    >
+                      {companionMode ? (enableRegexBeautify ? '正则：开' : '正则：关') : (enableRegexBeautify ? '开启' : '关闭')}
+                    </button>
+                  </div>
+                </ReaderMenu>
               </div>
+              {!companionMode && <div className="composer-status" title={statusMsg}>{statusMsg}</div>}
             </div>
-
-            {!companionMode && (
-              <div className="muted" style={{ fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {statusMsg}
-              </div>
-            )}
           </div>
         </>
       )}
@@ -8758,6 +8800,7 @@ export function AppView() {
                       setDraftFontSize(null);
                       setDraftLineHeight(null);
                       callTool('story_app_update_config', {
+                        uiTheme: 'classic',
                         uiScale: 100,
                         proseFontSize: 14,
                         proseLineHeight: 1.7,
@@ -8767,6 +8810,23 @@ export function AppView() {
                   >
                     恢复默认
                   </button>
+                </div>
+                <div className="theme-picker" role="group" aria-label="界面皮肤">
+                  {([['classic', '原版'], ['day', '米白日间'], ['agy', 'AGY 伪装']] as const).map(([id, name]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      className="btn"
+                      data-swatch={id}
+                      aria-pressed={uiTheme === id}
+                      disabled={updateFlowLocked}
+                      onClick={() => {
+                        if (uiTheme !== id) void callTool('story_app_update_config', { uiTheme: id });
+                      }}
+                    >
+                      {name}
+                    </button>
+                  ))}
                 </div>
                 <div className="row">
                   <span className="muted">页面整体缩放：{uiScale}%</span>
@@ -8844,23 +8904,27 @@ export function AppView() {
                   />
                 </div>
                 <div className="row">
-                  <span className="muted">阅读版心宽度</span>
+                  <label htmlFor="reading-width" className="muted">阅读版心宽度</label>
                   <select
+                    id="reading-width"
                     className="input"
                     style={{ width: 150 }}
-                    value={maxReadingWidth}
+                    value={readingWidth}
                     onChange={(e) =>
                       callTool('story_app_update_config', {
-                        maxReadingWidth: Number(e.target.value),
+                        maxReadingWidth: e.target.value,
                       })
                     }
                   >
-                    <option value={0}>自适应全宽</option>
-                    <option value={720}>书卷窄版 (720px)</option>
-                    <option value={860}>书卷标准 (860px)</option>
-                    <option value={1000}>书卷宽版 (1000px)</option>
+                    {typeof maxReadingWidth === 'number' && (
+                      <option value={readingWidth} disabled>原设置（{readingWidth}）</option>
+                    )}
+                    {READING_WIDTH_PERCENTAGES.map(width => (
+                      <option key={width} value={width}>{width}</option>
+                    ))}
                   </select>
                 </div>
+                <div className="muted reading-width-note">窄侧栏自动用满宽度，展开后按所选比例显示。</div>
               </div>
 
               <div className="card-box">

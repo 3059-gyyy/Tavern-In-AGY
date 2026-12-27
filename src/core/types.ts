@@ -774,6 +774,8 @@ export type UserPersonaChange =
   | { type: 'edit'; id: string; name: string; description: string }
   | { type: 'activate' | 'delete'; id: string };
 
+export const READING_WIDTH_PERCENTAGES = ['60%', '70%', '80%', '90%', '100%'] as const;
+
 export interface TavernConfig {
   enabled: boolean;
   allowExternalApiProxy?: boolean;
@@ -812,12 +814,13 @@ export interface TavernConfig {
   enhancedSubagentAcknowledged?: boolean;
   /** UI visual scale percentage (80 - 130, default 100) */
   uiScale?: number;
+  uiTheme?: 'classic' | 'day' | 'agy';
   /** Narrative prose font size in px (12 - 22, default 14) */
   proseFontSize?: number;
   /** Narrative prose line height (1.4 - 2.2, default 1.7) */
   proseLineHeight?: number;
-  /** Max reading width in px (0 = full width, e.g. 720 / 860 / 1000) */
-  maxReadingWidth?: number;
+  /** Panel width percentage. Older profiles store a pixel limit, with 0 for full width. */
+  maxReadingWidth?: number | typeof READING_WIDTH_PERCENTAGES[number];
   /** Persistent toggle for ST display regex beautification */
   enableRegexBeautify?: boolean;
   /** Fallback handling ONLY for leftover custom XML tags not consumed by any preset/card regex */
@@ -1309,6 +1312,7 @@ export function createDefaultConfig(): TavernConfig {
     plannerLeaseMaxContextTokens: 100000,
     enhancedSubagentAcknowledged: false,
     uiScale: 100,
+    uiTheme: 'classic',
     proseFontSize: 14,
     proseLineHeight: 1.7,
     maxReadingWidth: 0,

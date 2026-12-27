@@ -39,6 +39,7 @@ import {
   SHUJUKU_MAX_SUMMARY_CHARS,
 } from '../src/core/table-db-worldbook.js';
 import {
+  resolvePeriodicAnalyzerConfig,
   resolveTableDatabaseConfig,
   type CharacterCard,
   type Lorebook,
@@ -55,6 +56,7 @@ import { handleSessionStart } from '../src/agy/hook-session-start.js';
 import {
   isPlotPlannerEffectivelyEnabled,
   runExternalApiPlotPlan,
+  runExternalApiTableDbGroups,
   syncTableDbAfterRollback,
 } from '../src/agy/table-db-runner.js';
 
@@ -905,6 +907,43 @@ describe('All 8 (TableDB, QRF, RUBY) Combinations, Ordering & Zero-Footprint Aud
     // Rollback story to 0 turns -> TableDB also atomically rolls back to empty
     syncTableDbAfterRollback(storage, card.id, [], card);
     expect(getEffectiveDbBoundaryOrdinal(storage.getStoryTableDatabase(card.id))).toBe(0);
+  });
+
+  it('discards an external fill for B when the reader has already switched back to A', async () => {
+    const dir = createTempDir();
+    const storage = new TavernStorage(dir);
+    const log = new StoryLogStore(dir);
+    const card = createSyntheticCard();
+    const a = log.appendTurn(card.id, { userMessage: 'go', narrative: 'A' });
+    log.swipeReply(card.id, a.turnId, 'right');
+    const b = log.appendTurn(card.id, { userMessage: 'go', narrative: 'B' });
+    const server = http.createServer((req, res) => {
+      req.resume();
+      log.swipeReply(card.id, b.turnId, 'left');
+      const content = '<tableEdit><!--\ninsertRow(0, {"0": "B"})\n--></tableEdit>';
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const port = (server.address() as { port: number }).port;
+      const tableDatabase = resolveTableDatabaseConfig({ enabled: true });
+      storage.saveConfig({
+        activeCardId: card.id, tableDatabase,
+        periodicAnalyzer: resolvePeriodicAnalyzerConfig({
+          executor: 'external_api', externalApi: { url: `http://127.0.0.1:${port}/v1`, model: 'mock' },
+        }),
+      });
+      const db = createStoryTableDatabaseState(card.id, card.id, buildDefaultTableTemplate());
+      storage.saveStoryTableDatabase(card.id, db);
+      const groups = planTableDatabaseUpdates(db, 2, tableDatabase, { manual: true, targetSheetKeys: [db.sheetOrder[0]] });
+      const result = await runExternalApiTableDbGroups(storage, { card, storyKey: card.id, groups });
+      expect(log.readTurns(card.id).at(-1)?.turnId).toBe(a.turnId);
+      expect(result.summary).toContain('丢弃过期结果');
+      expect(storage.getStoryTableDatabase(card.id)).toEqual(db);
+    } finally {
+      server.close();
+    }
   });
 
   it('(ON, ON, ON) executes external_api QRF -> TableDB -> RUBY in strict sequence via local HTTP mock', async () => {

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import type { ChatSlotSummary, MemoryPluginConfig, RegexScript, StoryTurn } from './types.js';
+import type { ChatSlotSummary, MemoryPluginConfig, RegexScript, StoryTurn, TableReplySnapshot } from './types.js';
 import { applyRegexScripts, stripPromptOptionBlocks } from './regex-engine.js';
 import { renameWithRetry } from './storage.js';
 import { splitMvuNarrative } from './mvu-engine.js';
@@ -16,6 +16,7 @@ import {
 interface ReplySwipes {
   parent: string | null;
   choices: StoryTurn[];
+  tablesByTurnId?: Record<string, TableReplySnapshot>;
   pending?: string;
 }
 
@@ -360,7 +361,10 @@ export class StoryLogStore {
     this.saveSwipes(storyKey, bank);
   }
 
-  swipeReply(storyKey: string, expectedId: string | null, direction: 'left' | 'right' | 'restore', restoreId?: string) {
+  swipeReply(
+    storyKey: string, expectedId: string | null, direction: 'left' | 'right' | 'restore',
+    restoreId?: string, currentTables?: TableReplySnapshot,
+  ) {
     const turns = this.readTurns(storyKey);
     const latest = turns.at(-1);
     if ((latest?.turnId ?? null) !== expectedId || !this.checkLatestSnapshot(storyKey, expectedId)) {
@@ -374,7 +378,7 @@ export class StoryLogStore {
       this.rewrite(storyKey, [...turns, old]);
       delete saved.pending;
       this.saveSwipes(storyKey, saved);
-      return { changed: true };
+      return { changed: true, tables: saved.tablesByTurnId?.[old.turnId] };
     }
     if (saved?.pending && saved.parent === expectedId) throw new Error('请先恢复未完成的重 Roll');
     if (!latest || latest.userOnly) return { changed: false };
@@ -389,11 +393,18 @@ export class StoryLogStore {
     if (next === index) return { changed: false };
     const generate = next === choices.length;
     if (generate && !latest.userMessage?.trim()) throw new Error('缺少原指令，无法重 Roll');
-    this.saveSwipes(storyKey, { parent, choices, pending: generate ? latest.turnId : undefined });
+    let tablesByTurnId = found >= 0 ? saved?.tablesByTurnId : undefined;
+    if (currentTables) {
+      tablesByTurnId ??= {};
+      tablesByTurnId[latest.turnId] = currentTables;
+    }
+    this.saveSwipes(storyKey, { parent, choices, tablesByTurnId, pending: generate ? latest.turnId : undefined });
     turns.pop();
     if (!generate) turns.push(choices[next]);
     this.rewrite(storyKey, turns);
-    return generate ? { changed: true, prompt: latest.userMessage } : { changed: true, index: next, count: choices.length };
+    return generate
+      ? { changed: true, prompt: latest.userMessage }
+      : { changed: true, index: next, count: choices.length, tables: tablesByTurnId?.[choices[next].turnId] };
   }
 
   appendTurn(
