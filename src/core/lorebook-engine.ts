@@ -207,6 +207,8 @@ export const LORE_SCAN_RECENT_TURNS = 6;
 
 export interface LorebookScanOptions {
   recentMessages: string[];
+  /** ST WorldInfoBuffer.addInject is independent of the message scan window. */
+  injectedText?: string;
   currentTurn: number;
   cooldownTurns: number;
   injectedLorebookTurns: Record<string, number>;
@@ -290,7 +292,8 @@ export function scanLorebooks(
           entry.scanDepth && entry.scanDepth > 0
             ? options.recentMessages.slice(-entry.scanDepth).join('\n')
             : baseScanBuffer;
-        const haystack = step === 0 ? entryBaseBuffer : entryBaseBuffer + recursionBuffer;
+        const withInjections = options.injectedText ? entryBaseBuffer + '\n' + options.injectedText : entryBaseBuffer;
+        const haystack = step === 0 ? withInjections : withInjections + recursionBuffer;
 
         if (matchesEntry(haystack, entry)) {
           candidateKeys.add(entryKey);

@@ -800,6 +800,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     if (chatId !== nextId && ${Boolean(opts.helperRuntime)}) {
       pendingHelperSend?.finish(false);
       clearVirtualComposerInput();
+      if (CHAT.some(row => row?.__pendingUser)) window.__tavernGenerationBridge?.cancel();
     }
     chatId = nextId;
   }
@@ -1274,7 +1275,15 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         filter: typeof item.filter === 'function' ? item.filter : null,
       });
     }
-    return { uninject: () => uninjectPrompts(ids) };
+    const handle = { uninject: () => uninjectPrompts(ids) };
+    // 插件停用时只撤销自己的注入。后来的助手可能已用同一 id 更新了提示词。
+    const owned = ids.map(id => [id, INJECTED_PROMPTS.get(id)]);
+    Object.defineProperty(handle, 'releaseManaged', { value: () => {
+      for (const [id, prompt] of owned) {
+        if (INJECTED_PROMPTS.get(id) === prompt) INJECTED_PROMPTS.delete(id);
+      }
+    } });
+    return handle;
   }
   function uninjectPrompts(ids){
     if (!Array.isArray(ids)) return;
@@ -1401,6 +1410,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         widgetId: WID,
         type: 'tavern:updateScopedVars',
         scope: scope,
+        target: scope === 'chat' ? statWriteScope() : undefined,
         scriptId: scriptId,
         data: cloneDeep(data || {}),
       }, '*');
@@ -4674,6 +4684,33 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   } catch { /* Opaque floor frames use their own worldbook bridge. */ }
 
   let activeGenAbort = null;
+  function clearPendingGenerationUser(){
+    for (let i = CHAT.length - 1; i >= 0; i--){
+      if (CHAT[i] && CHAT[i].__pendingUser) CHAT.splice(i, 1);
+    }
+    LAST_MESSAGE_ID = CHAT.length > 0 ? (Number(CHAT[CHAT.length - 1].message_id) || 0) : 0;
+  }
+  function beginGenerationUser(userText){
+    clearPendingGenerationUser();
+    const nextId = CHAT.length > 0 ? LAST_MESSAGE_ID + 1 : 0;
+    CHAT.push({
+      message_id: nextId, name: USER, role: 'user', is_user: true, is_system: false,
+      is_hidden: false, mes: userText, message: userText, __pendingUser: true,
+    });
+    LAST_MESSAGE_ID = nextId;
+    return getLastMessageId();
+  }
+  // On a mixed turn the host owns dispatch. Only call local listeners here, never
+  // emitPairAndWait, which would also run every extension listener a second time.
+  if (IS_HELPER_RUNTIME) window.__tavernGenerationBridge = {
+    begin: beginGenerationUser,
+    emit: (event, ...args) => emitLocalAsync(event, args),
+    prompts: resolveActiveInjectedPrompts,
+    cancel(){
+      if (activeGenAbort) activeGenAbort.abort();
+      clearPendingGenerationUser();
+    }
+  };
   function isHostMessageSource(src) {
     return src === originalParent || src === window.parent || src === window;
   }
@@ -4737,24 +4774,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         activeGenAbort = controller;
         (async function(){
           try {
-            // Strip any stale pending user placeholder from an earlier cancelled send
-            for (let i = CHAT.length - 1; i >= 0; i--){
-              if (CHAT[i] && CHAT[i].__pendingUser) CHAT.splice(i, 1);
-            }
-            const nextId = CHAT.length > 0 ? (Number(CHAT[CHAT.length - 1].message_id) || 0) + 1 : 0;
-            CHAT.push({
-              message_id: nextId,
-              name: USER,
-              role: 'user',
-              is_user: true,
-              is_system: false,
-              is_hidden: false,
-              mes: userText,
-              message: userText,
-              __pendingUser: true,
-            });
-            LAST_MESSAGE_ID = nextId;
-            const userChatIndex = getLastMessageId();
+            const userChatIndex = beginGenerationUser(userText);
             const options = {
               automatic_trigger: false,
               quiet_prompt: false,
@@ -4842,7 +4862,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     }
     if (msg.type === 'tavern:chatChanged') {
       localExtras.clear();
-      SCOPED_VARS.chat = {};
+      SCOPED_VARS.chat = msg.variables && typeof msg.variables === 'object' ? cloneDeep(msg.variables) : {};
       switchHelperChat(msg.chatId || 'default');
       emitLocal(tavern_events.CHAT_CHANGED, [chatId]);
       return;
@@ -4878,12 +4898,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       if (typeof msg.activeGreetingIndex === 'number') writeGreetingIndex = msg.activeGreetingIndex;
       // P1-1: Sync latest turn into mutable CHAT & LAST_MESSAGE_ID before firing turn events
       const hadPendingUser = CHAT.some(function(m){ return Boolean(m && m.__pendingUser); });
-      if (hadPendingUser && (msg.turnCountChanged || msg.latestTurn)) {
-        for (let i = CHAT.length - 1; i >= 0; i--){
-          if (CHAT[i] && CHAT[i].__pendingUser) CHAT.splice(i, 1);
-        }
-        LAST_MESSAGE_ID = CHAT.length > 0 ? (Number(CHAT[CHAT.length - 1].message_id) || 0) : 0;
-      }
+      if (hadPendingUser && (msg.turnCountChanged || msg.latestTurn)) clearPendingGenerationUser();
       const prevLastId = LAST_MESSAGE_ID;
       let rolledBack = false;
       if (msg.latestTurn && typeof msg.latestTurn === 'object' && typeof msg.latestTurn.index === 'number') {

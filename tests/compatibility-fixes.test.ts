@@ -17,6 +17,9 @@ import { withHelperScriptIds } from '../src/core/helper-scripts.js';
 import { reloadSandboxDefaults, buildHelperScriptsStageHtml, buildSandboxedSrcDoc, sanitizeHelperScriptForInlineStage } from '../src/ui/sandbox-shim';
 import { createChatApiFetch, replyToApiProxy } from '../src/ui/sandbox-api-proxy';
 import { createContextEventSource, ST_EVENT_TYPES } from '../src/ui/st-context';
+import { beginExtensionCapture } from '../src/ui/compat/extension-effects';
+import { createHostSlashCommandRegistry } from '../src/ui/compat/host-slash-commands';
+import { installPanelBridge } from '../src/ui/compat/panel-bridge';
 import { proxyChatApi, validateExternalProxyTargetUrl } from '../src/agy/external-api-client.js';
 import { TavernStorage } from '../src/core/storage.js';
 import { handlePreInvocation } from '../src/agy/hook-pre-invocation.js';
@@ -70,6 +73,53 @@ function runStage(scripts: Parameters<typeof buildHelperScriptsStageHtml>[0] = [
 }
 
 describe('classic helper script stages', () => {
+  it('passes a custom command result through the actual helper composer exactly once and waits for the receipt', async () => {
+    const stage = runStage();
+    stage.ready();
+    const registry = createHostSlashCommandRegistry();
+    registry.registerSlashCommand('choice', () => '继续');
+    vi.stubGlobal('window', stage.frame);
+    try {
+      for (const ok of [true, false]) {
+        const finished = vi.fn();
+        const before = stage.posted.length;
+        const result = registry.executeSlashCommandsWithOptions('/choice | /setinput {{pipe}} || /trigger');
+        void result.then(finished);
+        await vi.waitFor(() => expect(stage.posted.slice(before).some(msg => msg.type === 'tavern:slash')).toBe(true));
+        const sends = stage.posted.slice(before).filter(msg => msg.type === 'tavern:slash');
+        expect(sends).toHaveLength(1);
+        expect(sends[0]).toMatchObject({ cmd: '/send 继续', triggerText: '继续' });
+        expect(finished).not.toHaveBeenCalled();
+        const { widgetId, requestId } = sends[0];
+        stage.message({ type: 'tavern:slashResult', widgetId, requestId, ok });
+        expect((await result).isError).toBe(!ok);
+      }
+    } finally { vi.unstubAllGlobals(); }
+  });
+  it('releases managed helper prompts without dropping a newer card prompt with the same id', async () => {
+    const stage = runStage();
+    stage.ready();
+    const host: Record<string, any> = { $: () => {} };
+    vi.stubGlobal('window', host);
+    vi.stubGlobal('document', { nodeType: 9 });
+    const remove = installPanelBridge({ contentWindow: stage.frame } as unknown as HTMLIFrameElement);
+    const extension = beginExtensionCapture('managed-prompt');
+    try {
+      host.injectPrompts([{ id: 'stale', content: 'old' }, { id: 'same', content: 'previous' }]);
+      host.TavernHelper.injectPrompts([{ id: 'more', content: 'obsolete' }]);
+      extension.finish();
+      host.injectPrompts([{ id: 'same', content: 'newer' }]);
+      extension.dispose();
+      stage.message({ type: 'tavern:prepareGeneration', requestId: 'prompts', userText: 'test' });
+      await vi.waitFor(() => expect(stage.posted.some(m => m.requestId === 'prompts')).toBe(true));
+      const result = stage.posted.find(m => m.requestId === 'prompts');
+      expect(result?.prompts.map((p: { content: string }) => p.content)).toEqual(['newer']);
+    } finally {
+      extension.dispose();
+      remove();
+      vi.unstubAllGlobals();
+    }
+  });
   it('executes static module declarations while preserving ordinary JavaScript text', async () => {
     const content = [
       "import 'https://imports.example/side.js';",

@@ -30,21 +30,35 @@ export function clearPlotHandoff(session: SessionRuntime): void {
   }
 }
 
+/** A delayed cancellation must leave any other active writer alone. */
+export function clearStagedSubmission(session: SessionRuntime): void {
+  // A failed IM stage must not make the next direct reply go to the previous IM chat.
+  // Once the turn is active, commitStoryTurn still needs that route for delivery.
+  const scope = session.stagedScriptPromptScope;
+  if (scope && scope.submissionId !== session.activeSubmissionId && session.lastTurnSource === 'im') {
+    session.lastTurnSource = undefined;
+    session.lastTurnImTarget = undefined;
+  }
+  session.stagedSidePaneInput = undefined;
+  session.stagedSidePaneInputAt = undefined;
+  session.stagedSubmissionId = undefined;
+  session.stagedPaneId = undefined;
+  session.stagedCompanionId = undefined;
+  session.stagedScriptPrompts = undefined;
+  session.stagedScriptPromptsAt = undefined;
+  session.stagedScriptPromptScope = undefined;
+}
+
 export function clearTurnHandoff(session: SessionRuntime): void {
+  clearStagedSubmission(session);
   session.lastUserInputForCommit = undefined;
   session.lastTurnPersona = undefined;
   session.directorOriginConversationId = undefined;
   session.pendingDirectorInput = undefined;
   session.pendingDirectorInputAt = undefined;
   session.pendingDirectorScriptPrompts = undefined;
-  session.stagedSidePaneInput = undefined;
-  session.stagedSidePaneInputAt = undefined;
-  session.stagedSubmissionId = undefined;
+  session.pendingDirectorPromptScope = undefined;
   session.activeSubmissionId = undefined;
-  session.stagedPaneId = undefined;
-  session.stagedCompanionId = undefined;
-  session.stagedScriptPrompts = undefined;
-  session.stagedScriptPromptsAt = undefined;
   session.lastTurnSource = undefined;
   session.lastTurnImTarget = undefined;
   session.directorTurnState = 'idle';

@@ -259,10 +259,22 @@ export interface ScopedVariablesBuckets {
 export interface ScriptInjectedPrompt {
   id: string;
   content: string;
+  /** Managed ST extensions use native position, role and scan semantics. */
+  native?: boolean;
+  /** Interceptor edits already have an explicit message order at the same depth. */
+  preserveOrder?: boolean;
   position?: 'in_chat' | 'before_char' | 'after_char' | 'none' | string;
   depth?: number;
   role?: 'system' | 'user' | 'assistant';
   should_scan?: boolean;
+}
+
+export interface ScriptPromptScope {
+  cardId: string;
+  chatSlot: string;
+  turnId: string | null;
+  submissionId: string;
+  text: string;
 }
 
 /** Which reusable subagent role a lease belongs to. The background analyzer is deliberately absent: it is disposable. */
@@ -345,8 +357,10 @@ export interface SessionRuntime {
   /** Prompt blocks injected by helper scripts (e.g. `injectPrompts`) during side-pane pre-generation hooks */
   stagedScriptPrompts?: ScriptInjectedPrompt[];
   stagedScriptPromptsAt?: number;
+  stagedScriptPromptScope?: ScriptPromptScope;
   /** Script-injected prompt blocks promoted by PreInvocation for the spawned writer subagent's SessionStart */
   pendingDirectorScriptPrompts?: ScriptInjectedPrompt[];
+  pendingDirectorPromptScope?: ScriptPromptScope;
   /** Fallback user message captured by PreInvocation in case story_commit_turn omits userMessage */
   lastUserInputForCommit?: string;
   /** Last issued handoff ID, retained after consumption so untagged/delayed writes cannot bypass it. */
@@ -889,6 +903,9 @@ export interface ManagedExtensionSourceMeta {
   updatedAt: string;
 }
 
+// 与 /version、脚本代理使用同一兼容基线。上游源码审计的版本不等于已实现的 API 版本。
+export const ST_COMPAT_VERSION = '1.13.5';
+
 export interface ManagedExtensionInfo {
   id: string;
   displayName: string;
@@ -898,6 +915,12 @@ export interface ManagedExtensionInfo {
   homePage?: string;
   jsFile: string;
   cssFile?: string;
+  loadingOrder?: number;
+  dependencies?: string[];
+  requires?: string[];
+  minimumClientVersion?: string;
+  generateInterceptor?: string;
+  hooks?: Partial<Record<'activate' | 'enable' | 'disable' | 'delete' | 'clean' | 'update' | 'install', string>>;
   enabled: boolean;
   sizeBytes: number;
   moduleCount?: number;

@@ -22,15 +22,20 @@ export function registerVariableActions(deps: Dependencies) {
       description: 'Replace the active chat metadata variables if the previous value still matches.',
       inputSchema: {
         cardId: z.string(), chatSlot: z.string(), previous: z.record(z.unknown()), variables: z.record(z.unknown()),
+        revision: z.string().min(1).optional(),
       },
       _meta: APP_ONLY_META,
     },
-    async ({ cardId, chatSlot, previous, variables }) => {
+    async ({ cardId, chatSlot, previous, variables, revision }) => {
       const config = storage.getConfig();
       if (cardId !== config.activeCardId || chatSlot !== (config.activeChatSlots?.[cardId] || 'default')) {
         throw new Error('聊天存档已切换');
       }
       const key = getActiveStoryKey(config);
+      if (revision && (storyLog.getFileRevision(key)?.revision !== revision ||
+          JSON.stringify(variables).length > MAX_SCOPED_VARS_JSON_CHARS)) {
+        return { content: [], structuredContent: { saved: false } };
+      }
       const session = storage.getSession(DEFAULT_SESSION_ID);
       const current = session.scopedVariables?.chatByStoryKey?.[key] ?? {};
       if (!isDeepStrictEqual(current, variables)) {

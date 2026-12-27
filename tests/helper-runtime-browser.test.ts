@@ -7,6 +7,22 @@ import { findLocalChromeBinary } from './local-chrome.js';
 
 const chrome = findLocalChromeBinary();
 
+it.skipIf(!chrome)('dispatches generation once with and without an active helper and cancels stale sends', async () => {
+  await runBrowserFixture('tests/st-extension-generation.fixture.tsx');
+}, 60_000);
+
+it.skipIf(!chrome)('starts and unloads managed extensions in the sidebar without helper scripts', async () => {
+  await runBrowserFixture('tests/st-extension-runtime.fixture.tsx');
+}, 60_000);
+
+it.skipIf(!chrome)('preserves native extension controls and status at narrow and wide widths', async () => {
+  await runBrowserFixture('tests/extension-settings.fixture.tsx');
+}, 60_000);
+
+it.skipIf(!chrome)('keeps debounced settings and ST REST writes consistent in the mounted sidebar', async () => {
+  await runBrowserFixture('tests/st-rest-save.fixture.tsx');
+}, 60_000);
+
 it.skipIf(!chrome)('routes helper sends through the mounted host and surfaces Companion failures', async () => {
   await runBrowserFixture('tests/helper-runtime.fixture.tsx');
 }, 60_000);

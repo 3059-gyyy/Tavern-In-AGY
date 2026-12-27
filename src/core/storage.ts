@@ -1450,6 +1450,22 @@ export class TavernStorage {
       const homeRepo = isDirectUrlSource ? null : extractGitRepoFromHomePage(homePage);
       const repoUrl = sourceMeta?.repoUrl || homeRepo?.repoUrl;
       const branch = sourceMeta?.branch || homeRepo?.branch;
+      const loadingOrder = Number.parseInt(String(manifest.loading_order), 10);
+      const names = (raw: unknown) => Array.isArray(raw)
+        ? raw.filter((value): value is string => typeof value === 'string').map(value => value.trim()).filter(Boolean)
+        : [];
+      const dependencies = names(manifest.dependencies);
+      const requires = names(manifest.requires);
+      const minimumClientVersion = typeof manifest.minimum_client_version === 'string'
+        ? manifest.minimum_client_version.trim() : '';
+      const interceptor = manifest.generate_interceptor ?? manifest.generation_interceptor;
+      const hooks: NonNullable<ManagedExtensionInfo['hooks']> = {};
+      if (manifest.hooks && typeof manifest.hooks === 'object') {
+        for (const name of ['activate', 'enable', 'disable', 'delete', 'clean', 'update', 'install'] as const) {
+          const fn = (manifest.hooks as Record<string, unknown>)[name];
+          if (typeof fn === 'string' && fn.trim()) hooks[name] = fn.trim();
+        }
+      }
       out.push({
         id: entry,
         displayName: String(manifest.display_name || entry),
@@ -1459,6 +1475,12 @@ export class TavernStorage {
         ...(homePage ? { homePage } : {}),
         jsFile: jsClean,
         cssFile: validCss,
+        ...(Number.isFinite(loadingOrder) ? { loadingOrder } : {}),
+        ...(dependencies.length ? { dependencies } : {}),
+        ...(requires.length ? { requires } : {}),
+        ...(minimumClientVersion ? { minimumClientVersion } : {}),
+        ...(typeof interceptor === 'string' && interceptor.trim() ? { generateInterceptor: interceptor.trim() } : {}),
+        ...(Object.keys(hooks).length ? { hooks } : {}),
         enabled: Boolean(cfgMap[entry]?.enabled),
         sizeBytes,
         moduleCount: Math.max(1, moduleFiles.length),
@@ -1893,6 +1915,7 @@ export class TavernStorage {
     const backupDir = path.resolve(baseDir, `.bak-${extId}-${swapNonce}`);
     fs.mkdirSync(stagingDir, { recursive: true });
     let movedExistingToBackup = false;
+    let installed = false;
     try {
       for (const f of files) {
         const dest = path.resolve(stagingDir, f.relPath);
@@ -1922,6 +1945,16 @@ export class TavernStorage {
         movedExistingToBackup = true;
       }
       renameWithRetry(stagingDir, targetDir);
+      installed = true;
+
+      // 先从最终目录重读清单并确认配置写入。提前删除备份会让最后一步失败的更新无法恢复。
+      this.managedExtScanCache.delete(extId);
+      const info = this.listManagedExtensions().find((item) => item.id === extId);
+      if (!info) throw new Error('扩展写入完成但校验失败');
+      const cfgMap = this.getConfig().managedExtensions ?? {};
+      if (opts?.preserveEnabled || !(extId in cfgMap)) {
+        this.saveConfig({ managedExtensions: { ...cfgMap, [extId]: { enabled: prevEnabled } } });
+      }
       if (movedExistingToBackup) {
         try {
           fs.rmSync(backupDir, { recursive: true, force: true });
@@ -1929,30 +1962,16 @@ export class TavernStorage {
           // ignore best-effort backup cleanup
         }
       }
+      return { info };
     } catch (err) {
-      if (movedExistingToBackup && !fs.existsSync(targetDir) && fs.existsSync(backupDir)) {
-        try {
-          renameWithRetry(backupDir, targetDir);
-        } catch {
-          // ignore rollback failure
-        }
+      this.managedExtScanCache.delete(extId);
+      if (installed) renameWithRetry(targetDir, stagingDir);
+      if (movedExistingToBackup) {
+        renameWithRetry(backupDir, targetDir);
       }
       try { fs.rmSync(stagingDir, { recursive: true, force: true }); } catch { /* ignore */ }
       throw err;
     }
-
-    const cfgMap = this.getConfig().managedExtensions ?? {};
-    if (opts?.preserveEnabled) {
-      this.saveConfig({ managedExtensions: { ...cfgMap, [extId]: { enabled: prevEnabled } } });
-    } else if (!(extId in cfgMap)) {
-      this.saveConfig({ managedExtensions: { ...cfgMap, [extId]: { enabled: false } } });
-    }
-
-    this.managedExtScanCache.delete(extId);
-    const info = this.listManagedExtensions().find((item) => item.id === extId);
-    if (!info) throw new Error('扩展写入完成但校验失败');
-
-    return { info };
   }
 
   deleteManagedExtension(id: string): boolean {

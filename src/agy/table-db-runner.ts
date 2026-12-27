@@ -1352,6 +1352,7 @@ export function buildPromotedLorebook(params: {
   lorebooks: Lorebook[];
   promoted: ReadonlyArray<{ bookId: string; uid: string; comment: string }>;
   scanMessages: ReadonlyArray<string>;
+  injectedText?: string;
 }): Lorebook | null {
   const { card, lorebooks, promoted, scanMessages } = params;
   const books = card.embeddedLorebook ? [card.embeddedLorebook, ...lorebooks] : lorebooks;
@@ -1359,6 +1360,7 @@ export function buildPromotedLorebook(params: {
 
   const scan = scanLorebooks(books, {
     recentMessages: [...scanMessages],
+    injectedText: params.injectedText,
     currentTurn: 1,
     cooldownTurns: 0,
     injectedLorebookTurns: {},

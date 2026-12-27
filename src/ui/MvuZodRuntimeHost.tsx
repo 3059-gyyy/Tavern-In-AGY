@@ -19,8 +19,10 @@ import {
   type SandboxStatUpdate,
 } from './sandbox-shim';
 import type { CardFrontendPayload } from './TavernFrontendHost';
+import type { HelperGenerationBridge } from './compat/extension-generation';
 
 export interface MvuZodRuntimeHandle {
+  generationBridge: () => HelperGenerationBridge | undefined;
   previewSettlement: (turnId: string) => void;
   clickButton: (scriptId: string, buttonName: string) => void;
   prepareGeneration: (userText: string, generationType?: string) => Promise<ScriptInjectedPrompt[]>;
@@ -106,6 +108,10 @@ export function MvuZodRuntimeHost({
   const pendingPreparesRef = useRef(new Map<string, { resolve: (prompts: ScriptInjectedPrompt[]) => void; timer: number }>());
   const prepareSeqRef = useRef(0);
   useImperativeHandle(ref, () => ({
+    generationBridge() {
+      const target = iframeRef.current?.contentWindow;
+      return (target as (Window & { __tavernGenerationBridge?: HelperGenerationBridge }) | null)?.__tavernGenerationBridge;
+    },
     previewSettlement(turnId) {
       if (onSettlementPreview) iframeRef.current?.contentWindow?.postMessage({ type: 'tavern:previewSettlement', turnId }, '*');
     },

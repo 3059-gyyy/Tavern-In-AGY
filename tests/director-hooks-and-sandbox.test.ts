@@ -1115,6 +1115,7 @@ describe('sandbox-shim inline script escape safety', () => {
     const scopedMsg = frameA.posted.find((m) => m.type === 'tavern:updateScopedVars');
     expect(scopedMsg).toBeDefined();
     expect(scopedMsg?.scope).toBe('chat');
+    expect(scopedMsg?.target).toMatchObject({ chatSlot: expect.any(String) });
     expect(scopedMsg?.widgetId).toBe('w-a');
     expect(frameA.posted.some((m) => m.type === 'tavern:updateStat')).toBe(false);
     expect(aEvents).toBe(1); // local write emits once

@@ -3,8 +3,10 @@
 // 扩展脚本改写和模块加载分别看 compat/extension-rewrite.ts 和 compat/extension-graph.ts。
 
 import type { NativeWorldInfo } from './world-info';
+import { ST_COMPAT_VERSION } from '../core/types';
 import { callAppTool, type AppRpcClient } from './app-rpc';
 import { base64ToUint8Array, blobToBase64 } from './compat/binary';
+import { createStChatRoutes, saveStSettings, type StSaveDeps } from './compat/st-rest-save';
 
 export {
   disposeManagedExtensionGraph, linkManagedExtensionModuleGraph, executeManagedExtensionModuleGraph,
@@ -12,8 +14,7 @@ export {
 } from './compat/extension-graph';
 export { rewriteManagedExtensionModuleJs, rewriteStInternalModuleScript } from './compat/extension-rewrite';
 
-export interface StApiProxyDeps {
-  getApp: () => AppRpcClient | null;
+export interface StApiProxyDeps extends StSaveDeps {
   readWorldInfo: (name: string) => Promise<NativeWorldInfo | null>;
   saveWorldInfo: (name: string, data: NativeWorldInfo) => Promise<string | void>;
   deleteWorldInfo?: (name: string) => Promise<boolean | void>;
@@ -30,8 +31,6 @@ export interface StApiProxyDeps {
     tags?: string[];
   } | null;
   getChatSlots: () => Array<{ slotId: string; title?: string; turnCount: number; updatedAt?: string }>;
-  getChatBuffer: () => Array<Record<string, unknown>>;
-  onAfterSaveChat?: () => void;
 }
 
 export function resolveEffectiveHostBaseUrl(baseUri?: string, winOrigin?: string): string {
@@ -437,6 +436,7 @@ export function createStApiFetch(
   deps: StApiProxyDeps,
   baseUrl: string,
 ): typeof fetch {
+  const chats = createStChatRoutes(deps);
   return async (input, init) => {
     const request = typeof input === 'object' && 'url' in input ? input : undefined;
     const raw = request?.url ?? String(input);
@@ -525,7 +525,7 @@ export function createStApiFetch(
 
     if (pathname === '/version' && (method === 'GET' || method === 'POST')) {
       return Response.json({
-        pkgVersion: '1.13.5',
+        pkgVersion: ST_COMPAT_VERSION,
         gitBranch: 'release',
         commitHash: 'tavern-in-agy',
       });
@@ -621,19 +621,10 @@ export function createStApiFetch(
     }
 
     // 3. Chats get / save
-    if (pathname === '/api/chats/get' && method === 'POST') {
-      const card = deps.getActiveCard();
-      const header = {
-        user_name: 'User',
-        character_name: card?.name ?? 'Character',
-        create_date: new Date().toISOString(),
-        chat_metadata: {},
-      };
-      return Response.json([header, ...deps.getChatBuffer()]);
-    }
-    if (pathname === '/api/chats/save' && method === 'POST') {
-      deps.onAfterSaveChat?.();
-      return Response.json({ result: 'ok' });
+    if (method === 'POST' && (pathname === '/api/chats/get' || pathname === '/api/chats/save')) {
+      const body = await readJsonBody(input, init);
+      signal?.throwIfAborted();
+      return pathname === '/api/chats/get' ? chats.get(body) : chats.save(body);
     }
 
     // 4. Local user files / images list, read, upload & delete
@@ -772,10 +763,9 @@ export function createStApiFetch(
       });
     }
     if (pathname === '/api/settings/get' && method === 'POST') {
-      const extSettings =
-        typeof window !== 'undefined'
-          ? ((window as unknown as { extension_settings?: Record<string, unknown> }).extension_settings ?? {})
-          : {};
+      const extSettings = deps.getExtensionSettings?.() ?? (typeof window !== 'undefined'
+        ? ((window as unknown as { extension_settings?: Record<string, unknown> }).extension_settings ?? {})
+        : {});
       return Response.json({
         settings: JSON.stringify({ extension_settings: extSettings }),
         world_names: deps.getWorldbookNames ? deps.getWorldbookNames() : [],
@@ -784,8 +774,9 @@ export function createStApiFetch(
       });
     }
     if (pathname === '/api/settings/save' && method === 'POST') {
-      deps.onAfterSaveChat?.();
-      return Response.json({ result: 'ok' });
+      const body = await readJsonBody(input, init);
+      signal?.throwIfAborted();
+      return saveStSettings(deps, body);
     }
     if (pathname === '/api/extensions/update' || pathname.startsWith('/api/plugins/') || pathname === '/api/characters/import' || pathname === '/api/characters/delete') {
       return Response.json({

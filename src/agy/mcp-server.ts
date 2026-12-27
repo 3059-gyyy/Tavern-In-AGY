@@ -1416,6 +1416,8 @@ server.registerTool(
       structuredContent: {
         delta: true,
         committedTurn: committed.slimCommittedTurn,
+        storyScope: committed.storyScope,
+        storyRevision: committed.storyRevision,
         sessionState: committed.sessionState,
         statData: committed.statData,
         latestOptions: committed.latestOptions,

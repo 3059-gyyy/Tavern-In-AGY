@@ -1,11 +1,13 @@
 import React, { useRef, useState } from 'react';
 import type { ManagedExtensionInfo, ManagedExtensionUpdateCheck } from '../core/types';
+import type { ManagedExtensionStatus } from './compat/extension-lifecycle';
 
 interface ManagedExtensionsSettingsProps {
   extensions: ManagedExtensionInfo[];
   hostMountEnabled: boolean;
   loadedIds: string[];
   errors: Record<string, string>;
+  statuses?: Record<string, ManagedExtensionStatus>;
   updateChecks?: Record<string, ManagedExtensionUpdateCheck>;
   busy?: boolean;
   onToggle: (id: string, enabled: boolean) => Promise<void>;
@@ -16,6 +18,10 @@ interface ManagedExtensionsSettingsProps {
   onUpdateAll?: () => Promise<void>;
   onDelete?: (id: string) => Promise<void>;
 }
+
+const statusLabels = {
+  loading: '加载中', ready: '可用', missing: '缺少依赖', failed: '激活失败', reload: '需要刷新侧栏',
+} satisfies Record<ManagedExtensionStatus['state'], string>;
 
 function sanitizeSafeExternalHref(raw?: string): string | null {
   if (!raw || typeof raw !== 'string') return null;
@@ -36,6 +42,7 @@ export function ManagedExtensionsSettings({
   hostMountEnabled,
   loadedIds,
   errors,
+  statuses = {},
   updateChecks = {},
   busy = false,
   onToggle,
@@ -56,9 +63,10 @@ export function ManagedExtensionsSettings({
   const [updatingId, setUpdatingId] = useState<string | null>(null);
   const [updatingAll, setUpdatingAll] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [toggling, setToggling] = useState(false);
 
   const actionBusy =
-    busy || importing || installingUrl || checkingUpdates || updatingAll || updatingId !== null;
+    busy || importing || installingUrl || checkingUpdates || updatingAll || updatingId !== null || toggling;
   const updatableCount = extensions.filter((e) => updateChecks[e.id]?.hasUpdate).length;
 
   const submitInstallUrl = async () => {
@@ -232,8 +240,11 @@ export function ManagedExtensionsSettings({
       ) : (
         <div className="st-prompt-list" style={{ marginTop: 8, minWidth: 0, maxWidth: '100%' }}>
           {extensions.map((ext) => {
-            const isLoaded = loadedIds.includes(ext.id);
-            const err = errors[ext.id];
+            const status = statuses[ext.id];
+            const state = status?.state === 'reload' ? 'reload'
+              : !ext.enabled || !hostMountEnabled ? undefined
+              : status?.state ?? (errors[ext.id] ? 'failed' : loadedIds.includes(ext.id) ? 'ready' : 'loading');
+            const detail = state && (status?.message || (state === 'failed' ? errors[ext.id] : undefined));
             const check = updateChecks[ext.id];
             const kb = Math.max(1, Math.round(ext.sizeBytes / 1024));
             const confirming = confirmDeleteId === ext.id;
@@ -248,7 +259,7 @@ export function ManagedExtensionsSettings({
             return (
               <div
                 key={ext.id}
-                className={`st-prompt-row${ext.enabled ? '' : ' disabled'}`}
+                className={`st-prompt-row managed-extension-row${ext.enabled ? '' : ' disabled'}`}
                 style={{ minWidth: 0, maxWidth: '100%' }}
               >
                 <div
@@ -288,7 +299,9 @@ export function ManagedExtensionsSettings({
                         @{shortSha}
                       </code>
                     )}
-                    {isLoaded && <span className="muted">· 运行中</span>}
+                    <span className="managed-extension-status" role="status" data-state={state}>
+                      {state ? statusLabels[state] : ext.enabled ? '总开关已关闭' : '未启用'}
+                    </span>
                     {externalHref && (
                       <a
                         href={externalHref}
@@ -335,18 +348,18 @@ export function ManagedExtensionsSettings({
                       {ext.description}
                     </span>
                   )}
-                  {err && (
+                  {detail && (
                     <span
                       style={{
                         fontSize: 11,
-                        color: 'var(--ink-danger, #e53e3e)',
+                        color: state === 'failed' ? 'var(--ink-danger, #e53e3e)' : 'var(--ink-text)',
                         overflowWrap: 'anywhere',
                         wordBreak: 'break-word',
                         maxWidth: '100%',
                         whiteSpace: 'normal',
                       }}
                     >
-                      加载异常：{err}
+                      {detail}
                     </span>
                   )}
                 </div>
@@ -373,9 +386,17 @@ export function ManagedExtensionsSettings({
                   <label className="st-switch" title={`启用 ${ext.displayName}`}>
                     <input
                       type="checkbox"
+                      aria-label={`启用 ${ext.displayName}`}
                       disabled={actionBusy}
                       checked={ext.enabled}
-                      onChange={(e) => void onToggle(ext.id, e.currentTarget.checked)}
+                      onChange={async (e) => {
+                        setToggling(true);
+                        try {
+                          await onToggle(ext.id, e.currentTarget.checked);
+                        } finally {
+                          setToggling(false);
+                        }
+                      }}
                     />
                     <span className="st-slider" />
                   </label>

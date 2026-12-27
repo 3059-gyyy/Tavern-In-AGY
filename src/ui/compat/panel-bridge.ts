@@ -1,6 +1,7 @@
 /// <reference types="vite/client" />
 import jquerySource from 'jquery/dist/jquery.min.js?raw';
 import jqueryLicense from 'jquery/LICENSE.txt?raw';
+import { hasExtensionCapture, trackExtensionEffect } from './extension-effects';
 
 // 共享面板和每个 iframe 的生命周期不同。卸载卡片只清理自己的挂载，保留宿主 jQuery 和其他卡片的监听。
 
@@ -304,6 +305,22 @@ export function installPanelBridge(frame: HTMLIFrameElement) {
       });
     }
   }
+  // 宿主扩展可以借用当前助手的 injectPrompts。切卡后不能让清理句柄继续持有旧 iframe。
+  const promptReleases = new Set<() => void>();
+  cleanup.push(() => { for (const release of promptReleases) release(); promptReleases.clear(); });
+  function trackedInject(inject: Function) {
+    return function (this: unknown, ...args: unknown[]) {
+      const handle = inject.apply(this, args);
+      if (typeof handle?.releaseManaged === 'function' && !disposed && hasExtensionCapture()) {
+        const release = trackExtensionEffect(() => {
+          promptReleases.delete(release);
+          handle.releaseManaged();
+        });
+        promptReleases.add(release);
+      }
+      return handle;
+    };
+  }
   for (const name of [
     'Mvu', 'EjsTemplate', 'z', '_', 'YAML',
     'TavernHelper', 'registerMvuSchema', 'registerVariableSchema', 'initializeGlobal', 'waitGlobalInitialized',
@@ -331,7 +348,19 @@ export function installPanelBridge(frame: HTMLIFrameElement) {
     if (name in host) continue;
     const get = () => {
       const child = frame.contentWindow as unknown as Record<string, unknown> | null;
-      return child?.[name] ?? (child?.TavernHelper as Record<string, unknown> | undefined)?.[name];
+      const value = child?.[name] ?? (child?.TavernHelper as Record<string, unknown> | undefined)?.[name];
+      if (hasExtensionCapture()) {
+        if (name === 'injectPrompts' && typeof value === 'function') return trackedInject(value);
+        if (name === 'TavernHelper' && value && typeof value === 'object') {
+          return new Proxy(value, {
+            get(target, key, receiver) {
+              const member = Reflect.get(target, key, receiver);
+              return key === 'injectPrompts' && typeof member === 'function' ? trackedInject(member) : member;
+            },
+          });
+        }
+      }
+      return value;
     };
     Object.defineProperty(host, name, { configurable: true, get });
     cleanup.push(() => {

@@ -1083,6 +1083,51 @@ body {
   flex-shrink: 0;
 }
 
+.managed-extension-status {
+  font-size: 11px;
+  color: var(--ink-text-muted);
+}
+.managed-extension-status[data-state="ready"] {
+  color: var(--ink-accent);
+}
+.managed-extension-status:is([data-state="missing"], [data-state="reload"]) {
+  color: var(--ink-text-bright);
+  font-weight: 600;
+}
+.managed-extension-status[data-state="failed"] {
+  color: var(--ink-danger);
+}
+
+/* 槽内可能有扩展自带的定宽表格，只让对应槽横向滚动。空槽不占设置页空间。 */
+.extension-settings-slots:not([hidden]):has(> :not(:empty)) {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+.extension-settings-slots:has(> :empty + :empty),
+.extension-settings-slots > :empty {
+  display: none;
+}
+.extension-settings-slots > div {
+  flex: 1 1 300px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-wrap: anywhere;
+}
+@container (max-width: 400px) {
+  .managed-extension-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .managed-extension-row .st-prompt-right {
+    justify-content: flex-end;
+  }
+}
+
 .st-token-num {
   min-width: 28px;
   text-align: right;

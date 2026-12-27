@@ -6,6 +6,7 @@ import {
 } from '../core/discord-formatter.js';
 import { formatImTurnOutput } from '../core/im-formatter.js';
 import type { TavernStorage } from '../core/storage.js';
+import { clearStagedSubmission } from '../core/story-turn-handoff.js';
 import {
   resolveImBridgeConfig,
   type ImBridgeConfig,
@@ -155,6 +156,7 @@ export function stageImInboundTurn(
 ): string {
   const shared = storage.getSession('default');
   const now = Date.now();
+  if (shared.stagedScriptPromptScope) clearStagedSubmission(shared);
   shared.stagedSidePaneInput = msg.text.trim();
   shared.stagedSidePaneInputAt = now;
   shared.stagedSubmissionId = undefined;

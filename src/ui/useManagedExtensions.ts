@@ -1,77 +1,21 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react';
+import { useEffect, useMemo, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react';
 import type { AppClient, BootstrapData } from './app-model';
 import { callAppTool } from './app-rpc';
 import type { ManagedExtensionInfo, ManagedExtensionUpdateCheck } from '../core/types';
-import { executeManagedExtensionModuleGraph, resolveEffectiveHostBaseUrl } from './st-api-proxy';
+import { resolveEffectiveHostBaseUrl } from './st-api-proxy';
+import {
+  ManagedExtensionRuntime, extensionRevision, type ExtensionHost, type ManagedExtensionStatus,
+} from './compat/extension-lifecycle';
 import { ensureHostDomCompatShims } from './host-compat';
 import { ST_EVENT_TYPES, type createContextEventSource } from './st-context';
 import type { StageUpload } from './upload';
 
 // 资源与侧栏同寿命。先注册卸载清理，再挂载兼容环境；扩展的加载要等 DOM 补丁生效。
 export function useExtensionSession() {
-  const managedExtLoadedRef = useRef<Set<string>>(new Set());
-  const managedExtLoadingRef = useRef<Set<string>>(new Set());
-  const managedExtAttemptedRef = useRef<Set<string>>(new Set());
-  const managedExtGraphCleanupsRef = useRef<Map<string, () => void>>(new Map());
-  const managedExtMountedRef = useRef(true);
+  const [runtime] = useState(() => new ManagedExtensionRuntime());
   const hostMountEnabledRef = useRef(false);
-  const disposeManagedExtGraphs = useCallback((extId?: string) => {
-    if (!extId) {
-      for (const cleanup of managedExtGraphCleanupsRef.current.values()) {
-        try {
-          cleanup();
-        } catch {
-          // ignore
-        }
-      }
-      managedExtGraphCleanupsRef.current.clear();
-      return;
-    }
-    const cleanup = managedExtGraphCleanupsRef.current.get(extId);
-    if (cleanup) {
-      try {
-        cleanup();
-      } catch {
-        // ignore
-      }
-      managedExtGraphCleanupsRef.current.delete(extId);
-    }
-  }, []);
-  const removeManagedExtStyleTags = useCallback((extId?: string) => {
-    if (typeof document === 'undefined') return;
-    const styles = document.head.querySelectorAll<HTMLStyleElement>(
-      'style[data-tavern-managed-ext]',
-    );
-    styles.forEach((el) => {
-      if (!extId || el.dataset.tavernManagedExt === extId) {
-        el.remove();
-      }
-    });
-  }, []);
-  useEffect(() => {
-    managedExtMountedRef.current = true;
-    return () => {
-      managedExtMountedRef.current = false;
-      disposeManagedExtGraphs();
-      removeManagedExtStyleTags();
-    };
-  }, [disposeManagedExtGraphs, removeManagedExtStyleTags]);
-  const clearManagedExtAttempted = useCallback((extId?: string) => {
-    if (!extId) {
-      managedExtAttemptedRef.current.clear();
-      return;
-    }
-    const prefix = `${extId}:`;
-    for (const key of Array.from(managedExtAttemptedRef.current)) {
-      if (key.startsWith(prefix)) {
-        managedExtAttemptedRef.current.delete(key);
-      }
-    }
-  }, []);
-  return {
-    managedExtLoadedRef, managedExtLoadingRef, managedExtAttemptedRef, managedExtGraphCleanupsRef,
-    managedExtMountedRef, hostMountEnabledRef, clearManagedExtAttempted, disposeManagedExtGraphs, removeManagedExtStyleTags,
-  };
+  useEffect(() => () => runtime.dispose(), [runtime]);
+  return { runtime, hostMountEnabledRef };
 }
 
 interface ManagedExtensionOptions {
@@ -81,148 +25,76 @@ interface ManagedExtensionOptions {
   latestDataForProxyRef: RefObject<BootstrapData | null>;
   setStatusMsg: (message: string) => void;
   hostMountEnabled: boolean;
+  settingsState: 'loading' | 'ready' | 'failed';
   eventSource: ReturnType<typeof createContextEventSource>;
   stageUploadText: StageUpload;
+  beginExtensionCapture: ExtensionHost['beginExtensionCapture'];
 }
 
 export function useManagedExtensions(
   session: ReturnType<typeof useExtensionSession>,
-  { appRef, data, setData, latestDataForProxyRef, setStatusMsg, hostMountEnabled, eventSource, stageUploadText }: ManagedExtensionOptions,
+  { appRef, data, setData, latestDataForProxyRef, setStatusMsg, hostMountEnabled, settingsState, eventSource, stageUploadText, beginExtensionCapture }: ManagedExtensionOptions,
 ) {
-  const {
-    managedExtLoadedRef, managedExtLoadingRef, managedExtAttemptedRef, managedExtGraphCleanupsRef,
-    managedExtMountedRef, hostMountEnabledRef, clearManagedExtAttempted, disposeManagedExtGraphs, removeManagedExtStyleTags,
-  } = session;
+  const { runtime, hostMountEnabledRef } = session;
+  const activation = useRef<{ ready: Promise<void>; finish: () => void } | null>(null);
   const [loadedManagedExtIds, setLoadedManagedExtIds] = useState<string[]>([]);
-  const [managedExtErrors, setManagedExtErrors] = useState<Record<string, string>>({});
+  const [managedExtStatuses, setManagedExtStatuses] = useState<Record<string, ManagedExtensionStatus>>({});
+  const managedExtErrors = useMemo(() => Object.fromEntries(Object.entries(managedExtStatuses)
+    .filter(([, status]) => status.state === 'failed' || status.state === 'missing')
+    .map(([id, status]) => [id, status.message ?? '扩展不可用'])), [managedExtStatuses]);
   const [managedExtUpdateChecks, setManagedExtUpdateChecks] = useState<
     Record<string, ManagedExtensionUpdateCheck>
   >({});
-  const enabledManagedExtSig = useMemo(
-    () =>
-      (data?.managedExtensions ?? [])
-        .filter((e) => e.enabled)
-        .map((e) => `${e.id}:${e.version}:${e.sizeBytes}:${e.commitSha ?? ''}:${e.updatedAt ?? ''}`)
-        .join('|'),
-    [data?.managedExtensions],
-  );
+  // 消息刷新也会重建 extensions 数组。只在清单、开关或版本改变后重新协调加载。
+  const manifestSignature = useMemo(() => JSON.stringify(
+    (data?.managedExtensions ?? []).map(ext => [ext.enabled, extensionRevision(ext)]),
+  ), [data?.managedExtensions]);
 
-  // Load enabled managed native SillyTavern third-party extensions (single bundle or multi-file ESM graph) when host DOM mount is allowed
   useEffect(() => {
-    const allExts = latestDataForProxyRef.current?.managedExtensions ?? [];
-    for (const ext of allExts) {
-      if (!ext.enabled) {
-        clearManagedExtAttempted(ext.id);
-        disposeManagedExtGraphs(ext.id);
-        removeManagedExtStyleTags(ext.id);
-      }
-    }
-    if (!hostMountEnabled) {
-      clearManagedExtAttempted();
-      disposeManagedExtGraphs();
-      removeManagedExtStyleTags();
-      return;
-    }
-    if (!enabledManagedExtSig) return;
     const app = appRef.current;
-    if (!app) return;
-    ensureHostDomCompatShims();
-    const isExtStillDesired = (targetId: string): boolean => {
-      if (!managedExtMountedRef.current || !hostMountEnabledRef.current) return false;
-      const list = latestDataForProxyRef.current?.managedExtensions ?? [];
-      return list.some((item) => item.id === targetId && item.enabled);
-    };
-    const enabledList = allExts.filter((e) => e.enabled);
-    for (const ext of enabledList) {
-      const attemptKey = `${ext.id}:${ext.version}:${ext.sizeBytes}:${ext.commitSha ?? ''}:${ext.updatedAt ?? ''}`;
-      if (
-        managedExtLoadedRef.current.has(ext.id) ||
-        managedExtLoadingRef.current.has(ext.id) ||
-        managedExtAttemptedRef.current.has(attemptKey)
-      ) {
-        continue;
-      }
-      managedExtAttemptedRef.current.add(attemptKey);
-      managedExtLoadingRef.current.add(ext.id);
-      void (async () => {
-        try {
-          const res = await callAppTool(app, 'story_app_managed_extension', {
-            action: 'readModules',
-            id: ext.id,
-          });
-          if (!isExtStillDesired(ext.id)) {
-            return;
-          }
-          const sc = (res?.structuredContent ?? {}) as {
-            ok?: boolean;
-            entryJsFile?: string;
-            modules?: Record<string, string>;
-            css?: string;
-          };
-          if (res?.isError || !sc.ok || !sc.modules) {
-            throw new Error(`读取 ${ext.id} 模块包失败`);
-          }
-          if (sc.css) {
-            let existingStyle: HTMLStyleElement | null = null;
-            document.head
-              .querySelectorAll<HTMLStyleElement>('style[data-tavern-managed-ext]')
-              .forEach((el) => {
-                if (el.dataset.tavernManagedExt === ext.id) {
-                  existingStyle = el;
-                }
-              });
-            if (existingStyle) {
-              (existingStyle as HTMLStyleElement).textContent = sc.css;
-            } else {
-              const style = document.createElement('style');
-              style.dataset.tavernManagedExt = ext.id;
-              style.textContent = sc.css;
-              document.head.appendChild(style);
-            }
-          }
-          disposeManagedExtGraphs(ext.id);
-          const executed = await executeManagedExtensionModuleGraph(
-            { id: ext.id, jsFile: sc.entryJsFile || ext.jsFile },
-            sc.modules,
-            new URL(
-              resolveEffectiveHostBaseUrl(
-                document.baseURI,
-                typeof window.origin === 'string' ? window.origin : undefined,
-              ),
-            ).origin,
-          );
-          if (!isExtStillDesired(ext.id)) {
-            executed.dispose();
-            removeManagedExtStyleTags(ext.id);
-            return;
-          }
-          managedExtGraphCleanupsRef.current.set(ext.id, executed.dispose);
-          managedExtLoadedRef.current.add(ext.id);
-          setLoadedManagedExtIds((prev) => (prev.includes(ext.id) ? prev : [...prev, ext.id]));
-          setManagedExtErrors((prev) => {
-            if (!(ext.id in prev)) return prev;
-            const next = { ...prev };
-            delete next[ext.id];
-            return next;
-          });
-          void eventSource.emit(ST_EVENT_TYPES.APP_READY);
-        } catch (err) {
-          if (isExtStillDesired(ext.id)) {
-            setManagedExtErrors((prev) => ({ ...prev, [ext.id]: err instanceof Error ? err.message : String(err) }));
-          }
-        } finally {
-          managedExtLoadingRef.current.delete(ext.id);
-        }
-      })();
+    const all = latestDataForProxyRef.current?.managedExtensions ?? [];
+    const hasEnabled = hostMountEnabled && all.some(ext => ext.enabled);
+    // 首次渲染到 APP_READY 之间已经可以点击发送。等待本次激活，避免漏掉首轮注入。
+    // 如果读取设置或加载模块时切换了开关，只有最后一批完成后才能放行。
+    if (hasEnabled && !activation.current) {
+      let finish!: () => void;
+      const ready = new Promise<void>(resolve => { finish = resolve; });
+      activation.current = { ready, finish };
     }
-  }, [
-    hostMountEnabled,
-    enabledManagedExtSig,
-    clearManagedExtAttempted,
-    disposeManagedExtGraphs,
-    removeManagedExtStyleTags,
-    eventSource,
-  ]);
+    if (hostMountEnabled && settingsState === 'loading') return;
+    if (hasEnabled && settingsState === 'failed') setStatusMsg('扩展设置读取失败，已暂停加载托管扩展。请刷新侧栏重试。');
+    const enabled = hostMountEnabled && settingsState === 'ready' && !!app;
+    if (enabled) ensureHostDomCompatShims();
+    let current = true;
+    void runtime.reconcile(all, enabled, {
+      origin: new URL(resolveEffectiveHostBaseUrl(document.baseURI, window.origin)).origin,
+      beginExtensionCapture,
+      readModules: async id => {
+        if (!app || !hostMountEnabledRef.current) throw new Error('已关闭扩展挂载');
+        const res = await callAppTool(app, 'story_app_managed_extension', { action: 'readModules', id });
+        const sc = res?.structuredContent as {
+          ok?: boolean; info?: ManagedExtensionInfo; entryJsFile?: string;
+          modules?: Record<string, string>; css?: string;
+        } | undefined;
+        if (res?.isError || !sc?.ok || !sc.modules) throw new Error(`读取 ${id} 模块包失败`);
+        return { ...sc, modules: sc.modules };
+      },
+      publish: (statuses, loaded) => {
+        setManagedExtStatuses(statuses);
+        setLoadedManagedExtIds(loaded);
+      },
+      ready: async () => {
+        await eventSource.emit(ST_EVENT_TYPES.APP_INITIALIZED);
+        await eventSource.emit(ST_EVENT_TYPES.APP_READY);
+      },
+    }).catch(error => setStatusMsg(`扩展初始化失败：${error instanceof Error ? error.message : String(error)}`))
+      .finally(() => {
+        if (!current) return;
+        activation.current?.finish();
+        activation.current = null;
+      });
+    return () => { current = false; };
+  }, [hostMountEnabled, settingsState, manifestSignature, runtime, eventSource, beginExtensionCapture, setStatusMsg]);
 
   async function importManagedExtensions(fileList: FileList) {
     const app = appRef.current;
@@ -349,7 +221,6 @@ export function useManagedExtensions(
       }
       if (sc.installed?.id) {
         const installedId = sc.installed.id;
-        clearManagedExtAttempted(installedId);
         setManagedExtUpdateChecks((prev) => {
           if (!(installedId in prev)) return prev;
           const next = { ...prev };
@@ -459,13 +330,7 @@ export function useManagedExtensions(
         setData((prev) => (prev ? { ...prev, managedExtensions: sc.extensions } : prev));
       }
       const updatedList = sc.updated ?? [];
-      let anyCurrentlyLoaded = false;
-      for (const item of updatedList) {
-        clearManagedExtAttempted(item.id);
-        if (managedExtLoadedRef.current.has(item.id)) {
-          anyCurrentlyLoaded = true;
-        }
-      }
+      const anyCurrentlyLoaded = updatedList.some(item => loadedManagedExtIds.includes(item.id));
       setManagedExtUpdateChecks((prev) => {
         const next = { ...prev };
         for (const item of updatedList) {
@@ -517,19 +382,10 @@ export function useManagedExtensions(
     const app = appRef.current;
     if (!app) return;
     try {
-      clearManagedExtAttempted(id);
-      disposeManagedExtGraphs(id);
-      removeManagedExtStyleTags(id);
       const res = await callAppTool(app, 'story_app_managed_extension', { action: 'delete', id });
       const sc = res?.structuredContent as { ok?: boolean; extensions?: ManagedExtensionInfo[] } | undefined;
       if (!res?.isError && sc?.extensions) {
         setData((prev) => (prev ? { ...prev, managedExtensions: sc.extensions } : prev));
-        setManagedExtErrors((prev) => {
-          if (!(id in prev)) return prev;
-          const next = { ...prev };
-          delete next[id];
-          return next;
-        });
         setManagedExtUpdateChecks((prev) => {
           if (!(id in prev)) return prev;
           const next = { ...prev };
@@ -544,7 +400,8 @@ export function useManagedExtensions(
   }
 
   return {
-    loadedManagedExtIds, managedExtErrors, managedExtUpdateChecks, setManagedExtErrors,
+    activation,
+    loadedManagedExtIds, managedExtStatuses, managedExtErrors, managedExtUpdateChecks,
     importManagedExtensions, installManagedExtensionFromUrl, checkManagedExtensionUpdates,
     updateManagedExtension, updateAllManagedExtensions, deleteManagedExtension,
   };

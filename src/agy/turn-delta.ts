@@ -1,6 +1,9 @@
 import type { CharacterCard, Lorebook, Preset, SessionRuntime, TavernConfig } from '../core/types.js';
 import { TavernStorage } from '../core/storage.js';
-import { StoryLogStore } from '../core/story-log.js';
+import { getActiveStoryKey, StoryLogStore } from '../core/story-log.js';
+import { clearStagedSubmission } from '../core/story-turn-handoff.js';
+import { layoutExtensionPrompts } from '../core/extension-prompt-layout.js';
+import { matchesPromptSnapshot } from './submission-scope.js';
 import { LORE_SCAN_RECENT_TURNS, scanLorebooks } from '../core/lorebook-engine.js';
 import { CURRENT_USER_INPUT_NOTICE, formatCompactState } from '../core/prompt-assembler.js';
 import { evaluateMacros, type MacroContext } from '../core/macro-engine.js';
@@ -70,6 +73,11 @@ export function buildTurnDelta(params: BuildTurnDeltaParams): TurnDelta | null {
   const shared = storage.getSession(DEFAULT_SESSION_ID);
   const turnId = shared.lastIssuedCommitId;
   if (!turnId) return null;
+  const scope = shared.pendingDirectorPromptScope;
+  const storyLog = new StoryLogStore(storage.rootDir);
+  if (scope && (scope.submissionId !== shared.activeSubmissionId || scope.text !== shared.lastUserInputForCommit ||
+      getActiveStoryKey(config) !== storyKey || !matchesPromptSnapshot(config, storyLog, scope))) return null;
+  const extension = layoutExtensionPrompts(shared.pendingDirectorScriptPrompts);
 
   const card = config.activeCardId ? storage.getCard(config.activeCardId) : null;
   const preset = config.activePresetId ? storage.getPreset(config.activePresetId) : null;
@@ -78,7 +86,7 @@ export function buildTurnDelta(params: BuildTurnDeltaParams): TurnDelta | null {
   const turns = (() => {
     try {
       // Keep one extra turn to resolve a choice at the start of the scan window.
-      return new StoryLogStore(storage.rootDir).readTurns(storyKey).slice(-LORE_SCAN_RECENT_TURNS - 1);
+      return storyLog.readTurns(storyKey).slice(-LORE_SCAN_RECENT_TURNS - 1);
     } catch {
       return [];
     }
@@ -86,7 +94,11 @@ export function buildTurnDelta(params: BuildTurnDeltaParams): TurnDelta | null {
   const { userInput, scanMessages } = buildStoryInput(turns, shared.lastUserInputForCommit ?? '', config, card, storyKey);
   const parts: string[] = [];
   parts.push(`[Current Story Turn · Delta]\nturnId: ${turnId}`);
+  // The leased writer already has the card and history. Preserve the ST positions as
+  // labelled additions around the one real input, without replaying or editing history.
+  parts.push(...extension.before, ...extension.after, ...extension.preUser.map(p => p.text));
   if (userInput) parts.push(`${CURRENT_USER_INPUT_NOTICE}\n[User Input]\n${userInput}`);
+  parts.push(...extension.postUser);
 
   const plan = shared.pendingPlotPlan;
   const activePlan = plan && (!plan.storyKey || plan.storyKey === storyKey) ? plan : undefined;
@@ -120,12 +132,13 @@ export function buildTurnDelta(params: BuildTurnDeltaParams): TurnDelta | null {
 
   const alreadySeen = new Set(params.seenLorebookKeys ?? []);
   const promoted = activePlan?.promotedLore?.length
-    ? buildPromotedLoreText(config, card, books, activePlan.promotedLore, scanMessages, shared, alreadySeen, scopedForEjs)
+    ? buildPromotedLoreText(config, card, books, activePlan.promotedLore, scanMessages, shared, alreadySeen, scopedForEjs, extension.scanText)
     : { text: '', keys: [] as string[] };
   if (promoted.text) parts.push(`[Promoted Lore]\n${promoted.text}`);
 
   const scan = scanLorebooks(books, {
     recentMessages: scanMessages,
+    injectedText: extension.scanText,
     currentTurn: (shared.turnCount ?? 0) + 1,
     cooldownTurns: 0,
     injectedLorebookTurns: {},
@@ -231,7 +244,7 @@ export function buildTurnDelta(params: BuildTurnDeltaParams): TurnDelta | null {
     seenLorebookKeys,
     staticPromptDigest,
     staticPromptsDelivered,
-    scriptPromptsDelivered: Boolean(scriptPromptsText),
+    scriptPromptsDelivered: Boolean(scriptPromptsText || shared.pendingDirectorScriptPrompts?.some(p => p.native)),
   };
 }
 
@@ -241,6 +254,7 @@ export function buildTurnDelta(params: BuildTurnDeltaParams): TurnDelta | null {
  */
 export function markTurnDeltaDelivered(storage: TavernStorage, delta: TurnDelta): void {
   const shared = storage.getSession(DEFAULT_SESSION_ID);
+  if (shared.lastIssuedCommitId !== delta.turnId) return;
   // Remember what the leased writer has seen, and which turn it received, so the commit gate can
   // verify the writer loaded this turn's delta before it writes.
   shared.lastDeltaPullTurnId = delta.turnId;
@@ -250,7 +264,12 @@ export function markTurnDeltaDelivered(storage: TavernStorage, delta: TurnDelta)
     shared.writerLease.lastUsedAt = Date.now();
   }
   // Script prompts belong to this turn only: drop them once handed over so a second delivery does not repeat them.
-  if (delta.scriptPromptsDelivered) shared.pendingDirectorScriptPrompts = undefined;
+  if (delta.scriptPromptsDelivered) {
+    shared.pendingDirectorScriptPrompts = undefined;
+    const scope = shared.pendingDirectorPromptScope;
+    shared.pendingDirectorPromptScope = undefined;
+    if (scope && scope.submissionId === shared.stagedSubmissionId) clearStagedSubmission(shared);
+  }
   storage.saveSession(shared);
 }
 
@@ -336,7 +355,7 @@ function renderScriptPrompts(
 ): string {
   const blocks: string[] = [];
   for (const prompt of prompts ?? []) {
-    if (!prompt || prompt.position === 'none') continue;
+    if (!prompt || prompt.native || prompt.position === 'none') continue;
     const text = typeof prompt.content === 'string' ? prompt.content.trim() : '';
     if (!text) continue;
     blocks.push(renderText(text, config, card, session, preset, books, scopedVariables));
@@ -404,9 +423,11 @@ function buildPromotedLoreText(
   session: SessionRuntime,
   seenKeys: Set<string>,
   scopedVariables?: ReturnType<typeof buildScopedVariablesForEjs>,
+  injectedText?: string,
 ): { text: string; keys: string[] } {
   const scan = scanLorebooks(books, {
     recentMessages: scanMessages,
+    injectedText,
     currentTurn: 1,
     cooldownTurns: 0,
     injectedLorebookTurns: {},

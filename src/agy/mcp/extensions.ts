@@ -241,6 +241,7 @@ export function registerExtensionActions(deps: Dependencies, consumeUploadPayloa
           structuredContent: {
             ok: true,
             id: bundle.info.id,
+            info: bundle.info,
             entryJsFile: bundle.entryJsFile,
             modules: bundle.modules,
             css: bundle.css,

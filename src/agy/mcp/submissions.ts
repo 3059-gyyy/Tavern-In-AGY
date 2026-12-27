@@ -1,5 +1,6 @@
 import { z } from 'zod';
-import { clearTurnHandoff } from '../../core/story-turn-handoff.js';
+import { clearStagedSubmission, clearTurnHandoff } from '../../core/story-turn-handoff.js';
+import { matchesPromptSnapshot } from '../submission-scope.js';
 import { DEFAULT_SESSION_ID, getActiveStoryKey, type ActionContext } from './context.js';
 import { APP_ONLY_META } from './registry.js';
 
@@ -18,6 +19,9 @@ export function registerSubmissionActions(deps: Dependencies) {
       inputSchema: {
         text: z.string().optional(),
         submissionId: z.string().uuid().optional(),
+        expected: z.object({
+          cardId: z.string(), chatSlot: z.string(), turnId: z.string().nullable(),
+        }).optional(),
         paneId: z.string().optional(),
         companionId: z.string().optional(),
         promptsOnly: z.boolean().optional(),
@@ -31,6 +35,8 @@ export function registerSubmissionActions(deps: Dependencies) {
         injectedPrompts: z.array(z.object({
           id: z.string(),
           content: z.string(),
+          native: z.boolean().optional(),
+          preserveOrder: z.boolean().optional(),
           position: z.string().optional(),
           depth: z.number().optional(),
           role: z.enum(['system', 'user', 'assistant']).optional(),
@@ -39,8 +45,13 @@ export function registerSubmissionActions(deps: Dependencies) {
       },
       _meta: APP_ONLY_META,
     },
-    async ({ text, submissionId, paneId, companionId, promptsOnly, source, imTarget, injectedPrompts }) => {
+    async ({ text, submissionId, expected, paneId, companionId, promptsOnly, source, imTarget, injectedPrompts }) => {
       const trimmed = (text ?? '').trim();
+      const cleanedPrompts = (injectedPrompts ?? []).filter((p) => p && typeof p.content === 'string' && p.content.trim().length > 0);
+      if ((expected || cleanedPrompts.some(p => p.native)) &&
+          (!expected || !submissionId || !trimmed || !matchesPromptSnapshot(storage.getConfig(), storyLog, expected))) {
+        return { isError: true, content: [{ type: 'text', text: '本轮提交信息不完整，或楼层、存档已切换，已取消暂存。' }] };
+      }
       const now = Date.now();
       const session = storage.getSession(DEFAULT_SESSION_ID);
       // Stage ONLY into stagedSidePaneInput (never pendingDirectorInput directly) so unbound / failed sends
@@ -54,7 +65,9 @@ export function registerSubmissionActions(deps: Dependencies) {
         session.lastTurnSource = source ?? 'ui';
         session.lastTurnImTarget = source === 'im' ? imTarget : undefined;
       }
-      const cleanedPrompts = (injectedPrompts ?? []).filter((p) => p && typeof p.content === 'string' && p.content.trim().length > 0);
+      session.stagedScriptPromptScope = cleanedPrompts.length > 0 && expected && submissionId
+        ? { ...expected, submissionId, text: trimmed }
+        : undefined;
       session.stagedScriptPrompts = cleanedPrompts.length > 0 ? cleanedPrompts : undefined;
       session.stagedScriptPromptsAt = cleanedPrompts.length > 0 ? now : undefined;
       storage.saveSession(session);
@@ -88,12 +101,14 @@ export function registerSubmissionActions(deps: Dependencies) {
     async ({ submissionId }) => {
       const session = storage.getSession(DEFAULT_SESSION_ID);
       const activeMatches = submissionId === session.activeSubmissionId;
-      const stagedMatches = submissionId === session.stagedSubmissionId;
+      const stagedId = session.stagedScriptPromptScope?.submissionId ?? session.stagedSubmissionId;
+      const stagedMatches = submissionId === stagedId;
       // An old pane or a delayed click must not invalidate a newer/other turn.
-      const canceled = (activeMatches && (!session.stagedSubmissionId || stagedMatches)) ||
-        (stagedMatches && (!session.activeSubmissionId || activeMatches));
+      const canceled = (activeMatches && (!stagedId || stagedMatches)) ||
+        (stagedMatches && (!session.activeSubmissionId || activeMatches || Boolean(session.stagedScriptPromptScope)));
       if (canceled) {
-        clearTurnHandoff(session);
+        if (!activeMatches && session.stagedScriptPromptScope) clearStagedSubmission(session);
+        else clearTurnHandoff(session);
         storage.saveSession(session);
       }
       return {

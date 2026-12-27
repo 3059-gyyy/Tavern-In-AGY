@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, type RefObject } from 'react';
 import { stableStringify } from './stable-json';
+import type { StChatState } from './compat/st-rest-save';
 import { callAppTool } from './app-rpc';
 import type { AppClient, BootstrapData } from './app-model';
 import type { SandboxScopedVariables } from './sandbox-shim';
@@ -148,6 +149,12 @@ export function useScopedVariables(
       if (!msg.data || typeof msg.data !== 'object' || Array.isArray(msg.data)) return;
 
       const scope = msg.scope as 'chat' | 'character' | 'preset' | 'global' | 'script';
+      // postMessage 在下一次事件循环才到。切档中的旧消息不能使用接收时的存档写入。
+      if (scope === 'chat' && msg.target) {
+        const active = scopedTargetRef.current;
+        if ((msg.target.cardId && msg.target.cardId !== active.cardId) ||
+            msg.target.chatSlot !== active.chatSlot) return;
+      }
       const scriptId = scope === 'script' ? String(msg.scriptId || '__default__') : undefined;
       const nextData = msg.data as Record<string, unknown>;
       const originWidgetId = typeof msg.widgetId === 'string' ? msg.widgetId : '';
@@ -222,5 +229,18 @@ export function useScopedVariables(
   const activeScopedVars = scopedContextKeyRef.current === activeScopedContextKey
     ? scopedVarsRef.current
     : (data?.scopedVariables ?? scopedVarsRef.current);
-  return { scopedVarsRef, activeScopedVars };
+  const readChatVariables = useCallback((cardId: string, chatSlot: string) => {
+    const target = scopedTargetRef.current;
+    if (target.cardId !== cardId || target.chatSlot !== chatSlot || scopedPendingRef.current.has('chat')) return null;
+    return scopedVarsRef.current.chat ?? {};
+  }, []);
+  const acceptChatVariables = useCallback((scope: StChatState, variables: Record<string, unknown>) => {
+    // 宿主已写入。只同步尚未发生新编辑的当前档，不能再次走 1500ms 防抖覆盖其他窗口。
+    const current = readChatVariables(scope.cardId, scope.chatSlot);
+    if (!current || stableStringify(current) !== stableStringify(scope.variables)) return;
+    scopedVarsRef.current.chat = variables;
+    scopedPersistedJsonRef.current.set('chat', stableStringify(variables));
+    broadcastScopedVars({ type: 'tavern:scopedVarsSync', rev: ++scopedVarsRevRef.current, scope: 'chat', data: variables });
+  }, [readChatVariables, broadcastScopedVars]);
+  return { scopedVarsRef, activeScopedVars, readChatVariables, acceptChatVariables };
 }
