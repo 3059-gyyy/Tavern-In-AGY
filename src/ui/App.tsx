@@ -2133,7 +2133,9 @@ export function AppView() {
   >(null);
 
   const imPendingRef = useRef(pendingSend);
-  imPendingRef.current = pendingSend ?? (playerEdit ? playerEdit.turnId : null);
+  imPendingRef.current = pendingSend;
+  const playerEditActiveRef = useRef(false);
+  playerEditActiveRef.current = Boolean(playerEdit);
   useEffect(() => {
     if (!imRelayActive) return;
     let cancelled = false;
@@ -2144,9 +2146,9 @@ export function AppView() {
       const app = appRef.current;
       if (app && !sendingRef.current) {
         try {
-          // While a local turn is pending or an update is running, keep heartbeat without taking off the queue.
+          // While a local turn is pending, editing a player message, or an update is running, keep heartbeat without taking off the queue.
           const res = await callAppTool(app, 'story_app_im_poll_inbox', {
-            takeMessage: !imPendingRef.current && !updateFlowLockedRef.current,
+            takeMessage: !imPendingRef.current && !updateFlowLockedRef.current && !playerEditActiveRef.current,
             paneId: paneIdRef.current,
             ...(rpRelayTokenRef.current ? { rpRelayToken: rpRelayTokenRef.current } : {}),
           });
@@ -2164,7 +2166,7 @@ export function AppView() {
             if (sc.imBridgeStatus) {
               setData((prev) => (prev ? { ...prev, imBridgeStatus: sc.imBridgeStatus } : prev));
             }
-            if (sc.message && !imPendingRef.current && !sendingRef.current && sendTextToChatRef.current) {
+            if (sc.message && !imPendingRef.current && !playerEditActiveRef.current && !sendingRef.current && sendTextToChatRef.current) {
               setStatusMsg(`收到外部 IM 指令（${sc.message.provider}），正在触发演绎...`);
               void sendTextToChatRef.current(sc.message.text, {
                 source: 'im',
@@ -2182,7 +2184,7 @@ export function AppView() {
         }
       }
       if (!cancelled) {
-        timer = window.setTimeout(pollInbox, imPendingRef.current ? 5000 : 2500);
+        timer = window.setTimeout(pollInbox, imPendingRef.current || playerEditActiveRef.current ? 5000 : 2500);
       }
     };
 
@@ -2212,7 +2214,7 @@ export function AppView() {
       if (app && !sendingRef.current) {
         try {
           const res = await callAppTool(app, 'story_app_companion_poll_inbox', {
-            takeMessage: canMessage && !imPendingRef.current && !updateFlowLockedRef.current,
+            takeMessage: canMessage && !imPendingRef.current && !updateFlowLockedRef.current && !playerEditActiveRef.current,
             heartbeat: canMessage,
             paneId: paneIdRef.current,
             ...(rpRelayTokenRef.current ? { rpRelayToken: rpRelayTokenRef.current } : {}),
@@ -2231,7 +2233,7 @@ export function AppView() {
             if (sc.companionWebStatus) {
               setData((prev) => (prev ? { ...prev, companionWebStatus: sc.companionWebStatus } : prev));
             }
-            if (sc.message && !imPendingRef.current && !sendingRef.current && sendTextToChatRef.current) {
+            if (sc.message && !imPendingRef.current && !playerEditActiveRef.current && !sendingRef.current && sendTextToChatRef.current) {
               setStatusMsg('收到手机伴侣消息，正在触发演绎...');
               void sendTextToChatRef.current(sc.message.text, {
                 source: 'ui',
@@ -2244,7 +2246,7 @@ export function AppView() {
         }
       }
       if (!cancelled) {
-        timer = window.setTimeout(pollCompanion, imPendingRef.current ? 4000 : 2000);
+        timer = window.setTimeout(pollCompanion, imPendingRef.current || playerEditActiveRef.current ? 4000 : 2000);
       }
     };
 
@@ -2856,16 +2858,17 @@ export function AppView() {
     confirmedReplay.current = null;
     replayLock.current = false;
     if (proxyScope !== replay.scope || data?.storyTurns.at(-1)?.turnId !== replay.parent ||
-        !appRef.current || !canMessage || sendingRef.current || pendingSend || composerTextRef.current.trim()) {
+        !appRef.current || !canMessage || sendingRef.current || swiping.current || updateFlowLocked ||
+        pendingSend || composerTextRef.current.trim()) {
       if (proxyScope === replay.scope && !composerTextRef.current.trim()) {
         composerTextRef.current = replay.text;
         setComposerText(replay.text);
       }
-      setStatusMsg('当前存档或连接已变化，请核对楼层。未重发。');
+      setStatusMsg(updateFlowLocked ? '插件更新进行中，已将修改后的内容保留在底部输入框。' : '当前存档或连接已变化，请核对楼层。未重发。');
       return;
     }
     void sendTextToChatRef.current?.(replay.text);
-  }, [rollingBack, playerEdit, proxyScope, data, canMessage, pendingSend]);
+  }, [rollingBack, playerEdit, proxyScope, data, canMessage, pendingSend, updateFlowLocked]);
 
   // Refreshing or re-paginating can hide the row being edited.
   useEffect(() => {
@@ -2876,7 +2879,8 @@ export function AppView() {
 
   async function submitPlayerEdit(turn: StoryTurnItem, later: number) {
     if (!playerEdit || playerEdit.turnId !== turn.turnId || !data || !canMessage || !appRef.current ||
-        pendingSend || sendingRef.current || rollingBack || replayLock.current || composerTextRef.current.trim()) return;
+        pendingSend || sendingRef.current || rollingBack || swiping.current || updateFlowLocked ||
+        Boolean(data.pendingSwipe) || replayLock.current || composerTextRef.current.trim()) return;
     const text = playerEdit.text.trim();
     if (!text) return;
     if (later > 0 && !playerEdit.confirm) {
@@ -2891,7 +2895,7 @@ export function AppView() {
         expected: { cardId: cardKey, chatSlot: slotKey, lastTurnId: playerEdit.lastTurnId, userMessage: playerEdit.original },
       }, { throwOnError: true });
       const parent = next?.storyTurns?.at(-1);
-      if (!next?.storyTurns || next.config.activeCardId !== cardKey || (next.activeChatSlot || 'default') !== slotKey ||
+      if (!next?.storyTurns || (next.config.activeCardId ?? '') !== cardKey || (next.activeChatSlot || 'default') !== slotKey ||
           (parent?.index ?? 0) !== turn.index - 1) {
         throw new Error('存档或楼层与预期不一致');
       }
@@ -6604,7 +6608,7 @@ export function AppView() {
                         <div className="floor-actions floor-actions-visible">
                           <button className="btn btn-xs" disabled={rollingBack} onClick={() => setPlayerEdit(null)}>取消</button>
                           <button className="btn btn-xs btn-primary"
-                            disabled={!canMessage || rollingBack || !!pendingSend || !playerEdit.text.trim() || !!composerText.trim()}
+                            disabled={!canMessage || rollingBack || Boolean(pendingSend) || updateFlowLocked || Boolean(data.pendingSwipe) || !playerEdit.text.trim() || Boolean(composerText.trim())}
                             onClick={() => void submitPlayerEdit(t, later)}>
                             {playerEdit.confirm ? '确认重Roll' : '修改并重Roll'}
                           </button>
@@ -6615,7 +6619,7 @@ export function AppView() {
                     <div className={canMessage ? 'user-bubble editable-player-message' : 'user-bubble'}>
                       {canMessage && (
                         <button className="pencil-btn" title="编辑我的发言" aria-label="编辑我的发言"
-                          disabled={rollingBack || !!pendingSend || !!editingTurnId || editingOpening}
+                          disabled={rollingBack || Boolean(pendingSend) || Boolean(editingTurnId) || editingOpening || Boolean(data.pendingSwipe) || updateFlowLocked}
                           onClick={() => setPlayerEdit({
                             turnId: t.turnId, original: userText, text: userText,
                             lastTurnId: data.storyTurns.at(-1)?.turnId ?? t.turnId, confirm: false,
@@ -6676,7 +6680,7 @@ export function AppView() {
                           <button
                             className="pencil-btn"
                             title="编辑本层正文"
-                            disabled={!!playerEdit || rollingBack}
+                            disabled={Boolean(playerEdit) || rollingBack || updateFlowLocked}
                             onClick={() => {
                               setEditingTurnId(t.turnId);
                               setEditingDraft(t.displayNarrative ?? t.narrative);
@@ -6720,7 +6724,7 @@ export function AppView() {
                         )}
                         <button
                           className="btn btn-xs"
-                          disabled={!!playerEdit || rollingBack}
+                          disabled={Boolean(playerEdit) || rollingBack || updateFlowLocked}
                           onClick={async () => {
                             const ok = await callTool('story_app_rollback_turn', {
                               turnId: t.turnId,
@@ -6733,7 +6737,7 @@ export function AppView() {
                         </button>
                         <button
                           className="btn btn-xs btn-danger"
-                          disabled={!canMessage || rollingBack || Boolean(pendingSend) || !!playerEdit}
+                          disabled={!canMessage || rollingBack || Boolean(pendingSend) || Boolean(playerEdit) || updateFlowLocked}
                           title={canMessage ? '撤回本楼及后续楼层，把本楼原指令填回输入框' : '在已绑定对话的可写酒馆中重发'}
                           onClick={() => prepareReplay(t)}
                         >
@@ -6864,7 +6868,7 @@ export function AppView() {
                 ));
               })}
             </div>
-            {companionMode && data.pendingSwipe && !pendingSend && !rollingBack && canMessage && !updateFlowLocked && (
+            {companionMode && data.pendingSwipe && !pendingSend && !rollingBack && !playerEdit && canMessage && !updateFlowLocked && (
               <div style={{ marginBottom: 4 }}>
                 <button className="btn btn-xs" onClick={() => void swipeReply(-1)}>← 恢复原回复</button>
               </div>
@@ -6933,7 +6937,7 @@ export function AppView() {
 
             <div className="composer-toolbar">
               <div className="composer-toolbar-group">
-                {data.pendingSwipe && !pendingSend && !rollingBack && canMessage && (
+                {data.pendingSwipe && !pendingSend && !rollingBack && !playerEdit && canMessage && !updateFlowLocked && (
                   <button className="btn composer-tool-btn" onClick={() => void swipeReply(-1)}>← 恢复原回复</button>
                 )}
                 {activeCard && (data.chatSlots?.length ?? 0) > 0 && (
@@ -6971,14 +6975,14 @@ export function AppView() {
                 )}
                 {activeCard && (
                   <label
-                    className={`btn composer-tool-btn${pendingSend ? ' is-disabled' : ''}`}
+                    className={`btn composer-tool-btn${pendingSend || rollingBack || playerEdit || updateFlowLocked ? ' is-disabled' : ''}`}
                     title="导入 SillyTavern 导出的 .jsonl 聊天记录（当前存档非空时自动创建新存档，绝不覆盖旧记录）"
                   >
                     导入ST记录
                     <input
                       type="file"
                       accept=".jsonl,application/x-ndjson,text/plain"
-                      disabled={Boolean(pendingSend)}
+                      disabled={Boolean(pendingSend) || rollingBack || Boolean(playerEdit) || updateFlowLocked}
                       style={{ display: 'none' }}
                       onChange={handleImportChatHistory}
                     />
@@ -6986,7 +6990,7 @@ export function AppView() {
                 )}
                 <button
                   className="btn composer-tool-btn"
-                  disabled={!canMessage || rollingBack || Boolean(pendingSend) || !!playerEdit || (data.storyTurns?.length ?? 0) === 0}
+                  disabled={!canMessage || rollingBack || Boolean(pendingSend) || Boolean(playerEdit) || updateFlowLocked || (data.storyTurns?.length ?? 0) === 0}
                   onClick={() => prepareReplay(data.storyTurns.at(-1))}
                   title={canMessage ? '撤回最新一楼并将原指令填回输入框，按 Enter 重发' : '在已绑定对话的可写酒馆中重发'}
                 >

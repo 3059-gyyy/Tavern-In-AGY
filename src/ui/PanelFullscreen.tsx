@@ -66,7 +66,11 @@ export function usePanelFullscreen(
       doc.querySelectorAll('iframe').forEach(attachFrame);
     }
     function attachFrame(frame: HTMLIFrameElement) {
-      if (frame.contentDocument) attach(frame.contentDocument);
+      try {
+        if (frame.contentDocument) attach(frame.contentDocument);
+      } catch {
+        /* Ignore cross-origin or sandbox-restricted iframes. */
+      }
     }
     function onLoad(e: Event) {
       const frame = e.target as HTMLIFrameElement;

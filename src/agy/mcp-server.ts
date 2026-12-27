@@ -5528,10 +5528,13 @@ registerAppAction(
     const beforeRollback = storyLog.readTurns(storyKey);
     if (expected) {
       const target = beforeRollback.find(turn => turn.turnId === turnId);
-      if (config.activeCardId !== expected.cardId ||
-          (config.activeChatSlots?.[expected.cardId] || 'default') !== expected.chatSlot ||
+      const activeCardId = config.activeCardId ?? '';
+      const activeChatSlot = config.activeCardId ? (config.activeChatSlots?.[config.activeCardId] || 'default') : 'default';
+      if (activeCardId !== expected.cardId ||
+          activeChatSlot !== expected.chatSlot ||
           !target || target.userMessage !== expected.userMessage ||
           beforeRollback.at(-1)?.turnId !== expected.lastTurnId ||
+          Boolean(storyLog.pendingSwipe(storyKey, beforeRollback)) ||
           !storyLog.checkLatestSnapshot(storyKey, expected.lastTurnId) ||
           getHeavySubsystems().imDispatcher.isDirectorBusy(storage)) {
         throw new Error('存档已变化或正在生成，请刷新后再修改发言。');

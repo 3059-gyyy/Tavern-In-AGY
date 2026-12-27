@@ -189,6 +189,28 @@ describe('turn and save integrity across the host hooks', () => {
     expect(log.readTurns('hero')).toEqual([first]);
   });
 
+  it('blocks expected player-edit rollback while a pending swipe exists, and allows empty cardId when no card is active', async () => {
+    const first = log.appendTurn('hero', { userMessage: '第一句', narrative: '第一段。' });
+    const second = log.appendTurn('hero', { userMessage: '第二句', narrative: '第二段。' });
+    log.swipeReply('hero', second.turnId, 'right');
+    const blocked = await tool('story_app_rollback_turn', {
+      turnId: first.turnId,
+      inclusive: false,
+      expected: { cardId: 'hero', chatSlot: 'default', lastTurnId: first.turnId, userMessage: '第一句' },
+    });
+    expect(blocked.isError).toBe(true);
+    expect(log.pendingSwipe('hero', log.readTurns('hero'))).toBeTruthy();
+
+    storage.saveConfig({ activeCardId: undefined });
+    const defaultTurn = log.appendTurn('default', { userMessage: '无卡发言', narrative: '无卡回复。' });
+    const ok = await call('story_app_rollback_turn', {
+      turnId: defaultTurn.turnId,
+      inclusive: false,
+      expected: { cardId: '', chatSlot: 'default', lastTurnId: defaultTurn.turnId, userMessage: '无卡发言' },
+    });
+    expect(ok.storyTurns).toEqual([]);
+  });
+
   it('restores all persisted RP state on switching back and on rolling back', async () => {
     const original = {location:'藏书室',inventory:['钥匙'],activeGoals:['找书'],customFields:{天气:'晴'},summary:'抵达图书馆'};
     const first = await call('story_commit_turn',{narrative:'第一轮',...original});
