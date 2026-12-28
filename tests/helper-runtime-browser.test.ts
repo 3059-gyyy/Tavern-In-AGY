@@ -35,6 +35,10 @@ it.skipIf(!chrome)('scopes shortcut recording to the mounted control and honors 
   await runBrowserFixture('tests/panel-fullscreen.fixture.tsx');
 }, 60_000);
 
+it.skipIf(!chrome)('protects drafts before and during both reader replay actions', async () => {
+  await runBrowserFixture('tests/reader-replay.fixture.tsx');
+}, 60_000);
+
 async function runBrowserFixture(entry: string) {
   const bundle = await build({
     configFile: false,
