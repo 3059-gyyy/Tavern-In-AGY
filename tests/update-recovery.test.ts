@@ -455,4 +455,29 @@ describe('installPlugin recovery marker lifecycle', () => {
     expect(fs.existsSync(path.join(p.installed, 'dist', 'agy', 'chunks', 'new-chunk.js'))).toBe(false);
     expect(fs.existsSync(path.join(p.installed, 'dist', 'agy', 'chunks'))).toBe(false);
   });
+
+  it('writes the recovery marker before disabling config.json and emits onStep milestones', async () => {
+    const home = makeTempDir('tavern-rec-order-');
+    await installPlugin({ source: makeSource('1.0.0'), home });
+    const p = maintenancePaths(home);
+    const steps: string[] = [];
+    let markerExistedAtDisable = false;
+
+    const res = await installPlugin({
+      source: makeSource('1.1.0'),
+      home,
+      onStep: (step: string) => {
+        steps.push(step);
+        if (step === 'disable-config') {
+          markerExistedAtDisable = fs.existsSync(path.join(p.data, RECOVERY_NAME));
+        }
+      },
+    });
+
+    expect(res.version).toBe('1.1.0');
+    expect(markerExistedAtDisable).toBe(true);
+    expect(steps.indexOf('write-recovery-marker')).toBeGreaterThan(-1);
+    expect(steps.indexOf('write-recovery-marker')).toBeLessThan(steps.indexOf('disable-config'));
+    expect(steps[steps.length - 1]).toBe('done');
+  });
 });
