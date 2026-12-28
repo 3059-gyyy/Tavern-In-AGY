@@ -11,7 +11,7 @@ interface PluginUpdateOptions {
   appRef: RefObject<AppClient | null>;
   data: BootstrapData | null;
   setData: Dispatch<SetStateAction<BootstrapData | null>>;
-  setStatusMsg: (message: string) => void;
+  setStatusMsg: Dispatch<SetStateAction<string>>;
   companionMode: boolean;
   tab: TabKey;
   stateSubTab: string;
@@ -37,6 +37,8 @@ export function usePluginUpdate({
   const updateOpenCheckRef = useRef(false);
   const updateAboutCheckRef = useRef(false);
   const lastNotifiedInstallKeyRef = useRef('');
+  const lastInstallMessageRef = useRef('');
+  const installEpoch = useRef(0);
   const updateChannel: UpdateChannel = data?.config.updateChannel === 'beta' ? 'beta' : 'stable';
   const updateFlowLocked = updateSubmitting || isInstallInProgress(updateInstall.status);
   const updateFlowLockedRef = useRef(updateFlowLocked);
@@ -164,7 +166,7 @@ export function usePluginUpdate({
       );
       const currentInstall = updateInstallRef.current;
       if (
-        sc.status === 'current' &&
+        sc.status === 'current' && !updateFlowLockedRef.current &&
         (currentInstall.status === 'failed' ||
           currentInstall.status === 'rolled-back' ||
           currentInstall.status === 'ready') &&
@@ -186,9 +188,11 @@ export function usePluginUpdate({
   async function syncUpdateStatusOnce(): Promise<UpdateInstallState | null> {
     const app = appRef.current;
     if (!app) return null;
+    const epoch = installEpoch.current;
     try {
       const res = await callAppTool(app, 'story_app_update_status', {});
-      if (res?.isError) return null;
+      // 旧检查晚于新安装返回时，idle 会错误解除发送锁并中止进度轮询。
+      if (res?.isError || epoch !== installEpoch.current) return null;
       const sc = res?.structuredContent as UpdateInstallState | undefined;
       return sc && typeof sc.status === 'string' ? sc : null;
     } catch {
@@ -199,6 +203,9 @@ export function usePluginUpdate({
 
   function applyUpdateStatusPayload(sc: UpdateInstallState) {
     if (sc.status === 'idle') {
+      const expired = lastInstallMessageRef.current;
+      if (expired) setStatusMsg(current => current === expired ? '' : current);
+      lastInstallMessageRef.current = '';
       lastNotifiedInstallKeyRef.current = '';
       setUpdateInstall({ status: 'idle' });
       return;
@@ -215,11 +222,11 @@ export function usePluginUpdate({
       const notifyKey = `${sc.status}\u0000${sc.attemptId ?? ''}\u0000${sc.version ?? ''}\u0000${sc.error ?? ''}`;
       if (lastNotifiedInstallKeyRef.current !== notifyKey) {
         lastNotifiedInstallKeyRef.current = notifyKey;
-        if (sc.status === 'completed') {
-          setStatusMsg('更新完成，请重启 Antigravity 以启用新版本');
-        } else {
-          setStatusMsg(describeInstallStatus(sc.status, { version: sc.version, error: sc.error }));
-        }
+        const message = sc.status === 'completed'
+          ? '更新完成，请重启 Antigravity 以启用新版本'
+          : describeInstallStatus(sc.status, { version: sc.version, error: sc.error });
+        lastInstallMessageRef.current = message;
+        setStatusMsg(message);
       }
     } else {
       lastNotifiedInstallKeyRef.current = '';
@@ -277,11 +284,12 @@ export function usePluginUpdate({
   ) {
     const app = appRef.current;
     if (!app || updateSubmitting) return;
+    installEpoch.current++;
     setUpdateSubmitting(true);
     try {
       const res = await callAppTool(app, 'story_app_install_update', { version, intent });
       if (res?.isError) {
-        setUpdateInstall({ status: 'failed', version, error: appToolErrorText(res) });
+        setUpdateInstall({ status: 'failed', version, error: appToolErrorText(res), at: Date.now() });
         return;
       }
       const sc = res?.structuredContent as InstallUpdateResponse | undefined;
@@ -360,7 +368,7 @@ export function usePluginUpdate({
         setStatusMsg(`已开始更新（提示：${warnLabels.join('；')}）`);
       }
     } catch (err) {
-      setUpdateInstall({ status: 'failed', version, error: String(err) });
+      setUpdateInstall({ status: 'failed', version, error: String(err), at: Date.now() });
     } finally {
       setUpdateSubmitting(false);
     }

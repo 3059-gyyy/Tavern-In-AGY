@@ -143,7 +143,8 @@ export function registerUpdateActions(deps: Dependencies) {
           const jobsRoot = path.resolve(storage.rootDir, 'jobs');
           const jobDir = path.resolve(jobsRoot, lock.jobId);
           const rel = path.relative(jobsRoot, jobDir);
-          if (rel && !rel.startsWith('..') && !path.isAbsolute(rel) && !rel.includes(path.sep) && fs.existsSync(jobDir)) {
+          if (rel && !rel.startsWith('..') && !path.isAbsolute(rel) && !rel.includes(path.sep) &&
+            fs.lstatSync(jobsRoot, { throwIfNoEntry: false })?.isDirectory() && fs.existsSync(jobDir)) {
             fs.rmSync(jobDir, { recursive: true, force: true });
           }
         }

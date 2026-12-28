@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -80,6 +81,28 @@ function setupInterrupted(
 }
 
 describe('recoverInterruptedInstall', () => {
+  it('keeps a standalone installer alive while waiting to retry a locked rename', () => {
+    const proc = spawnSync(process.execPath, ['--input-type=module', '-e',
+      "import { sleepAsync } from './lib/atomic-fs.mjs'; await sleepAsync(25); console.log('resumed');",
+    ], { encoding: 'utf8', windowsHide: true, timeout: 10000 });
+    expect(proc.status, proc.stderr).toBe(0);
+    expect(proc.stdout.trim()).toBe('resumed');
+  });
+
+  it('manual install after an interrupted update restores the pre-update enabled preference', async () => {
+    const home = makeTempDir('tavern-manual-recover-');
+    await installPlugin({ source: makeSource('1.0.0'), home });
+    const { p } = setupInterrupted(home, 'replacing', 'directory', () => {});
+    const proc = spawnSync(process.execPath, ['scripts/install.mjs', '--home', home, '--source', makeSource('1.1.0')],
+      { encoding: 'utf8', windowsHide: true, timeout: 15000 });
+    expect(proc.status, proc.stderr).toBe(0);
+    expect(JSON.parse(fs.readFileSync(p.config, 'utf8')).plugins['tavern-in-agy']).toMatchObject({
+      enabled: true, note: 'keep',
+    });
+    expect(JSON.parse(fs.readFileSync(path.join(p.installed, 'plugin.json'), 'utf8')).version).toBe('1.1.0');
+    expect(fs.existsSync(path.join(p.data, RECOVERY_NAME))).toBe(false);
+  });
+
   it('rolls back an interrupted directory replacement and restores config registration', async () => {
     const home = makeTempDir('tavern-rec-dir-');
     await installPlugin({ source: makeSource('1.0.0'), home });

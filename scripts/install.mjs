@@ -36,19 +36,21 @@ if (major < 20) {
 
 const opts = parseArgs(process.argv.slice(2));
 try {
+  // A prior worker may have temporarily disabled the plugin before it was interrupted.
+  const installOptions = { home: opts.home, recoverOnInterrupt: true };
   let result;
   if (opts.bundlePath) {
     const bundle = decodePackage(fs.readFileSync(opts.bundlePath));
-    result = await installPlugin({ home: opts.home, bundle });
+    result = await installPlugin({ ...installOptions, bundle });
   } else if (isSourceCheckout(opts.sourceDir)) {
     // Source checkout: produce the SAME self-contained esbuild bundle used by GitHub Releases.
     // Never relies on node_modules junctions inside the installed plugin directory.
     const { buildReleaseBundle } = await import('./build-release.mjs');
     const bundle = await buildReleaseBundle({ projectRoot: opts.sourceDir, buildUi: opts.buildUi });
-    result = await installPlugin({ home: opts.home, bundle });
+    result = await installPlugin({ ...installOptions, bundle });
   } else {
     // Extracted release ZIP (or an already-prebuilt package directory).
-    result = await installPlugin({ home: opts.home, source: opts.sourceDir });
+    result = await installPlugin({ ...installOptions, source: opts.sourceDir });
   }
 
   // Clear stale background-update state/lock/cache superseded by this manual/local install.

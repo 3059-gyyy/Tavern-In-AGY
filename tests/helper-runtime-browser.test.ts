@@ -7,6 +7,10 @@ import { findLocalChromeBinary } from './local-chrome.js';
 
 const chrome = findLocalChromeBinary();
 
+it.skipIf(!chrome)('fits runtime settings and ignores old update checks after starting a new install', async () => {
+  await runBrowserFixture('tests/runtime-settings.fixture.tsx');
+}, 60_000);
+
 it.skipIf(!chrome)('dispatches generation once with and without an active helper and cancels stale sends', async () => {
   await runBrowserFixture('tests/st-extension-generation.fixture.tsx');
 }, 60_000);

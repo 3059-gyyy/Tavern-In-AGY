@@ -302,6 +302,20 @@ describe('lifecycle install / update / rollback / uninstall', () => {
     expect(fs.existsSync(path.join(p.installed, 'dist', 'ui', 'index.html'))).toBe(true);
   });
 
+  it('leaves the contents of linked staging and backup roots alone', () => {
+    const home = makeTempDir('tavern-linked-artifacts-');
+    const p = installationPaths(home);
+    const other = makeTempDir('tavern-other-data-');
+    const oldDir = path.join(other, 'keep');
+    fs.mkdirSync(oldDir);
+    fs.mkdirSync(p.data, { recursive: true });
+    for (const name of ['staging', 'backups']) {
+      fs.symlinkSync(other, path.join(p.data, name), process.platform === 'win32' ? 'junction' : 'dir');
+    }
+    expect(pruneStaleArtifacts(p, { olderThanMs: 0 })).toEqual({ staging: 0, emptyBackups: 0 });
+    expect(fs.existsSync(oldDir)).toBe(true);
+  });
+
   it('prunes stale staging and empty backup dirs while preserving recovery marker and non-empty backups', () => {
     const home = makeTempDir('tavern-stale-art-');
     const p = installationPaths(home);

@@ -1081,6 +1081,21 @@ describe('runUpdateWorkerCli', () => {
     expect(logs.some((line) => line.includes('安装步骤: done'))).toBe(true);
   });
 
+  it('does not report a partially promoted install as complete before verification and registration', () => {
+    const dataDir = makeTempDir('tavern-up-unverified-');
+    const at = Date.now() - 15 * 60 * 1000;
+    fs.writeFileSync(path.join(dataDir, RECOVERY_NAME), JSON.stringify({ id: 'pending', phase: 'verifying' }));
+    fs.writeFileSync(path.join(dataDir, 'update-state.json'), JSON.stringify({ status: 'installing', version: '1.1.0', at }));
+    fs.writeFileSync(path.join(dataDir, 'update.lock'), JSON.stringify({ pid: process.pid, nonce: 'worker', startedAt: at }));
+    const cache = path.join(dataDir, 'update-cache', releaseName('1.1.0'));
+    fs.mkdirSync(path.dirname(cache));
+    fs.writeFileSync(cache, 'retry');
+    const status = updateStatus(dataDir, { currentVersion: '1.0.0', manifestVersion: '1.1.0', installedAtMs: at + 1000 });
+    expect(status.status).toBe('failed');
+    expect(fs.existsSync(cache)).toBe(true);
+    expect(fs.existsSync(path.join(dataDir, 'update.lock'))).toBe(true);
+  });
+
   it('settles a stale installing state as completed when disk manifest already updated after attempt start', () => {
     const dataDir = makeTempDir('tavern-up-disk-ok-');
     const attemptAt = Date.now() - 13 * 60 * 1000;
@@ -1230,6 +1245,7 @@ describe('runUpdateWorkerCli', () => {
     fs.mkdirSync(path.dirname(cachePath), { recursive: true });
     fs.writeFileSync(cachePath, bundleBytes);
     const oldTime = new Date(Date.now() - 60 * 60 * 1000);
+    fs.writeFileSync(cachePath + '.sha256', 'stale');
     fs.utimesSync(cachePath, oldTime, oldTime);
     const beforeStat = fs.statSync(cachePath);
 
@@ -1249,6 +1265,7 @@ describe('runUpdateWorkerCli', () => {
     expect(res.status).toBe('ready');
     const afterStat = fs.statSync(cachePath);
     expect(afterStat.mtimeMs).toBe(beforeStat.mtimeMs);
+    expect(fs.readFileSync(cachePath + '.sha256', 'utf8').trim()).toBe(digest);
     expect(fs.existsSync(cachePath + '.sha256')).toBe(true);
     expect(fs.existsSync(logPath + '.1')).toBe(true);
     expect(fs.statSync(logPath).size).toBeLessThan(16 * 1024);
