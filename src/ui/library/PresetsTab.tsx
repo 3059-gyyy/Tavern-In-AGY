@@ -223,9 +223,8 @@ export function PresetsTab({ actions, editor, scripts, data, activePreset }: Pre
                           <div className={`st-prompt-row ${item.enabled ? '' : 'disabled'}`}>
                             <div
                               className="st-prompt-left"
-                              style={{ cursor: item.marker ? 'default' : 'pointer' }}
+                              style={{ cursor: 'pointer' }}
                               onClick={async () => {
-                                if (item.marker) return;
                                 if (isEditingPrompt) {
                                   setEditingPromptId(null);
                                   return;
@@ -272,56 +271,78 @@ export function PresetsTab({ actions, editor, scripts, data, activePreset }: Pre
                             </div>
                           </div>
                           {isEditingPrompt && (
-                            <div className="prompt-inline-editor">
-                              <div className="row">
-                                <span className="muted">角色（Role）</span>
-                                <select
-                                  className="input"
-                                  style={{ width: 120 }}
-                                  value={editingPromptRole}
-                                  onChange={(e) =>
-                                    setEditingPromptRole(
-                                      e.target.value as 'system' | 'user' | 'assistant',
-                                    )
-                                  }
-                                >
-                                  <option value="system">system</option>
-                                  <option value="user">user</option>
-                                  <option value="assistant">assistant</option>
-                                </select>
+                            item.marker ? (
+                              <div className="prompt-inline-editor">
+                                <div className="row">
+                                  <span className="muted" style={{ fontSize: 11.5 }}>
+                                    插槽只读预览（当前实际发给模型的内容）
+                                  </span>
+                                  <button
+                                    className="btn btn-xs"
+                                    onClick={() => setEditingPromptId(null)}
+                                  >
+                                    关闭
+                                  </button>
+                                </div>
+                                <textarea
+                                  className="textarea"
+                                  readOnly
+                                  style={{ minHeight: 180, fontSize: 12, lineHeight: 1.65 }}
+                                  value={editingPromptContent}
+                                />
                               </div>
-                              <textarea
-                                className="textarea"
-                                style={{ minHeight: 120 }}
-                                value={editingPromptContent}
-                                onChange={(e) => setEditingPromptContent(e.target.value)}
-                              />
-                              <div className="row" style={{ justifyContent: 'flex-end' }}>
-                                <button
-                                  className="btn btn-xs"
-                                  onClick={() => setEditingPromptId(null)}
-                                >
-                                  取消
-                                </button>
-                                <button
-                                  className="btn btn-xs btn-primary"
-                                  onClick={async () => {
-                                    const ok = await callTool('story_app_edit_preset_prompt', {
-                                      presetId: activePreset.id,
-                                      identifier: item.identifier,
-                                      content: editingPromptContent,
-                                      role: editingPromptRole,
-                                    });
-                                    if (ok) {
-                                      setEditingPromptId(null);
-                                      setStatusMsg(`已保存预设条目「${item.name}」`);
+                            ) : (
+                              <div className="prompt-inline-editor">
+                                <div className="row">
+                                  <span className="muted">角色（Role）</span>
+                                  <select
+                                    className="input"
+                                    style={{ width: 120 }}
+                                    value={editingPromptRole}
+                                    onChange={(e) =>
+                                      setEditingPromptRole(
+                                        e.target.value as 'system' | 'user' | 'assistant',
+                                      )
                                     }
-                                  }}
-                                >
-                                  保存条目
-                                </button>
+                                  >
+                                    <option value="system">system</option>
+                                    <option value="user">user</option>
+                                    <option value="assistant">assistant</option>
+                                  </select>
+                                </div>
+                                <textarea
+                                  className="textarea"
+                                  style={{ minHeight: 120 }}
+                                  value={editingPromptContent}
+                                  onChange={(e) => setEditingPromptContent(e.target.value)}
+                                />
+                                <div className="row" style={{ justifyContent: 'flex-end' }}>
+                                  <button
+                                    className="btn btn-xs"
+                                    onClick={() => setEditingPromptId(null)}
+                                  >
+                                    取消
+                                  </button>
+                                  <button
+                                    className="btn btn-xs btn-primary"
+                                    onClick={async () => {
+                                      const ok = await callTool('story_app_edit_preset_prompt', {
+                                        presetId: activePreset.id,
+                                        identifier: item.identifier,
+                                        content: editingPromptContent,
+                                        role: editingPromptRole,
+                                      });
+                                      if (ok) {
+                                        setEditingPromptId(null);
+                                        setStatusMsg(`已保存预设条目「${item.name}」`);
+                                      }
+                                    }}
+                                  >
+                                    保存条目
+                                  </button>
+                                </div>
                               </div>
-                            </div>
+                            )
                           )}
                         </div>
                       );

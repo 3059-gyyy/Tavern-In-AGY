@@ -291,7 +291,7 @@ const [
   { readableMvuData },
   { worldInfoEntryKey },
   { scanLorebooks },
-  { StoryLogStore, resolveStoryKey },
+  { StoryLogStore, estimateContextTokens, resolveStoryKey },
   {
     applyMvuUpdates,
     extractInitVarFromLorebooks,
@@ -994,6 +994,60 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
 
   const resolvedActiveCard = activeCardObj;
 
+  let estimatedContextTokens: number | undefined;
+  let hiddenTurnCount: number | undefined;
+  if (!opts?.slimForPanelOpen) {
+    hiddenTurnCount = storyTurns.filter((t) => Boolean(t.hidden)).length;
+    const promptRegex = resolveRegexScripts(globalScripts, activePresetObj, activeCardObj).filter(
+      (r) => !r.disabled && !isRegexSection(r) && !r.markdownOnly,
+    );
+    const histText = storyLog.formatForForkResume(
+      storyTurns,
+      activeCardObj?.name || 'Character',
+      config.userName || 'User',
+      { memoryPlugin: config.memoryPlugin },
+      promptRegex,
+    );
+    let totalTokens = estimateContextTokens(histText);
+    if (activeCardObj) {
+      totalTokens += estimateContextTokens(activeCardObj.description || '');
+      totalTokens += estimateContextTokens(activeCardObj.personality || '');
+      totalTokens += estimateContextTokens(activeCardObj.scenario || '');
+      if (storyTurns.length === 0 && activeCardObj.firstMessage) {
+        totalTokens += estimateContextTokens(activeCardObj.firstMessage);
+      }
+      if (activeCardObj.embeddedLorebook?.entries) {
+        for (const entry of activeCardObj.embeddedLorebook.entries) {
+          if (entry.enabled && entry.constant && entry.content) {
+            totalTokens += estimateContextTokens(entry.content);
+          }
+        }
+      }
+    }
+    if (config.userPersona) totalTokens += estimateContextTokens(config.userPersona);
+    if (config.authorsNoteEnabled && config.authorsNote) {
+      totalTokens += estimateContextTokens(config.authorsNote);
+    }
+    if (activePresetObj?.prompts) {
+      for (const prompt of activePresetObj.prompts) {
+        if (prompt.enabled && !prompt.marker && prompt.content) {
+          totalTokens += estimateContextTokens(prompt.content);
+        }
+      }
+    }
+    for (const lbId of config.activeLorebookIds ?? []) {
+      const lb = lorebooks.find((b) => b.id === lbId);
+      if (lb?.entries) {
+        for (const entry of lb.entries) {
+          if (entry.enabled && entry.constant && entry.content) {
+            totalTokens += estimateContextTokens(entry.content);
+          }
+        }
+      }
+    }
+    estimatedContextTokens = totalTokens;
+  }
+
   return {
     config,
     cards: cardSummaries.map((summary) => {
@@ -1176,6 +1230,8 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
     latestOptions: session.latestOptions,
     earlierFloorCount: countStoryFloors(bootstrapEarlierTurns),
     storyTurns: bootstrapStoryTurns,
+    estimatedContextTokens,
+    hiddenTurnCount,
     pendingSwipe: opts?.slimForPanelOpen ? undefined : storyLog.pendingSwipe(storyKey, storyTurns),
     chatSlots,
     activeChatSlot,

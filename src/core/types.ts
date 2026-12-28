@@ -178,6 +178,8 @@ export interface StoryTurn {
   statData?: Record<string, unknown>;
   /** Explicit message-variable replacement, including intentionally removed or empty data. */
   statDataReplaced?: boolean;
+  /** When true, this floor stays in the log and UI but is omitted from prompt history sent to the model. */
+  hidden?: boolean;
   options?: Array<{ label: string; category: string; text: string }>;
   createdAt: string;
 }

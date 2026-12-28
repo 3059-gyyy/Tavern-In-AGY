@@ -147,6 +147,62 @@ export function registerHistoryActions(deps: Dependencies) {
     },
   );
 
+  registerAppAction(
+    'story_app_set_hidden_turns',
+    {
+      title: 'Hide or Unhide Story Turns',
+      description: 'Mark specified turns (by turnIds or 1-based range like "1-10") as hidden from prompt context without deleting them.',
+      inputSchema: {
+        turnIds: z.array(z.string()).optional(),
+        range: z.string().optional(),
+        hidden: z.boolean(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({ turnIds, range, hidden }) => {
+      const config = storage.getConfig();
+      const storyKey = getActiveStoryKey(config);
+      const turns = storyLog.readTurns(storyKey);
+      const idSet = new Set(turnIds ?? []);
+      const indexSet = new Set<number>();
+      if (typeof range === 'string' && range.trim()) {
+        for (const part of range.split(/[,，\s]+/)) {
+          const seg = part.trim();
+          if (!seg) continue;
+          const match = seg.match(/^(\d+)(?:-(\d+))?$/);
+          if (!match) continue;
+          const a = parseInt(match[1], 10);
+          const b = match[2] ? parseInt(match[2], 10) : a;
+          const lo = Math.min(a, b);
+          const hi = Math.max(a, b);
+          for (let i = lo; i <= hi; i++) indexSet.add(i);
+        }
+      }
+      let changed = 0;
+      const updated = turns.map((turn) => {
+        if (idSet.has(turn.turnId) || indexSet.has(turn.index)) {
+          changed += 1;
+          if (hidden) return { ...turn, hidden: true };
+          const { hidden: _omitted, ...rest } = turn;
+          return rest;
+        }
+        return turn;
+      });
+      if (changed > 0) {
+        storyLog.replaceTurns(storyKey, updated);
+        const session = storage.getSession(DEFAULT_SESSION_ID);
+        if (session.writerLease) {
+          session.writerLease = undefined;
+          storage.saveSession(session);
+        }
+      }
+      return {
+        content: [{ type: 'text', text: hidden ? `已隐藏 ${changed} 楼` : `已恢复 ${changed} 楼` }],
+        structuredContent: buildBootstrapPayload(),
+      };
+    },
+  );
+
   // 回滚和切换候选都会经过这里。新增随剧情恢复的状态时，先区分删楼、同楼换回复和等待新候选。
   // 例如等待新候选时旧回复已暂时移出正文，取消生成还得恢复它。验证见 story-turn-integrity.test.ts。
   function syncAfterHistoryChange(

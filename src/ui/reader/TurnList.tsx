@@ -148,12 +148,14 @@ export function TurnList({ view, turns }: { view: FloorView; turns: TurnListProp
           </div>
         ))}
         {!t.userOnly && <div className={assistantId != null ? 'story-paper mes' : 'story-paper'}
+          style={t.hidden ? { opacity: 0.48 } : undefined}
           ref={depth === 0 ? turns.latestReplyRef : undefined}
           {...(assistantId != null && { mesid: String(assistantId), is_user: 'false', is_system: 'false', ch_name: activeCard?.name })}>
           <div className="row">
             <span className="muted">
               #{t.index} · {activeCard?.name ?? '角色'}
               {t.statsSnapshot?.location ? ` · ${t.statsSnapshot.location}` : ''}
+              {t.hidden ? ' · 已隐藏（不发给模型）' : ''}
             </span>
             <div className="floor-actions floor-actions-visible">
               {!isEditing ? (
@@ -200,6 +202,21 @@ export function TurnList({ view, turns }: { view: FloorView; turns: TurnListProp
                 </>
               )}
               <ReaderMenu kind="floor" inline={companionMode} title="楼层操作">
+                <button
+                  className="btn btn-xs"
+                  disabled={controls.blockHistory}
+                  onClick={async () => {
+                    const ok = await callTool('story_app_set_hidden_turns', {
+                      turnIds: [t.turnId],
+                      hidden: !t.hidden,
+                    });
+                    if (ok) {
+                      setStatusMsg(t.hidden ? `已取消隐藏第 #${t.index} 楼` : `已隐藏第 #${t.index} 楼（不发给模型）`);
+                    }
+                  }}
+                >
+                  {t.hidden ? '取消隐藏' : '隐藏该楼层'}
+                </button>
                 <button
                   className="btn btn-xs"
                   disabled={controls.blockHistory}

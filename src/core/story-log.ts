@@ -625,11 +625,12 @@ export class StoryLogStore {
     let deepestIncluded = 0;
     const remaining = () => (opts.depthPrompts ?? [])
       .filter(p => p.depth > deepestIncluded).map(p => p.text).join('\n');
-    if (turns.length === 0) return remaining();
+    const visibleTurns = turns.filter((t) => !t.hidden);
+    if (visibleTurns.length === 0) return remaining();
     const maxContextTokens = opts.maxContextTokens ?? 150_000;
     const maxContextBytes = opts.maxContextBytes ?? 480_000;
     const candidateTurns =
-      opts.maxTurns && opts.maxTurns > 0 ? turns.slice(-opts.maxTurns) : turns;
+      opts.maxTurns && opts.maxTurns > 0 ? visibleTurns.slice(-opts.maxTurns) : visibleTurns;
 
     const memCfg = resolveMemoryPluginConfig(opts.memoryPlugin);
     const resumeMacroCtx = (turn: StoryTurn) => ({

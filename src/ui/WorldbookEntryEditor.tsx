@@ -10,6 +10,19 @@ type NativeEntry = NativeWorldInfo['entries'][string];
 
 export function entryDraft(entry: NativeEntry) {
   const keywords = (value: unknown) => Array.isArray(value) ? value.join('\n') : '';
+  const ext = entry.extensions && typeof entry.extensions === 'object' && !Array.isArray(entry.extensions)
+    ? (entry.extensions as Record<string, unknown>)
+    : {};
+  const rawPos = entry.position !== undefined ? entry.position : ext.position;
+  const position = rawPos === 0 || rawPos === 'before_char' ? 0 : rawPos === 4 || rawPos === 'in_chat' ? 4 : 1;
+  const rawDepth = typeof entry.depth === 'number' ? entry.depth : typeof ext.depth === 'number' ? ext.depth : 4;
+  const rawRole = entry.role !== undefined ? entry.role : ext.role;
+  const role = rawRole === 1 || rawRole === 'user' ? 1 : rawRole === 2 || rawRole === 'assistant' ? 2 : 0;
+  const rawOrder = typeof entry.order === 'number'
+    ? entry.order
+    : typeof entry.insertion_order === 'number'
+      ? entry.insertion_order
+      : 100;
   return {
     comment: typeof entry.comment === 'string' ? entry.comment : '',
     content: typeof entry.content === 'string' ? entry.content : '',
@@ -18,6 +31,10 @@ export function entryDraft(entry: NativeEntry) {
     disable: entry.disable === true,
     constant: entry.constant === true,
     selective: entry.selective === true,
+    position,
+    depth: String(rawDepth),
+    role,
+    order: String(rawOrder),
   };
 }
 
@@ -29,19 +46,39 @@ export interface EntryEdit {
   draft: EntryDraft;
 }
 
-const entryFields = ['comment', 'content', 'key', 'keysecondary', 'disable', 'constant', 'selective'] as const;
+const entryFields = [
+  'comment', 'content', 'key', 'keysecondary', 'disable', 'constant', 'selective',
+  'position', 'depth', 'role', 'order',
+] as const;
 
 export function hasEntryChanges(edit: EntryEdit | null) {
   return edit !== null && entryFields.some(field => edit.draft[field] !== edit.initial[field]);
 }
 
 export function applyEntryDraft(entry: NativeEntry, { draft, initial }: EntryEdit): NativeEntry {
-  const next = { ...entry };
+  const next: NativeEntry = { ...entry };
   for (const field of entryFields) {
     if (draft[field] === initial[field]) continue;
-    next[field] = field === 'key' || field === 'keysecondary'
-      ? draft[field].split(/\r?\n/).map(keyword => keyword.trim()).filter(Boolean)
-      : draft[field];
+    if (field === 'key' || field === 'keysecondary') {
+      next[field] = draft[field].split(/\r?\n/).map(keyword => keyword.trim()).filter(Boolean);
+    } else if (field === 'depth' || field === 'order') {
+      const parsed = Math.max(0, parseInt(draft[field], 10) || 0);
+      next[field] = parsed;
+      if (field === 'order' && 'insertion_order' in next) {
+        next.insertion_order = parsed;
+      }
+      if (field === 'depth' && next.extensions && typeof next.extensions === 'object' && !Array.isArray(next.extensions)) {
+        next.extensions = { ...(next.extensions as Record<string, unknown>), depth: parsed };
+      }
+    } else if (field === 'position' || field === 'role') {
+      const value = Number(draft[field]) || 0;
+      next[field] = value;
+      if (next.extensions && typeof next.extensions === 'object' && !Array.isArray(next.extensions)) {
+        next.extensions = { ...(next.extensions as Record<string, unknown>), [field]: value };
+      }
+    } else {
+      next[field] = draft[field];
+    }
   }
   return next;
 }
@@ -68,6 +105,56 @@ export function WorldbookEntryEditor({
     <div id={id} className="prompt-inline-editor worldbook-editor">
       <fieldset className="worldbook-entry-fields" disabled={loading || saving}>
         <label>条目名称<input className="input" autoFocus={autoFocus} value={draft.comment} onChange={event => onChange({ comment: event.currentTarget.value })} /></label>
+        <div style={{ display: 'grid', gridTemplateColumns: draft.position === 4 ? '1.4fr 1fr 0.8fr 0.8fr' : '1.6fr 0.8fr', gap: 6 }}>
+          <label style={{ display: 'grid', gap: 3, fontSize: 12 }}>
+            插入位置
+            <select
+              className="input"
+              value={draft.position}
+              onChange={event => onChange({ position: Number(event.currentTarget.value) })}
+            >
+              <option value={0}>角色定义前</option>
+              <option value={1}>角色定义后</option>
+              <option value={4}>按深度插入 (@D)</option>
+            </select>
+          </label>
+          {draft.position === 4 && (
+            <label style={{ display: 'grid', gap: 3, fontSize: 12 }}>
+              身份角色
+              <select
+                className="input"
+                value={draft.role}
+                onChange={event => onChange({ role: Number(event.currentTarget.value) })}
+              >
+                <option value={0}>系统 (System)</option>
+                <option value={1}>用户 (User)</option>
+                <option value={2}>AI (Assistant)</option>
+              </select>
+            </label>
+          )}
+          {draft.position === 4 && (
+            <label style={{ display: 'grid', gap: 3, fontSize: 12 }}>
+              深度
+              <input
+                type="number"
+                min={0}
+                className="input"
+                value={draft.depth}
+                onChange={event => onChange({ depth: event.currentTarget.value })}
+              />
+            </label>
+          )}
+          <label style={{ display: 'grid', gap: 3, fontSize: 12 }}>
+            顺序
+            <input
+              type="number"
+              min={0}
+              className="input"
+              value={draft.order}
+              onChange={event => onChange({ order: event.currentTarget.value })}
+            />
+          </label>
+        </div>
         <label>主关键词（每行一个）<textarea className="textarea worldbook-keywords" rows={2} value={draft.key} onChange={event => onChange({ key: event.currentTarget.value })} /></label>
         <label>次关键词（每行一个）<textarea className="textarea worldbook-keywords" rows={2} value={draft.keysecondary} onChange={event => onChange({ keysecondary: event.currentTarget.value })} /></label>
         <label>条目内容<textarea className="textarea" rows={5} value={draft.content} onChange={event => onChange({ content: event.currentTarget.value })} /></label>
