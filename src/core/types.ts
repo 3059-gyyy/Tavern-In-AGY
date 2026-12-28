@@ -839,6 +839,8 @@ export interface TavernConfig {
   proseLineHeight?: number;
   /** Panel width percentage. Older profiles store a pixel limit, with 0 for full width. */
   maxReadingWidth?: number | typeof READING_WIDTH_PERCENTAGES[number];
+  /** Align newly generated replies with the top of the reading pane. */
+  scrollToReplyStart?: boolean;
   /** Missing uses the legacy Webview setting. An explicit empty string disables it on all Windows panels. */
   panelFullscreenShortcut?: string;
   /** Persistent toggle for ST display regex beautification */
@@ -1345,6 +1347,7 @@ export function createDefaultConfig(): TavernConfig {
     proseFontSize: 14,
     proseLineHeight: 1.7,
     maxReadingWidth: 0,
+    scrollToReplyStart: false,
     enableRegexBeautify: true,
     unknownTagMode: 'fold',
     authorsNote: '',

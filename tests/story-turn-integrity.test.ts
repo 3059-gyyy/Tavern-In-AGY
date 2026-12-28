@@ -113,6 +113,14 @@ describe('turn and save integrity across the host hooks', () => {
     }
   });
 
+  it('opts in to reading new replies from the start and persists the preference', async () => {
+    expect((await call('story_app_bootstrap')).config.scrollToReplyStart).toBe(false);
+    await call('story_app_update_config', { scrollToReplyStart: true });
+    await call('story_app_update_config', { uiTheme: 'day' });
+    expect((await call('story_app_bootstrap')).config.scrollToReplyStart).toBe(true);
+    expect((await call('story_app_update_config', { scrollToReplyStart: false })).config.scrollToReplyStart).toBe(false);
+  });
+
   it('cycles saved replies with their snapshots and requests generation only past the last one', async () => {
     const first = log.appendTurn('hero', { userMessage: 'look', narrative: 'one', statData: { n: 1 } });
     const swipe = (turnId: string, direction: string) =>
