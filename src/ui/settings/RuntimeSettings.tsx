@@ -74,7 +74,7 @@ export function RuntimeSettings({
 
       <div className="card-box">
         <strong>运行架构（单窗口导演模式）</strong>
-        <div className="row">
+        <div className="row runtime-setting-row">
           <div>
             <div>单窗口导演模式（已启用 · 推荐默认 Agent + <code>/rp</code>）</div>
             <div className="muted">
@@ -89,7 +89,7 @@ export function RuntimeSettings({
                 : 'story-writer'}
           </span>
         </div>
-        <div className="row" style={{ marginTop: 8 }}>
+        <div className="row runtime-setting-row" style={{ marginTop: 8 }}>
           <div>
             <div>写作子智能体类型</div>
             <div className="muted">
@@ -97,8 +97,7 @@ export function RuntimeSettings({
             </div>
           </div>
           <select
-            className="input"
-            style={{ width: 'auto', minWidth: 210, flexShrink: 0 }}
+            className="input runtime-setting-select"
             value={data.config.directorSubagentType ?? 'story-writer'}
             disabled={writerSwitchLocked}
             onChange={(e) => {
@@ -110,7 +109,7 @@ export function RuntimeSettings({
             <option value="self">内置 self（可选备选）</option>
           </select>
         </div>
-        <div className="row" style={{ marginTop: 8 }}>
+        <div className="row runtime-setting-row" style={{ marginTop: 8 }}>
           <div>
             <div>子智能体落盘方式</div>
             <div className="muted">
@@ -118,8 +117,7 @@ export function RuntimeSettings({
             </div>
           </div>
           <select
-            className="input"
-            style={{ width: 'auto', minWidth: 210, flexShrink: 0 }}
+            className="input runtime-setting-select"
             value={data.config.writerCommitMode ?? 'plain_text_stop_hook'}
             disabled={pendingSend}
             onChange={async (e) => {
@@ -143,7 +141,7 @@ export function RuntimeSettings({
             <option value="mcp_tool">MCP 工具提交（经典 · story_commit_turn）</option>
           </select>
         </div>
-        <div className="row" style={{ marginTop: 8 }}>
+        <div className="row runtime-setting-row" style={{ marginTop: 8 }}>
           <div>
             <div>写手模型档位</div>
             <div className="muted">
@@ -151,8 +149,7 @@ export function RuntimeSettings({
             </div>
           </div>
           <select
-            className="input"
-            style={{ width: 'auto', minWidth: 210, flexShrink: 0 }}
+            className="input runtime-setting-select"
             value={data.config.writerModel ?? 'inherit'}
             disabled={
               writerSwitchLocked ||
@@ -168,7 +165,7 @@ export function RuntimeSettings({
             <option value="flash_lite">flash_lite（极速低耗）</option>
           </select>
         </div>
-        <div className="row" style={{ marginTop: 8 }}>
+        <div className="row runtime-setting-row" style={{ marginTop: 8 }}>
           <div>
             <div>写手复用上限（轮）</div>
             <div className="muted">
@@ -176,8 +173,7 @@ export function RuntimeSettings({
             </div>
           </div>
           <select
-            className="input"
-            style={{ width: 'auto', minWidth: 150, flexShrink: 0 }}
+            className="input runtime-setting-select"
             value={String(data.config.writerLeaseMaxTurns ?? 8)}
             disabled={writerSwitchLocked}
             onChange={(e) => {
@@ -192,7 +188,7 @@ export function RuntimeSettings({
             <option value="32">32 轮</option>
           </select>
         </div>
-        <div className="row" style={{ marginTop: 8 }}>
+        <div className="row runtime-setting-row" style={{ marginTop: 8 }}>
           <div>
             <div>写手复用上限（上下文）</div>
             <div className="muted">
@@ -200,8 +196,7 @@ export function RuntimeSettings({
             </div>
           </div>
           <select
-            className="input"
-            style={{ width: 'auto', minWidth: 150, flexShrink: 0 }}
+            className="input runtime-setting-select"
             value={String(data.config.writerLeaseMaxContextTokens ?? 100000)}
             disabled={writerSwitchLocked}
             onChange={(e) => {
