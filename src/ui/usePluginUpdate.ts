@@ -19,6 +19,8 @@ interface PluginUpdateOptions {
   uiVersion: string;
 }
 
+const TERMINAL_RETENTION_MS = 10 * 60 * 1000;
+
 // 常驻在 App 根部。用户离开「关于」时仍要跟踪安装，并让发送入口和 IM 看到同一把更新锁。
 export function usePluginUpdate({
   appRef, data, setData, setStatusMsg, companionMode, tab, stateSubTab, pendingSend, uiVersion,
@@ -34,10 +36,13 @@ export function usePluginUpdate({
   const updateHydratedRef = useRef(false);
   const updateOpenCheckRef = useRef(false);
   const updateAboutCheckRef = useRef(false);
+  const lastNotifiedInstallKeyRef = useRef('');
   const updateChannel: UpdateChannel = data?.config.updateChannel === 'beta' ? 'beta' : 'stable';
   const updateFlowLocked = updateSubmitting || isInstallInProgress(updateInstall.status);
   const updateFlowLockedRef = useRef(updateFlowLocked);
   updateFlowLockedRef.current = updateFlowLocked;
+  const updateInstallRef = useRef(updateInstall);
+  updateInstallRef.current = updateInstall;
   useEffect(() => {
     if (updateConfirmOpen && updateConfirmDialog.current && !updateConfirmDialog.current.open) {
       updateConfirmDialog.current.showModal();
@@ -110,8 +115,24 @@ export function usePluginUpdate({
         window.clearInterval(timer);
       };
     }
+    if ((status === 'failed' || status === 'rolled-back') && typeof updateInstall.at === 'number' && Number.isFinite(updateInstall.at)) {
+      let cancelled = false;
+      const remainingMs = updateInstall.at + TERMINAL_RETENTION_MS - Date.now() + 1000;
+      const delayMs = Math.max(1000, remainingMs);
+      const timer = window.setTimeout(() => {
+        void (async () => {
+          if (cancelled) return;
+          const sc = await syncUpdateStatusOnce();
+          if (!cancelled && sc) applyUpdateStatusPayload(sc);
+        })();
+      }, delayMs);
+      return () => {
+        cancelled = true;
+        window.clearTimeout(timer);
+      };
+    }
     return;
-  }, [updateInstall.status, updateSubmitting, companionMode]);
+  }, [updateInstall.status, updateInstall.at, updateSubmitting, companionMode]);
 
   function appToolErrorText(res: unknown): string {
     const content = (res as { content?: Array<{ text?: unknown }> } | null)?.content ?? [];
@@ -141,6 +162,17 @@ export function usePluginUpdate({
           currentVersion: sc.currentVersion || uiVersion,
         }),
       );
+      const currentInstall = updateInstallRef.current;
+      if (
+        sc.status === 'current' &&
+        (currentInstall.status === 'failed' ||
+          currentInstall.status === 'rolled-back' ||
+          currentInstall.status === 'ready') &&
+        (!currentInstall.version || currentInstall.version === sc.version)
+      ) {
+        const liveStatus = await syncUpdateStatusOnce();
+        if (liveStatus) applyUpdateStatusPayload(liveStatus);
+      }
       return sc;
     } catch (err) {
       setUpdateCheckMessage(`检查失败：${String(err)}`);
@@ -167,6 +199,7 @@ export function usePluginUpdate({
 
   function applyUpdateStatusPayload(sc: UpdateInstallState) {
     if (sc.status === 'idle') {
+      lastNotifiedInstallKeyRef.current = '';
       setUpdateInstall({ status: 'idle' });
       return;
     }
@@ -178,10 +211,18 @@ export function usePluginUpdate({
       busyItems: sc.busyItems,
       at: sc.at,
     });
-    if (sc.status === 'completed') {
-      setStatusMsg('更新完成，请重启 Antigravity 以启用新版本');
-    } else if (sc.status === 'failed' || sc.status === 'rolled-back') {
-      setStatusMsg(describeInstallStatus(sc.status, { version: sc.version, error: sc.error }));
+    if (sc.status === 'completed' || sc.status === 'failed' || sc.status === 'rolled-back') {
+      const notifyKey = `${sc.status}\u0000${sc.attemptId ?? ''}\u0000${sc.version ?? ''}\u0000${sc.error ?? ''}`;
+      if (lastNotifiedInstallKeyRef.current !== notifyKey) {
+        lastNotifiedInstallKeyRef.current = notifyKey;
+        if (sc.status === 'completed') {
+          setStatusMsg('更新完成，请重启 Antigravity 以启用新版本');
+        } else {
+          setStatusMsg(describeInstallStatus(sc.status, { version: sc.version, error: sc.error }));
+        }
+      }
+    } else {
+      lastNotifiedInstallKeyRef.current = '';
     }
   }
 

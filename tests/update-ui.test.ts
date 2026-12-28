@@ -311,4 +311,10 @@ describe('update UI source wiring', () => {
     }
     expect(appSrc).not.toContain('api.github.com');
   });
+
+  it('dedupes terminal status messages and schedules auto-clear after retention', () => {
+    expect(hookSrc).toContain('lastNotifiedInstallKeyRef');
+    expect(hookSrc).toContain('TERMINAL_RETENTION_MS');
+    expect(hookSrc).toContain('updateInstallRef.current');
+  });
 });
