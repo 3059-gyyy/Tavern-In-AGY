@@ -376,7 +376,7 @@ export function useManagedExtensions(
           partialErrors.length > 0 ? `；部分失败：${partialErrors.join('；')}` : '';
         setStatusMsg(
           anyCurrentlyLoaded
-            ? `已更新 ${names}（刷新侧栏后加载新版脚本）${partialSuffix}`
+            ? `已更新 ${names}（重开侧栏后加载新版脚本）${partialSuffix}`
             : `已更新托管扩展：${names}${partialSuffix}`,
         );
       }
@@ -407,7 +407,7 @@ export function useManagedExtensions(
           delete next[id];
           return next;
         });
-        setStatusMsg(`已移除托管扩展 ${id}（刷新侧栏后完全卸载）`);
+        setStatusMsg(`已移除托管扩展 ${id}（重开侧栏后完全卸载）`);
       }
     } catch (err) {
       setStatusMsg(`移除托管扩展失败: ${err instanceof Error ? err.message : String(err)}`);

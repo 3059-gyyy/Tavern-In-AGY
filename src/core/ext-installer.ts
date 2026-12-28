@@ -2047,7 +2047,7 @@ export async function checkRemoteExtensionUpdate(
     : info.repoUrl || extractGitRepoFromHomePage(info.homePage)?.repoUrl;
   const effectiveBranch = isDirectUrlSource
     ? undefined
-    : info.branch || extractGitRepoFromHomePage(info.homePage)?.branch;
+    : info.branch || (info.repoUrl ? undefined : extractGitRepoFromHomePage(info.homePage)?.branch);
 
   if (effectiveRepoUrl) {
     try {

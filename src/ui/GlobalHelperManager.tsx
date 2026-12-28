@@ -26,6 +26,30 @@ export function prepareGlobalHelperImport(text: string, filename: string): strin
   return JSON.stringify(items.map(script => ({ ...script, enabled: false })));
 }
 
+export function GlobalHelperList({ scripts, busy, onToggle, onDelete }:
+  Pick<Props, 'scripts' | 'busy' | 'onToggle'> & Partial<Pick<Props, 'onDelete'>>) {
+  return (
+    <div className="st-prompt-list">
+      {scripts.map(script => (
+        <div key={script.id} className={`st-prompt-row regex-rule-row${script.enabled ? '' : ' disabled'}`}>
+          <div className="st-prompt-left">
+            <span className="st-prompt-name" title={script.name}>{script.name}</span>
+          </div>
+          <div className="st-prompt-right">
+            <label className="st-switch">
+              <input type="checkbox" disabled={busy} checked={script.enabled}
+                aria-label={`启用全局助手 ${script.name}`} onChange={e => onToggle(script, e.currentTarget.checked)} />
+              <span className="st-slider" />
+            </label>
+            {onDelete && <button type="button" className="btn btn-xs btn-danger" disabled={busy}
+              aria-label={`移除全局助手 ${script.name}`} onClick={() => onDelete(script)}>移除</button>}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export function GlobalHelperManager({ scripts, busy, onImport, onToggle, onDelete }: Props) {
   const input = useRef<HTMLInputElement>(null);
   const listId = useId();
@@ -71,24 +95,7 @@ export function GlobalHelperManager({ scripts, busy, onImport, onToggle, onDelet
       )}
       <div id={listId} hidden={!open}>
         <div className="muted">启用后适用于所有角色，能读取和修改对话数据。请只启用可信脚本。</div>
-        <div className="st-prompt-list">
-          {scripts.map(script => (
-            <div key={script.id} className={`st-prompt-row regex-rule-row${script.enabled ? '' : ' disabled'}`}>
-              <div className="st-prompt-left">
-                <span className="st-prompt-name" title={script.name}>{script.name}</span>
-              </div>
-              <div className="st-prompt-right">
-                <label className="st-switch">
-                  <input type="checkbox" disabled={busy || !!pending} checked={script.enabled}
-                    aria-label={`启用全局助手 ${script.name}`} onChange={e => onToggle(script, e.currentTarget.checked)} />
-                  <span className="st-slider" />
-                </label>
-                <button type="button" className="btn btn-xs btn-danger" disabled={busy || !!pending}
-                  aria-label={`移除全局助手 ${script.name}`} onClick={() => setPending(script)}>移除</button>
-              </div>
-            </div>
-          ))}
-        </div>
+        <GlobalHelperList scripts={scripts} busy={busy || !!pending} onToggle={onToggle} onDelete={setPending} />
       </div>
     </div>
   );

@@ -15,7 +15,7 @@ const installed = {
 const boot = {
   config: { enabled: true, activeCardId: 'card', userName: 'User' },
   cards: [{ id: 'card', name: 'Fixture', firstMessage: 'Start' }],
-  managedExtensions: [] as typeof installed[], globalHelperScripts: [],
+  managedExtensions: [] as typeof installed[], globalHelperScripts: [] as Array<{ name: string; id: string; index: number; enabled: boolean; contentHash: string }>,
   sessionState: { affection: 0, inventory: [] }, latestOptions: [], presets: [], lorebooks: [], storyTurns: [], statData: {},
 };
 const installs: Array<Record<string, string>> = [];
@@ -33,8 +33,15 @@ Object.assign(App.prototype, {
       boot.managedExtensions = [installed];
       return { structuredContent: { ok: true, installed, extensions: [installed] } };
     }
-    if (action === 'story_app_import_helper_script') helper = params;
-    return { structuredContent: boot };
+    if (action === 'story_app_import_helper_script') {
+      helper = params;
+      boot.globalHelperScripts = [{ id: 'test', index: 0, name: 'Sample', contentHash: '1', enabled: false }];
+    }
+    if (action === 'story_app_toggle_global_helper') {
+      check(params.id === 'test' && params.index === 0, 'wrong helper target');
+      boot.globalHelperScripts = boot.globalHelperScripts.map(s => ({ ...s, enabled: params.enabled }));
+    }
+    return { structuredContent: { ...boot } };
   },
 });
 
@@ -97,8 +104,23 @@ async function run() {
   await until(() => button('确认导入'));
   check(!helper, 'helper imported before confirmation');
   button('确认导入')!.click();
-  await until(() => helper);
+  const helperToggle = () => document.querySelector<HTMLInputElement>('input[aria-label="启用全局助手 Sample"]');
+  await until(() => helper && helperToggle() && !helperToggle()!.disabled);
   check(JSON.parse(helper.jsonText)[0].enabled === false && installs.length === 2, 'wrong helper workflow');
+  check(!helperToggle()!.checked, 'import enabled a helper');
+  helperToggle()!.click();
+  await until(() => helperToggle()?.checked && !helperToggle()?.disabled);
+  button('预设')!.click();
+  await until(() => document.querySelector('.regex-manager-title') && button('全局助手脚本'));
+  button('全局助手脚本')!.click();
+  await until(() => helperToggle()?.checked && helperToggle()?.closest('label')?.offsetWidth);
+  helperToggle()!.click();
+  await until(() => !boot.globalHelperScripts[0].enabled && !helperToggle()?.disabled);
+  button('设置')!.click();
+  await until(() => button('扩展与插件'));
+  button('扩展与插件')!.click();
+  await until(() => helperToggle() && !helperToggle()?.checked && document.querySelector('.extension-catalog'));
+  check(boot.globalHelperScripts.length === 1 && installs.length === 2, 'duplicated import');
 }
 const report = (body: string) => fetch('/result', { method: 'POST', body });
 run().then(() => report('ok'), error => report(String(error)));

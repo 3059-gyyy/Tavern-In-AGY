@@ -12,7 +12,7 @@ const statuses: Record<string, ManagedExtensionStatus> = {
   loading: { state: 'loading' },
   blocked: { state: 'missing', message: '缺少 test-module' },
   broken: { state: 'failed', message: '加载失败 ' + 'x'.repeat(240) },
-  disabled: { state: 'reload', message: '请刷新侧栏' },
+  disabled: { state: 'reload', message: '请重开侧栏' },
 };
 const extensions = Object.keys(statuses).map(id => ({
   id, displayName: id, version: '1.0.0', jsFile: 'index.js', sizeBytes: 1024, enabled: id !== 'disabled',
@@ -66,7 +66,7 @@ async function run() {
     check(first.offsetTop === second.offsetTop ? width === 960 : width === 300, 'incorrect column layout');
     check(document.getElementById(first.id) === first && document.getElementById(second.id) === second, 'slots replaced');
     const labels = [...document.querySelectorAll('.managed-extension-status')].map(el => el.textContent);
-    check(labels.join(',') === '可用,加载中,缺少依赖,激活失败,需要刷新侧栏', 'wrong statuses ' + labels);
+    check(labels.join(',') === '可用,加载中,缺少依赖,激活失败,需重开侧栏', 'wrong statuses ' + labels);
     check(scroll.innerText.includes('test-module'), 'missing dependency detail');
     control.click();
     const toggle = document.querySelector<HTMLInputElement>('input[aria-label="启用 old"]')!;

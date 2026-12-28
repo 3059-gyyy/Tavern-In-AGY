@@ -79,7 +79,7 @@ async function timed<T>(label: string, promise: Promise<T>, timeout: number) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([promise, new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`${label}超时，请刷新侧栏`)), timeout);
+      timer = setTimeout(() => reject(new Error(`${label}超时，请重开侧栏`)), timeout);
     })]);
   } finally {
     clearTimeout(timer);
@@ -154,14 +154,14 @@ export class ManagedExtensionRuntime {
       for (const [id, message] of blocked) statuses.set(id, { state: 'missing', message });
       for (const id of this.needsReload) {
         if (installed.has(id) && !statuses.has(id)) {
-          statuses.set(id, { state: 'reload', message: '插件未能完整卸载，请刷新侧栏后使用' });
+          statuses.set(id, { state: 'reload', message: '请关闭并重新打开侧栏以完成切换。右上角「刷新」仅同步数据。' });
         }
       }
       for (const ext of ordered) {
         const running = this.active.get(ext.id);
         if (running) {
           statuses.set(ext.id, extensionRevision(running.manifest) === extensionRevision(ext)
-            ? { state: 'ready' } : { state: 'reload', message: '当前仍运行旧版，请刷新侧栏加载新版' });
+            ? { state: 'ready' } : { state: 'reload', message: '当前仍运行旧版，请重开侧栏加载新版' });
         } else if (!this.needsReload.has(ext.id)) {
           const last = this.failed.get(ext.id);
           statuses.set(ext.id, last?.revision === extensionRevision(ext)
@@ -226,7 +226,7 @@ export class ManagedExtensionRuntime {
       else if (!deleted) this.disabled.add(id);
     } catch (error) {
       this.needsReload.add(id);
-      return `卸载异常，请刷新侧栏：${describe(error)}`;
+      return `卸载异常，请重开侧栏：${describe(error)}`;
     } finally {
       instance.dispose();
     }

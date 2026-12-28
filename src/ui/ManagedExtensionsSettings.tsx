@@ -1,5 +1,6 @@
 import React, { useRef, useState } from 'react';
 import type { ManagedExtensionInfo, ManagedExtensionUpdateCheck } from '../core/types';
+import { GlobalHelperList } from './GlobalHelperManager';
 import { ExtensionCatalog } from './ExtensionCatalog';
 import type { ManagedExtensionStatus } from './compat/extension-lifecycle';
 
@@ -13,6 +14,8 @@ interface ManagedExtensionsSettingsProps {
   busy?: boolean;
   onToggle: (id: string, enabled: boolean) => Promise<void>;
   onImportFiles?: (files: FileList) => Promise<void>;
+  helpers?: React.ComponentProps<typeof GlobalHelperList>['scripts'];
+  onToggleHelper?: React.ComponentProps<typeof GlobalHelperList>['onToggle'];
   onImportHelper?: (file: File) => Promise<boolean>;
   onInstallUrl?: (url: string, branch?: string, catalogCommit?: string) => Promise<boolean | void>;
   installingCatalogUrl?: string | null;
@@ -23,7 +26,7 @@ interface ManagedExtensionsSettingsProps {
 }
 
 const statusLabels = {
-  loading: '加载中', ready: '可用', missing: '缺少依赖', failed: '激活失败', reload: '需要刷新侧栏',
+  loading: '加载中', ready: '可用', missing: '缺少依赖', failed: '激活失败', reload: '需重开侧栏',
 } satisfies Record<ManagedExtensionStatus['state'], string>;
 
 function sanitizeSafeExternalHref(raw?: string): string | null {
@@ -50,7 +53,7 @@ export function ManagedExtensionsSettings({
   busy = false,
   onToggle,
   onImportFiles,
-  onImportHelper,
+  helpers, onToggleHelper, onImportHelper,
   onInstallUrl,
   installingCatalogUrl,
   onCheckUpdates,
@@ -455,6 +458,13 @@ export function ManagedExtensionsSettings({
         <ExtensionCatalog extensions={extensions} busy={actionBusy} installingUrl={installingCatalogUrl}
           onImportHelper={onImportHelper}
           onInstall={entry => onInstallUrl(entry.repoUrl, undefined, entry.testedCommit)} />
+      )}
+      {helpers && helpers.length > 0 && onToggleHelper && (
+        <div className="card-box" style={{ minWidth: 0 }}>
+          <strong>全局助手脚本</strong>
+          <div className="muted">与「预设」共用开关，启用后可读取和修改所有角色的对话。请只启用可信脚本。</div>
+          <GlobalHelperList scripts={helpers} busy={actionBusy} onToggle={onToggleHelper} />
+        </div>
       )}
       {manager}
     </>

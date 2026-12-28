@@ -302,6 +302,9 @@ export function registerExtensionActions(deps: Dependencies, consumeUploadPayloa
       }
       if (action === 'toggle') {
         if (!id) throw new Error('缺少扩展 ID');
+        if (!storage.listManagedExtensions().some(item => item.id === id)) {
+          throw new Error('扩展已移除或不可用，请刷新列表');
+        }
         const prev = storage.getConfig().managedExtensions ?? {};
         const next = { ...prev, [id]: { enabled: Boolean(enabled) } };
         storage.saveConfig({ managedExtensions: next });

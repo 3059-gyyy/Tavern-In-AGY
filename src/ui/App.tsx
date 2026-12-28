@@ -3699,6 +3699,8 @@ export function AppView() {
                   updateChecks={managedExtUpdateChecks}
                   busy={regexBusy || Boolean(data.panelPreview)}
                   onImportFiles={importManagedExtensions}
+                  helpers={data.globalHelperScripts}
+                  onToggleHelper={scriptLibrary.toggleGlobalHelper}
                   onImportHelper={scriptLibrary.importGlobalHelpers}
                   onInstallUrl={installManagedExtensionFromUrl}
                   installingCatalogUrl={installingCatalogUrl}

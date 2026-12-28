@@ -68,7 +68,7 @@ function HelperEntry({ entry, busy, onImportHelper }: Pick<ExtensionCatalogProps
           }} />
       </div>
       <CatalogSource entry={entry} />
-      <p>请从<a href={entry.communityUrl} target="_blank" rel="noopener noreferrer">作者社区帖 ↗</a>获取 JSON，导入后在「预设」中管理。</p>
+      <p>请从<a href={entry.communityUrl} target="_blank" rel="noopener noreferrer">作者社区帖 ↗</a>获取 JSON，导入后可在下方「全局助手脚本」中启用。</p>
       {pending && (
         <div className="extension-catalog-confirm">
           <p>导入「{pending.name}」？相同 ID 的脚本会被更新，没有 ID 时按名称匹配。</p>
@@ -79,7 +79,7 @@ function HelperEntry({ entry, busy, onImportHelper }: Pick<ExtensionCatalogProps
         </div>
       )}
       {state === 'failed' && <p role="alert">导入失败，请检查文件和页面底部的提示。</p>}
-      {state === 'done' && <p role="status">已导入，请在「预设 → 全局助手脚本」中启用。</p>}
+      {state === 'done' && <p role="status">已导入，默认关闭。请在下方「全局助手脚本」中启用。</p>}
     </li>
   );
 }

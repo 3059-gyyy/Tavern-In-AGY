@@ -76,6 +76,14 @@ export function useScriptLibrary(
     return saved;
   }
 
+  function toggleGlobalHelper({ id, index }: { id: string; index: number }, enabled: boolean) {
+    return runScriptMutation(async () => {
+      if (await callTool('story_app_toggle_global_helper', { id, index, enabled })) {
+        setStatusMsg(enabled ? '已启用全局助手。' : '已停用全局助手。');
+      }
+    });
+  }
+
   function stageRegexImport(target: RegexTarget, fileName: string, jsonText: string, raw: unknown) {
     const count = parseRegexImportJson(raw).length;
     setPendingRegexImport({ ...target, fileName, jsonText, count });
@@ -186,7 +194,7 @@ export function useScriptLibrary(
   }
 
   return {
-    handlePresetUpload, importGlobalHelpers, runScriptMutation, renderRegexManager, regexBusy,
+    handlePresetUpload, importGlobalHelpers, toggleGlobalHelper, runScriptMutation, renderRegexManager, regexBusy,
     pendingRegexImport, setPendingRegexImport,
   };
 }

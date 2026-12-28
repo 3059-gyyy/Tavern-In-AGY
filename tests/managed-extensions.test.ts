@@ -469,13 +469,28 @@ describe('managed ST extensions: URL parser & SSRF security boundaries', () => {
 });
 
 describe('managed ST extensions: installUrl, homePage backfill, checkUpdate & in-place update', () => {
+  it('does not enable a deleted extension from a stale panel or reuse a stale switch for a fresh install', async () => {
+    const storage = new TavernStorage(makeTempDir('tavern-stale-toggle-'));
+    const registry = createAppActionRegistry();
+    registerExtensionActions({ storage, registerAppAction: registry.registerAppAction }, () => { throw Error('no upload'); });
+    const action = registry.appActions.get('story_app_managed_extension')!;
+    const toggle = action.getSchema().parse({ action: 'toggle', id: 'tools', enabled: true });
+    await expect(action.handler(toggle, { signal: new AbortController().signal })).rejects.toThrow(/扩展/);
+    expect(storage.getConfig().managedExtensions?.tools).toBeUndefined();
+    storage.saveConfig({ managedExtensions: { tools: { enabled: true } } });
+    const files = [{ name: 'index.js', content: 'export default 1;' }];
+    expect(storage.installManagedExtensionFiles(files, 'tools').info.enabled).toBe(false);
+    await action.handler(toggle, { signal: new AbortController().signal });
+    expect(storage.installManagedExtensionFiles(files, 'tools').info.enabled).toBe(true);
+  });
+
   it('installs the catalog revision disabled and checks the upstream default branch for subsequent updates', async () => {
     const storage = new TavernStorage(makeTempDir('tavern-catalog-'));
     const repo = 'https://github.com/Example/story-tools';
     const catalogCommit = 'a'.repeat(40);
     const head = 'b'.repeat(40);
     const archive = (id: string, version: string) => buildTestZipBuffer([
-      { name: 'package/manifest.json', content: JSON.stringify({ id, version, js: 'app.js' }) },
+      { name: 'package/manifest.json', content: JSON.stringify({ id, version, js: 'app.js', homepage: 'https://github.com/Example/other/tree/preview' }) },
       { name: 'package/app.js', content: `export default "${version}";` },
     ]);
     const requests: string[] = [];

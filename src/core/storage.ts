@@ -1414,6 +1414,16 @@ export class TavernStorage {
     return readJsonSafe<ManagedExtensionSourceMeta>(path.join(extDir, MANAGED_EXT_SOURCE_FILE));
   }
 
+  private readManagedExtensionEntry(dir: string) {
+    const manifest = readJsonSafe<Record<string, unknown>>(path.join(dir, 'manifest.json'));
+    if (!manifest || typeof manifest.js !== 'string') return;
+    const jsClean = manifest.js.split('?')[0].replace(/\\/g, '/').replace(/^(?:\.\/|\/)+/, '');
+    if (!jsClean) return;
+    const jsPath = path.resolve(dir, jsClean);
+    if (!TavernStorage.isRealPathInsideDir(dir, jsPath) || !fs.existsSync(jsPath) || !fs.statSync(jsPath).isFile()) return;
+    return { manifest, jsClean, jsPath };
+  }
+
   listManagedExtensions(): ManagedExtensionInfo[] {
     const baseDir = this.subPath('managed-extensions');
     if (!fs.existsSync(baseDir)) return [];
@@ -1430,14 +1440,9 @@ export class TavernStorage {
         continue;
       }
       if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) continue;
-      const manifest = readJsonSafe<Record<string, unknown>>(path.join(dir, 'manifest.json'));
-      if (!manifest || typeof manifest.js !== 'string') continue;
-      const jsClean = manifest.js.split('?')[0].replace(/\\/g, '/').replace(/^(?:\.\/|\/)+/, '');
-      if (!jsClean) continue;
-      const jsPath = path.resolve(dir, jsClean);
-      if (!TavernStorage.isRealPathInsideDir(dir, jsPath) || !fs.existsSync(jsPath) || !fs.statSync(jsPath).isFile()) {
-        continue;
-      }
+      const bundle = this.readManagedExtensionEntry(dir);
+      if (!bundle) continue;
+      const { manifest, jsClean, jsPath } = bundle;
       const cssClean =
         typeof manifest.css === 'string'
           ? manifest.css.split('?')[0].replace(/\\/g, '/').replace(/^(?:\.\/|\/)+/, '')
@@ -1466,7 +1471,8 @@ export class TavernStorage {
       const sourceMeta = this.readManagedExtensionSourceMeta(dir);
       const isDirectUrlSource =
         sourceMeta?.sourceType === 'zip-url' || sourceMeta?.sourceType === 'js-url';
-      const homeRepo = isDirectUrlSource ? null : extractGitRepoFromHomePage(homePage);
+      // 已有仓库来源时，未指定分支表示跟踪该仓库默认分支，不能从插件主页借用分支。
+      const homeRepo = isDirectUrlSource || sourceMeta?.repoUrl ? null : extractGitRepoFromHomePage(homePage);
       const repoUrl = sourceMeta?.repoUrl || homeRepo?.repoUrl;
       const branch = sourceMeta?.branch || homeRepo?.branch;
       const loadingOrder = Number.parseInt(String(manifest.loading_order), 10);
@@ -1920,7 +1926,6 @@ export class TavernStorage {
     }
 
     const prevCfgMap = this.getConfig().managedExtensions ?? {};
-    const prevEnabled = !opts?.newInstallOnly && Boolean(prevCfgMap[extId]?.enabled);
 
     const baseDir = this.subPath('managed-extensions');
     fs.mkdirSync(baseDir, { recursive: true });
@@ -1939,6 +1944,9 @@ export class TavernStorage {
         throw new Error(`扩展已安装或目录已被占用：${existing?.displayName ?? extId}。请在已安装列表中管理。`);
       }
     }
+    // 只继承有效旧包的开关，防止已删除或损坏的目录留下启用记录。
+    const prevEnabled = !opts?.newInstallOnly && Boolean(prevCfgMap[extId]?.enabled)
+      && fs.existsSync(targetDir) && fs.lstatSync(targetDir).isDirectory() && !!this.readManagedExtensionEntry(targetDir);
     const prevSourceMeta = fs.existsSync(targetDir)
       ? this.readManagedExtensionSourceMeta(targetDir)
       : null;
@@ -1986,9 +1994,9 @@ export class TavernStorage {
       const info = this.listManagedExtensions().find((item) => item.id === extId);
       if (!info) throw new Error('扩展写入完成但校验失败');
       const cfgMap = this.getConfig().managedExtensions ?? {};
-      if (opts?.newInstallOnly || opts?.preserveEnabled || !(extId in cfgMap)) {
+      if (opts?.newInstallOnly || opts?.preserveEnabled || !(extId in cfgMap) || info.enabled !== prevEnabled) {
         this.saveConfig({ managedExtensions: { ...cfgMap, [extId]: { enabled: prevEnabled } } });
-        if (opts?.newInstallOnly) info.enabled = false;
+        info.enabled = prevEnabled;
       }
       if (movedExistingToBackup) {
         try {

@@ -44,7 +44,7 @@ export function ExtensionSettings({ actions, ...manager }: ExtensionSettingsProp
           </div>
         </div>
         <div className="muted" style={{ marginTop: 6, lineHeight: 1.55 }}>
-          同时控制酒馆扩展、正文下方的助手交互面板和扩展菜单。关闭后会停止加载扩展，部分已运行的脚本需要刷新侧栏才能完全停用。
+          同时控制酒馆扩展、正文下方的助手交互面板和扩展菜单。关闭后会停止加载扩展，部分已运行的脚本需要关闭并重新打开侧栏才能完全停用。
         </div>
       </div>
 
