@@ -43,6 +43,10 @@ it.skipIf(!chrome)('protects drafts before and during both reader replay actions
   await runBrowserFixture('tests/reader-replay.fixture.tsx');
 }, 60_000);
 
+it.skipIf(!chrome)('confirms destructive history actions and routes desktop and Companion JSONL transfers', async () => {
+  await runBrowserFixture('tests/history-controls.fixture.tsx');
+}, 60_000);
+
 async function runBrowserFixture(entry: string) {
   const bundle = await build({
     configFile: false,

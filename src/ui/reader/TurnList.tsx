@@ -6,6 +6,7 @@ import type { StoryTurnItem } from '../app-model';
 import { FloorRenderer } from '../FloorRenderer';
 import { ReaderMenu } from '../ReaderMenu';
 import { StoryFloor } from '../StoryFloor';
+import { DeleteHistoryButton } from './DeleteHistoryButton';
 import { EditIcon } from './EditIcon';
 import type { FloorView } from './floor-view';
 import type { ReaderControls } from './reader-controls';
@@ -62,6 +63,23 @@ export function TurnList({ view, turns }: { view: FloorView; turns: TurnListProp
           statData: floorStatMap.get(t.turnId) ?? data.statData ?? {},
         },
       }) !== userText;
+    const removeFloor = (
+      <DeleteHistoryButton key={data.storyRevision ?? data.storyTurns.at(-1)?.turnId}
+        label={later ? '删除本楼及之后' : '删除本楼'}
+        detail={later ? `将删除第 #${t.index} 楼及后续 ${later} 楼。` : `将删除第 #${t.index} 楼。`}
+        disabled={controls.blockSlots || Boolean(data.pendingSwipe) || Boolean(editingNarrativeId)}
+        onConfirm={async () => {
+          const ok = await callTool('story_app_rollback_turn', {
+            turnId: t.turnId, inclusive: false,
+            expected: {
+              cardId: data.config.activeCardId, chatSlot: data.activeChatSlot || 'default',
+              lastTurnId: data.storyTurns.at(-1)?.turnId, userMessage: t.userMessage ?? '', revision: data.storyRevision,
+            },
+          });
+          if (ok) setStatusMsg(`已删除第 #${t.index} 楼${later ? '及后续楼层' : ''}`);
+        }}
+      />
+    );
     return (
       <React.Fragment key={t.turnId}>
         {includeUserFull && (editingPlayer && playerEdit ? (
@@ -105,6 +123,7 @@ export function TurnList({ view, turns }: { view: FloorView; turns: TurnListProp
                 <EditIcon />
               </button>
             )}
+            {t.userOnly && removeFloor}
             <span className="muted">{userDisplayName}：</span>
             {userRegexHit ? (
               <FloorRenderer
@@ -202,6 +221,7 @@ export function TurnList({ view, turns }: { view: FloorView; turns: TurnListProp
                 >
                   重Roll
                 </button>
+                {removeFloor}
               </ReaderMenu>
             </div>
           </div>

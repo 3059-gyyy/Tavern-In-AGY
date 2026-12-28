@@ -17,7 +17,7 @@ export type SharedFloorProps = Pick<RendererProps,
 export interface FloorView {
   blocks?: ReadonlyMap<number, MessageBlock>;
   extensionRows?: ReadonlyMap<string, number>;
-  data: Pick<BootstrapData, 'config' | 'storyTurns' | 'statData'>;
+  data: Pick<BootstrapData, 'config' | 'storyTurns' | 'statData' | 'activeChatSlot' | 'pendingSwipe' | 'storyRevision'>;
   activeCard: CardSummary | null;
   edits: ReaderEdits;
   renderer: SharedFloorProps;

@@ -210,6 +210,7 @@ export class StoryLogStore {
     for (const slotId of orderedIds) {
       const storyKey = resolveStoryKey(cardId, slotId);
       const p = this.filePath(storyKey);
+      const revision = this.getFileRevision(storyKey)?.revision;
       const turns = this.readTurns(storyKey);
       const stat = fs.existsSync(p) ? fs.statSync(p) : null;
       const updatedAt = turns[turns.length - 1]?.createdAt ?? stat?.mtime.toISOString() ?? '';
@@ -218,6 +219,7 @@ export class StoryLogStore {
           ? `存档 1 · ${turns.length}轮`
           : `存档 ${extraIndex++} · ${turns.length}轮`;
       items.push({
+        revision,
         slotId,
         storyKey,
         label,
@@ -342,6 +344,17 @@ export class StoryLogStore {
     } catch {
       // An unreadable sidecar must never prevent opening the story.
     }
+  }
+
+  // 选中项可能已经编辑过，候选文件只在切走时更新。导出要以当前正文为准。
+  exportReplyChoices(storyKey: string, turns: StoryTurn[]): StoryTurn[] | undefined {
+    const bank = this.readSwipes(storyKey);
+    if (!bank || bank.pending || bank.choices.length < 2) return;
+    const index = bank.choices[0].index - 1;
+    const current = turns[index];
+    if (!current || bank.parent !== (turns[index - 1]?.turnId ?? null) ||
+        !bank.choices.some(choice => choice.turnId === current.turnId)) return;
+    return bank.choices.map(choice => choice.turnId === current.turnId ? current : choice);
   }
 
   private saveSwipes(storyKey: string, swipes: ReplySwipes) {
@@ -806,10 +819,13 @@ export class StoryLogStore {
     return [...header, ...selectedBlocks].join('\n');
   }
 
-  replaceTurns(storyKey: string, turns: StoryTurn[]): StoryTurn[] {
+  replaceTurns(storyKey: string, turns: StoryTurn[], choices?: StoryTurn[]): StoryTurn[] {
     const normalized = turns.map((t, i) => ({ ...t, index: i + 1 }));
     this.rewrite(storyKey, normalized);
     this.clearSwipes(storyKey);
+    if (choices && choices.length > 1) {
+      this.saveSwipes(storyKey, { parent: normalized[choices[0].index - 2]?.turnId ?? null, choices });
+    }
     return normalized;
   }
 

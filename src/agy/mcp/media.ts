@@ -1,16 +1,55 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
-import type { ActionContext } from './context.js';
+import { serializeSillyTavernChat } from '../../core/st-chat-exporter.js';
+import { DEFAULT_SESSION_ID, getActiveStoryKey, type ActionContext } from './context.js';
 import { APP_ONLY_META } from './registry.js';
 
-type Dependencies = Pick<ActionContext, 'registerAppAction' | 'storage'> & {
+type Dependencies = Pick<ActionContext, 'registerAppAction' | 'storage' | 'storyLog'> & {
   sanitizeExportFilename(raw: string): string;
   resolveExportDir(): string;
 };
 
 export function registerMediaActions(deps: Dependencies) {
   const { registerAppAction, storage, sanitizeExportFilename, resolveExportDir } = deps;
+
+  function exportHistory(expectedStoryKey: string) {
+    const config = storage.getConfig();
+    const card = config.activeCardId && storage.getCard(config.activeCardId);
+    const key = getActiveStoryKey(config);
+    if (!card || key !== expectedStoryKey) throw new Error('当前存档已变化，请刷新后重新导出。');
+    const turns = deps.storyLog.readTurns(key);
+    if (deps.storyLog.pendingSwipe(key, turns)) throw new Error('请先恢复或完成重 Roll 再导出。');
+    const jsonl = serializeSillyTavernChat({
+      characterName: card.name, userName: config.userName || 'User', legacyUserName: config.legacyUserName,
+      greetings: [card.firstMessage, ...(card.alternateGreetings ?? [])],
+      greetingIndex: config.activeGreetingIndices?.[key] ?? 0, turns,
+      choices: deps.storyLog.exportReplyChoices(key, turns),
+      variables: storage.getSession(DEFAULT_SESSION_ID).scopedVariables?.chatByStoryKey?.[key],
+    });
+    const filename = `chat-${sanitizeExportFilename(card.name).slice(0, 60)}-${Date.now()}.jsonl`;
+    return { filename, jsonl };
+  }
+
+  // Companion 可以下载当前存档，但不能要求服务器在主机上写文件。
+  registerAppAction('story_app_export_chat_history', {
+    title: 'Download SillyTavern chat history', description: 'Return the full current playthrough as JSONL.',
+    inputSchema: { storyKey: z.string() }, _meta: APP_ONLY_META,
+  }, async ({ storyKey }) => ({
+    content: [{ type: 'text', text: 'Chat exported' }], structuredContent: exportHistory(storyKey),
+  }));
+
+  registerAppAction('story_app_save_chat_history', {
+    title: 'Save SillyTavern chat history', description: 'Save the full current playthrough in the local export directory.',
+    inputSchema: { storyKey: z.string() }, _meta: APP_ONLY_META,
+  }, async ({ storyKey }) => {
+    const { filename, jsonl } = exportHistory(storyKey);
+    const dir = resolveExportDir();
+    fs.mkdirSync(dir, { recursive: true });
+    const savedPath = path.join(dir, filename);
+    fs.writeFileSync(savedPath, jsonl, { encoding: 'utf8', flag: 'wx' });
+    return { content: [{ type: 'text', text: 'Chat saved' }], structuredContent: { savedPath } };
+  });
 
   const MAX_EXPORT_BYTES = 20 * 1024 * 1024;
   const ALLOWED_EXPORT_EXTENSIONS = new Set([

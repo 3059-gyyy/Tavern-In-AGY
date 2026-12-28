@@ -2286,10 +2286,11 @@ export function AppView() {
       effectiveBaseUrl,
     );
     window.fetch = createChatApiFetch(stFetch, handleApiProxy, effectiveBaseUrl);
-    const uninstallExportBridge = installWindowExportBridge(window, handleExportFile);
+    // 手机浏览器直接下载。Companion 禁止写入桌面导出目录，拦截会重复上传并误报失败。
+    const uninstallExportBridge = companionMode ? undefined : installWindowExportBridge(window, handleExportFile);
 
     return () => {
-      uninstallExportBridge();
+      uninstallExportBridge?.();
       if (previous) host.SillyTavern = previous; else delete host.SillyTavern;
       if (previousEjsTemplate) host.EjsTemplate = previousEjsTemplate; else delete host.EjsTemplate;
       if (host.SlashCommandParser === slashRegistry.SlashCommandParser) delete host.SlashCommandParser;
@@ -3590,7 +3591,7 @@ export function AppView() {
           }}
           generationReceipt={generationReceipt?.scope === proxyScope ? generationReceipt : undefined}
           toolbar={{
-            data, hasCard: Boolean(activeCard), statusMsg, setStatusMsg, callTool,
+            data, hasCard: Boolean(activeCard), statusMsg, setStatusMsg, callTool, appRef,
             handleImportChatHistory, prepareReplay, handleSelectDirectorSubagent,
             switchingWriter: enhancedConfirmBusy || subagentSwitching,
           }}

@@ -229,6 +229,7 @@ export function registerHistoryActions(deps: Dependencies) {
           cardId: z.string(),
           chatSlot: z.string(),
           lastTurnId: z.string(),
+          revision: z.string().optional(),
           userMessage: z.string(),
         }).optional(),
       },
@@ -244,12 +245,13 @@ export function registerHistoryActions(deps: Dependencies) {
         const activeChatSlot = config.activeCardId ? (config.activeChatSlots?.[config.activeCardId] || 'default') : 'default';
         if (activeCardId !== expected.cardId ||
             activeChatSlot !== expected.chatSlot ||
-            !target || target.userMessage !== expected.userMessage ||
+            (expected.revision !== undefined && storyLog.getFileRevision(storyKey)?.revision !== expected.revision) ||
+            !target || (target.userMessage ?? '') !== expected.userMessage ||
             beforeRollback.at(-1)?.turnId !== expected.lastTurnId ||
             Boolean(storyLog.pendingSwipe(storyKey, beforeRollback)) ||
             !storyLog.checkLatestSnapshot(storyKey, expected.lastTurnId) ||
             getHeavySubsystems().imDispatcher.isDirectorBusy(storage)) {
-          throw new Error('存档已变化或正在生成，请刷新后再修改发言。');
+          throw new Error('存档已变化或正在生成，请刷新后再操作。');
         }
       }
       storyLog.rollbackToTurn(storyKey, turnId, inclusive);

@@ -1,4 +1,5 @@
 import React from 'react';
+import { DeleteSlotButton } from '../reader/DeleteHistoryButton';
 import type { BootstrapData } from '../app-model';
 import type { SettingsActions } from './useSettingsDrafts';
 
@@ -54,17 +55,7 @@ export function RuntimeSettings({
                       切换
                     </button>
                   )}
-                  {slot.slotId !== 'default' && (
-                    <button
-                      className="btn btn-xs btn-danger"
-                      disabled={slotsLocked}
-                      onClick={() =>
-                        callTool('story_app_delete_chat_slot', { slotId: slot.slotId })
-                      }
-                    >
-                      删档
-                    </button>
-                  )}
+                  <DeleteSlotButton slot={slot} disabled={slotsLocked} callTool={callTool} setStatusMsg={setStatusMsg} />
                 </div>
               </div>
             );

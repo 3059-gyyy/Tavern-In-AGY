@@ -54,6 +54,7 @@ export const BLOCKED_COMPANION_ACTIONS = new Set<string>([
   'story_app_stage_director_input',
   'story_app_cancel_submission',
   'story_app_save_export',
+  'story_app_save_chat_history',
   'story_app_managed_extension',
   'story_app_st_media',
   'story_app_save_extension_settings',

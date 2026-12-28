@@ -769,6 +769,7 @@ export interface SessionSnapshot {
 }
 
 export interface ChatSlotSummary {
+  revision?: string;
   slotId: string;
   storyKey: string;
   label: string;

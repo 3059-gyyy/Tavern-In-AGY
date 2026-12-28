@@ -12,6 +12,7 @@ export interface StChatImportOptions {
 
 export interface ImportedStChatResult {
   turns: StoryTurn[];
+  replyChoices?: StoryTurn[];
   greetingIndex?: number;
   skippedSystemCount: number;
   skippedInvalidLines: number;
@@ -30,6 +31,7 @@ interface RawStMessage {
   mes?: unknown;
   swipe_id?: unknown;
   swipes?: unknown;
+  swipe_info?: unknown;
   variables?: unknown;
   extra?: unknown;
   chat_metadata?: unknown;
@@ -121,11 +123,15 @@ function extractStatData(msg: RawStMessage): Record<string, unknown> | undefined
   return undefined;
 }
 
-function extractReasoning(msg: RawStMessage): string | undefined {
+function extraField(msg: RawStMessage, key: string): unknown {
   if (!msg.extra || typeof msg.extra !== 'object' || Array.isArray(msg.extra)) {
     return undefined;
   }
-  const reasoning = (msg.extra as Record<string, unknown>).reasoning;
+  return (msg.extra as Record<string, unknown>)[key];
+}
+
+function extractReasoning(msg: RawStMessage): string | undefined {
+  const reasoning = extraField(msg, 'reasoning');
   if (typeof reasoning === 'string' && reasoning.trim()) {
     return reasoning;
   }
@@ -252,6 +258,7 @@ export function parseSillyTavernChatJsonl(
   }
 
   const turns: StoryTurn[] = [];
+  let replyChoices: StoryTurn[] | undefined;
   let statDataTurnCount = 0;
   let turnIndex = 1;
   const fallbackBaseMs = Date.now();
@@ -281,7 +288,10 @@ export function parseSillyTavernChatJsonl(
       createdAt,
     };
 
-    if (extractedMem.summary) {
+    const savedSummary = aiMsg && extraField(aiMsg, 'tavern_memory_summary');
+    if (typeof savedSummary === 'string') {
+      turn.memorySummary = savedSummary;
+    } else if (extractedMem.summary) {
       turn.memorySummary = extractedMem.summary;
     }
     if (aiMsg) {
@@ -296,6 +306,27 @@ export function parseSillyTavernChatJsonl(
       }
     }
 
+    // 本地候选文件只保存一组回复。当前选项以 mes 为准，避免旧 swipes 覆盖手改正文。
+    if (aiMsg && Array.isArray(aiMsg.swipes) && aiMsg.swipes.length > 1 &&
+        aiMsg.swipes.every(text => typeof text === 'string')) {
+      const id = aiMsg.swipe_id;
+      const selected = typeof id === 'number' && Number.isInteger(id) && id >= 0 && id < aiMsg.swipes.length
+        ? id : Math.max(0, aiMsg.swipes.indexOf(rawNarrative));
+      replyChoices = aiMsg.swipes.map((text: string, i: number) => {
+        if (i === selected) return turn;
+        const info = Array.isArray(aiMsg.swipe_info) ? aiMsg.swipe_info[i] : undefined;
+        const extra = info?.extra;
+        const summary = extraField({ extra }, 'tavern_memory_summary');
+        const memory = extractMemorySummary(text);
+        return {
+          ...turn, turnId: `${turn.turnId}-swipe-${i}`, createdAt: parseIsoTimestamp(info?.send_date, ts),
+          narrative: memory.matchedTag === 'memory_summary' ? memory.strippedText : text,
+          memorySummary: typeof summary === 'string' ? summary : memory.summary,
+          thought: extractReasoning({ extra }),
+          statData: extractStatData({ variables: aiMsg.variables, swipe_id: i }),
+        };
+      });
+    }
     turns.push(turn);
     turnIndex += 1;
   };
@@ -317,6 +348,7 @@ export function parseSillyTavernChatJsonl(
       if (pendingUserDate === undefined) {
         pendingUserDate = msg.send_date;
       }
+      if (extraField(msg, 'tavern_user_only') === true) flushTurn(null);
     } else {
       flushTurn(msg);
     }
@@ -326,6 +358,7 @@ export function parseSillyTavernChatJsonl(
 
   return {
     turns,
+    ...(replyChoices ? { replyChoices } : {}),
     greetingIndex,
     skippedSystemCount,
     skippedInvalidLines,

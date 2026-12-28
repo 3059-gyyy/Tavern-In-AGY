@@ -275,6 +275,11 @@
   border-radius: 8px;
 }
 
+.app-shell.is-companion-web .story-paper > .row,
+.app-shell.is-companion-web .floor-actions {
+  flex-wrap: wrap;
+}
+
 .app-shell.is-companion-web .story-prose {
   font-size: 15px;
   line-height: 1.78;

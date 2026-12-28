@@ -252,6 +252,7 @@ describe('CompanionWebManager E2E encrypted HTTP + auth + relay + security flow'
     // 4. Restricted actions blocked & sensitive config keys stripped on story_app_update_config
     for (const blockedAction of [
       'story_app_save_export',
+      'story_app_save_chat_history',
       'story_app_copy_clipboard',
       'story_app_install_update',
       'story_app_check_update',

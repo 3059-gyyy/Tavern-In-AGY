@@ -67,6 +67,68 @@ describe('turn and save integrity across the host hooks', () => {
     fs.rmSync(dataDir, {recursive: true, force: true});
   });
 
+  it('exports the full active slot to desktop and mobile, including edited candidates and chat variables', async () => {
+    vi.stubEnv('TAVERN_EXPORT_DIR', path.join(dataDir, 'exports'));
+    const first = log.appendTurn('hero', { userMessage: '走进', userName: '旧名', narrative: '第一行\n第二行' });
+    const a = log.appendTurn('hero', { userMessage: '翻页', narrative: 'A', statData: { page: 1 }, thought: 'a' });
+    log.swipeReply('hero', a.turnId, 'right');
+    const b = log.appendTurn('hero', { userMessage: '翻页', narrative: 'B', statData: { page: 2 }, memorySummary: '摘要' });
+    const session = storage.getSession('default');
+    session.scopedVariables = { chatByStoryKey: { hero: { page: 2 }, other: { private: 'other slot' } } };
+    storage.saveSession(session);
+    await call('story_app_edit_turn', { turnId: b.turnId, narrative: 'B 修改后' });
+    const { jsonl, filename } = await call('story_app_export_chat_history', { storyKey: 'hero' });
+    expect(filename).toMatch(/\.jsonl$/);
+    expect(jsonl).not.toContain('other slot');
+    const rows = jsonl.trimEnd().split('\n').map((s: string) => JSON.parse(s));
+    expect(rows[0]).toMatchObject({ character_name: '图书馆', user_name: '小品', chat_metadata: { variables: { page: 2 } } });
+    expect(rows.slice(1).map((r: any) => r.mes)).toEqual(['欢迎来到图书馆', '走进', first.narrative, '翻页', 'B 修改后']);
+    expect(rows[2].send_date).toBe(first.createdAt);
+    expect(rows[2]).toMatchObject({ is_user: true, name: '旧名' });
+    expect(rows.at(-1)).toMatchObject({ swipes: ['A', 'B 修改后'], swipe_id: 1 });
+    expect(fs.existsSync(path.join(dataDir, 'exports'))).toBe(false);
+    const { savedPath } = await call('story_app_save_chat_history', { storyKey: 'hero' });
+    expect(fs.readFileSync(savedPath, 'utf8')).toEqual(jsonl);
+    const imported = await call('story_app_import_chat_history', { filename, jsonText: jsonl });
+    expect(imported.chatVariables).toEqual({ page: 2 });
+    const key = imported.chatSlots.find((slot: any) => slot.slotId === imported.activeChatSlot).storyKey;
+    expect(key).not.toBe('hero');
+    const restored = log.readTurns(key);
+    expect(restored).toHaveLength(2);
+    expect(restored[1]).toMatchObject({ narrative: 'B 修改后', statData: { page: 2 }, memorySummary: '摘要' });
+    log.swipeReply(key, restored[1].turnId, 'left');
+    expect(log.readTurns(key)[1]).toMatchObject({ narrative: 'A', statData: { page: 1 }, thought: 'a' });
+    expect((await tool('story_app_export_chat_history', { storyKey: 'hero' })).isError).toBe(true);
+  });
+
+  it('rejects stale slot deletion, removes from floor one and clears only the confirmed default slot', async () => {
+    const first = log.appendTurn('hero', { narrative: '首楼', statData: { hp: 4 } });
+    const old = log.getFileRevision('hero')!.revision;
+    const next = log.appendTurn('hero', { narrative: '次楼' });
+    const remove = (revision: string) => tool('story_app_delete_chat_slot', {
+      slotId: 'default', expectedStoryKey: 'hero', expectedRevision: revision,
+    });
+    expect((await remove(old)).isError).toBe(true);
+    expect(log.readTurns('hero')).toHaveLength(2);
+    const cleared = await call('story_app_rollback_turn', {
+      turnId: first.turnId, inclusive: false,
+      expected: { cardId: 'hero', chatSlot: 'default', lastTurnId: next.turnId, userMessage: '' },
+    });
+    expect(cleared.storyTurns).toHaveLength(0);
+    expect(cleared.statData.hp).toBeUndefined();
+    log.appendTurn('hero', { narrative: '新楼' });
+    const other = log.createSlot('hero');
+    log.appendTurn(other.storyKey, { narrative: '保留' });
+    const session = storage.getSession('default');
+    session.scopedVariables = { chatByStoryKey: { hero: { hp: 4 }, [other.storyKey]: { hp: 8 } } };
+    storage.saveSession(session);
+    expect((await remove(log.getFileRevision('hero')!.revision)).isError).not.toBe(true);
+    expect(log.readTurns('hero')).toHaveLength(0);
+    expect(log.readTurns(other.storyKey)[0].narrative).toBe('保留');
+    expect(storage.getSession('default').scopedVariables?.chatByStoryKey).toEqual({ [other.storyKey]: { hp: 8 } });
+    expect(storage.getCard('hero')).toBeTruthy();
+  });
+
   it('delivers complete embedded and external matches to search, fresh and reused writers', async () => {
     const first = '潮'.repeat(5600) + '水道';
     const second = '船'.repeat(2100) + '泊位';
