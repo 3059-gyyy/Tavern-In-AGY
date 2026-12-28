@@ -33,7 +33,7 @@ import type {
 } from '../core/types.js';
 import type { HeavySubsystems } from './mcp/context.js';
 
-export const RUNTIME_VERSION = '0.15.0';
+export const RUNTIME_VERSION = '0.16.0';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);

@@ -2,8 +2,10 @@
 
 ## 1. 当前状态与里程碑
 - **项目基底**：`TavernInAGY` — 基于 Antigravity 原生插件体系（MCP Apps + Local MCP Server + Lifecycle Hooks + Skill + Custom Agents）打造的本地互动小说与角色扮演创作引擎（Apache-2.0，纯本地官方协议，零反代、零凭据抽取）。
-- **当前阶段**：模块化架构重构已合入 `main`（与 `dev` 同步，保持 `v0.15.0` 基线版本，暂不另发 Release）。模块分工见 [ARCHITECTURE.md](./ARCHITECTURE.md)。
-- **最近完成（`v0.15.0` 正式版核心交付）**：
+- **当前阶段**　`v0.16.0` 正式版。模块分工见 [ARCHITECTURE.md](./ARCHITECTURE.md)。
+- **本版交付**　设置页增加兼容插件目录，六个托管扩展可按实测版本安装，另支持从 JSON 导入全局助手脚本。托管扩展和助手脚本均可在插件页开关。阅读区新增扩展菜单，改进读写世界书、换卡、换档和慢速加载时的行为。实测环境与限制见 [ST 扩展路线图](./docs/ST_EXTENSION_ROADMAP.md)。
+- **阅读与存档**　支持从新回复首行开始阅读、输入框跟随正文字号、重 Roll 草稿保护、存档与楼层删除确认、ST JSONL 导出和手机端导入。滑动窗口可沿用预设小总结，普通世界书不再按默认共享预算截断命中词条。
+- **上一版（`v0.15.0` 正式版核心交付）**：
   - **社区 PR #24 / #25 / #27 / #28 / #29 / #30 全部集成与三轮红队加固**：插件内检查与一键后台自更新（含跨平台代理与离线校验）、正文方向键翻开场白/重 Roll 候选回复（`.jsonl.swipes` + Windows Node 24 非 ASCII `unlinkSync` 修复）、原地编辑玩家发言并确认重 Roll、Windows 桌面端面板伪全屏侧车（实验性，默认关闭）、原生 ST & 酒馆助手运行时兼容与后台 `/trigger` 实收校验。
   - **体验与稳定性补完**：新增「米白日间」「AGY 伪装」两套面板皮肤（作用域隔离，不污染角色卡 iframe）与百分比阅读版心宽度（`60%～100%` 兼容旧像素配置）；桌面阅读区与底栏引入原生 `popover` 折叠菜单与自适应输入框（Companion Web 零侵入）；表格数据库与 Swipes 按回复隔离快照并在异步填表过期时自动丢弃；Helper 独立 `/trigger` 改读实时输入框并补齐 `/setinput` 宏展开。
 - **v0.15.0 发布时的验证状态**：`npm run typecheck`、Windows PowerShell 几何测试（`tests/tavern-fullscreen.ps1`）、全量 `vitest`（73/73 套件、817/817 用例，含真实 Chrome E2E）、`npm run build`、`npm run build:release` 与本地安装全绿。
