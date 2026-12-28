@@ -44,6 +44,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { App } from '@modelcontextprotocol/ext-apps';
 import { readerArrowAction } from './reader-arrows';
 import { ReaderStream } from './reader/ReaderStream';
+import { useReaderScroll } from './reader/useReaderScroll';
 import { ReaderComposer } from './reader/ReaderComposer';
 import { readerControls } from './reader/reader-controls';
 import { useReaderEdits } from './reader/useReaderEdits';
@@ -155,7 +156,6 @@ export function AppView() {
   const [relayAuthorized, setRelayAuthorized] = useState<boolean | null>(null);
   const [relayTokenEpoch, setRelayTokenEpoch] = useState<number>(0);
   const floorStatCacheRef = useRef<Map<string, Map<string, Record<string, unknown>>>>(new Map());
-  const chatEndRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const composerTextRef = useRef<string>('');
   const [data, setData] = useState<BootstrapData | null>(null);
@@ -819,42 +819,9 @@ export function AppView() {
     return () => { historyRequest.current = null; };
   }, [data?.storyTurns, data?.config.activeCardId, data?.activeChatSlot, data?.config.visibleFloorLimit]);
 
-  // Auto-scroll to bottom: jump immediately on first load / tab switch so off-screen lazy iframes
-  // above the viewport are never swept by a long smooth scroll; smooth-scroll only for live turns.
-  const prevChatScrollRef = useRef<{ tab: typeof tab; lastTurnId?: string; pendingSend: boolean; hadData: boolean }>({
-    tab,
-    lastTurnId: undefined,
-    pendingSend: false,
-    hadData: false,
-  });
-  const latestTurnIdForScroll = data?.storyTurns?.[data.storyTurns.length - 1]?.turnId;
-  useLayoutEffect(() => {
-    const prev = prevChatScrollRef.current;
-    const isInitialOrTabEnter =
-      tab === 'chat' &&
-      hasRealChatData &&
-      (!prev.hadData || prev.tab !== 'chat');
-    const isPendingSendNow = Boolean(pendingSend);
-    const isLiveTurnUpdate =
-      tab === 'chat' &&
-      hasRealChatData &&
-      prev.hadData &&
-      prev.tab === 'chat' &&
-      (latestTurnIdForScroll !== prev.lastTurnId || (isPendingSendNow && !prev.pendingSend));
-
-    prevChatScrollRef.current = {
-      tab,
-      lastTurnId: latestTurnIdForScroll,
-      pendingSend: isPendingSendNow,
-      hadData: hasRealChatData,
-    };
-
-    if (isInitialOrTabEnter) {
-      chatEndRef.current?.scrollIntoView({ behavior: 'auto' });
-    } else if (isLiveTurnUpdate) {
-      chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-    }
-  }, [latestTurnIdForScroll, pendingSend, tab, hasRealChatData]);
+  const { chatEndRef, latestReplyRef } = useReaderScroll(
+    tab === 'chat' && hasRealChatData ? proxyScope : null, data, Boolean(pendingSend),
+  );
 
   // Adaptive auto-poll while waiting for a reply (2.5s for first 3 min, then 5s up to 20 min)
   useEffect(() => {
@@ -3479,7 +3446,7 @@ export function AppView() {
           }}
           history={{ hiddenFloors, visibleFloorLimit, loadingEarlier, loadEarlierFloors }}
           turns={{
-            entries: visible.fullEntries, recentCount: recent.fullEntries.length, companionMode, controls,
+            entries: visible.fullEntries, recentCount: recent.fullEntries.length, companionMode, controls, latestReplyRef,
             hasDraft: Boolean(composerText.trim()), userDisplayRegexScripts, floorStatMap, storedChat,
             loadFloorSnapshot, submitPlayerEdit, prepareReplay,
           }}

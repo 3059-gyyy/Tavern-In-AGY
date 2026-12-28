@@ -58,6 +58,7 @@ export function AppearanceSettings({
                 proseFontSize: 14,
                 proseLineHeight: 1.7,
                 maxReadingWidth: 0,
+                scrollToReplyStart: false,
               });
             }}
           >
@@ -142,6 +143,20 @@ export function AppearanceSettings({
           </select>
         </div>
         <div className="muted reading-width-note">窄侧栏自动用满宽度，展开后按所选比例显示。</div>
+        <div className="row">
+          <label htmlFor="reply-start">新回复定位到正文开头</label>
+          <label className="st-switch">
+            <input
+              id="reply-start"
+              type="checkbox"
+              checked={Boolean(config.scrollToReplyStart)}
+              disabled={updateFlowLocked}
+              onChange={e => callTool('story_app_update_config', { scrollToReplyStart: e.target.checked })}
+            />
+            <span className="st-slider" />
+          </label>
+        </div>
+        <div className="muted">收到新回复或重 Roll 结果时，从正文首行开始阅读。短回复下方会留白。</div>
       </div>
 
       <div className="card-box">

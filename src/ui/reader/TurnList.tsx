@@ -11,6 +11,7 @@ import type { FloorView } from './floor-view';
 import type { ReaderControls } from './reader-controls';
 
 export interface TurnListProps {
+  latestReplyRef: React.Ref<HTMLDivElement>;
   entries: FloorWindowSplit<StoryTurnItem>['fullEntries'];
   recentCount: number;
   companionMode: boolean;
@@ -120,7 +121,7 @@ export function TurnList({ view, turns }: { view: FloorView; turns: TurnListProp
             )}
           </div>
         ))}
-        {!t.userOnly && <div className="story-paper">
+        {!t.userOnly && <div className="story-paper" ref={depth === 0 ? turns.latestReplyRef : undefined}>
           <div className="row">
             <span className="muted">
               #{t.index} · {activeCard?.name ?? '角色'}

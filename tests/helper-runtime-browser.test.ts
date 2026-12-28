@@ -7,6 +7,10 @@ import { findLocalChromeBinary } from './local-chrome.js';
 
 const chrome = findLocalChromeBinary();
 
+it.skipIf(!chrome)('aligns only new replies and leaves the reader free to scroll', async () => {
+  await runBrowserFixture('tests/reader-scroll.fixture.tsx');
+}, 60_000);
+
 it.skipIf(!chrome)('fits runtime settings and ignores old update checks after starting a new install', async () => {
   await runBrowserFixture('tests/runtime-settings.fixture.tsx');
 }, 60_000);
