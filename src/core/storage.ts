@@ -698,7 +698,7 @@ export class TavernStorage {
         delete scoped.characterByCardId[cardId];
         dirty = true;
       }
-      for (const bucket of [scoped.chatByStoryKey, scoped.scriptByStoryKey]) {
+      for (const bucket of [scoped.chatByStoryKey, scoped.metadataByStoryKey, scoped.messageFieldsByStoryKey, scoped.scriptByStoryKey]) {
         if (!bucket) continue;
         for (const key of Object.keys(bucket)) {
           if (this.matchesCardStoryKey(key, cardId)) {
@@ -1090,7 +1090,25 @@ export class TavernStorage {
   }
 
   // --- Sandboxed User Media Storage (`user-media/<subdir>/<file>`) for ST /api/files & /api/images ---
-  private resolveMediaPath(subdir: string, filename: string, ensure = true): string {
+  listImageFolders(): string[] {
+    const dir = this.subPath('user-media', 'images');
+    if (!fs.existsSync(dir)) return [];
+    return fs.readdirSync(dir, { withFileTypes: true }).filter(e => e.isDirectory()).map(e => e.name).sort();
+  }
+
+  private mediaDirectory(safeSub: string, folder?: string) {
+    const root = this.subPath('user-media', safeSub);
+    if (!folder) return root;
+    // ST 图片按角色分一层目录。禁止路径片段和已有的目录链接，文件名仍走原来的校验。
+    if (safeSub !== 'images' || folder.length > 140 || /[<>:"/\\|?*\x00-\x1f]|[. ]$/.test(folder)) {
+      throw new Error('无效的图片目录');
+    }
+    const dir = path.join(root, folder);
+    if (fs.existsSync(dir) && !fs.lstatSync(dir).isDirectory()) throw new Error('无效的图片目录');
+    return dir;
+  }
+
+  private resolveMediaPath(subdir: string, filename: string, ensure = true, folder?: string): string {
     const safeSub = String(subdir || '').replace(/[^a-zA-Z0-9_\-]/g, '_') || 'files';
     const baseName = path
       .basename(String(filename || '').replace(/\\/g, '/'))
@@ -1099,36 +1117,36 @@ export class TavernStorage {
     if (!baseName || baseName === '.' || baseName === '..') {
       throw new Error('无效的文件名');
     }
-    const dir = this.subPath('user-media', safeSub);
+    const dir = this.mediaDirectory(safeSub, folder);
     if (ensure) {
       ensureDir(dir);
     }
     return path.join(dir, baseName.slice(0, 140));
   }
 
-  saveUserMedia(subdir: string, filename: string, content: Buffer): { relativePath: string; fullPath: string; bytes: number } {
-    const fullPath = this.resolveMediaPath(subdir, filename, true);
+  saveUserMedia(subdir: string, filename: string, content: Buffer, folder?: string): { relativePath: string; fullPath: string; bytes: number } {
+    const fullPath = this.resolveMediaPath(subdir, filename, true, folder);
     const tmpPath = `${fullPath}.${process.pid}.${Date.now()}.tmp`;
     fs.writeFileSync(tmpPath, content);
     renameWithRetry(tmpPath, fullPath);
     const safeSub = String(subdir || '').replace(/[^a-zA-Z0-9_\-]/g, '_') || 'files';
     return {
-      relativePath: `user/media/${safeSub}/${path.basename(fullPath)}`,
+      relativePath: folder ? `user/images/${encodeURIComponent(folder)}/${encodeURIComponent(path.basename(fullPath))}` : `user/media/${safeSub}/${path.basename(fullPath)}`,
       fullPath,
       bytes: content.byteLength,
     };
   }
 
-  deleteUserMedia(subdir: string, filename: string): boolean {
-    const fullPath = this.resolveMediaPath(subdir, filename, false);
+  deleteUserMedia(subdir: string, filename: string, folder?: string): boolean {
+    const fullPath = this.resolveMediaPath(subdir, filename, false, folder);
     if (!fs.existsSync(fullPath)) return false;
     fs.unlinkSync(fullPath);
     return true;
   }
 
-  listUserMedia(subdir: string): Array<{ name: string; relativePath: string; sizeBytes: number; updatedAt: string }> {
+  listUserMedia(subdir: string, folder?: string): Array<{ name: string; relativePath: string; sizeBytes: number; updatedAt: string }> {
     const safeSub = String(subdir || '').replace(/[^a-zA-Z0-9_\-]/g, '_') || 'files';
-    const dir = this.subPath('user-media', safeSub);
+    const dir = this.mediaDirectory(safeSub, folder);
     if (!fs.existsSync(dir)) return [];
     let entries: string[];
     try {
@@ -1142,7 +1160,7 @@ export class TavernStorage {
       if (!entry || entry === '.' || entry === '..' || entry.endsWith('.tmp')) continue;
       let fullPath: string;
       try {
-        fullPath = this.resolveMediaPath(safeSub, entry, false);
+        fullPath = this.resolveMediaPath(safeSub, entry, false, folder);
       } catch {
         continue;
       }
@@ -1153,7 +1171,7 @@ export class TavernStorage {
         if (!st.isFile()) continue;
         out.push({
           name: entry,
-          relativePath: `user/media/${safeSub}/${entry}`,
+          relativePath: folder ? `user/images/${encodeURIComponent(folder)}/${encodeURIComponent(entry)}` : `user/media/${safeSub}/${entry}`,
           sizeBytes: st.size,
           updatedAt: st.mtime.toISOString(),
         });
@@ -1164,7 +1182,7 @@ export class TavernStorage {
     return out;
   }
 
-  readUserMedia(subdir: string, filename: string): { buffer: Buffer; filename: string } | null {
+  readUserMedia(subdir: string, filename: string, folder?: string): { buffer: Buffer; filename: string } | null {
     const raw = String(filename ?? '').trim();
     if (
       !raw ||
@@ -1177,8 +1195,8 @@ export class TavernStorage {
       throw new Error('无效的文件名');
     }
     const safeSub = String(subdir || '').replace(/[^a-zA-Z0-9_\-]/g, '_') || 'files';
-    const resolvedDir = path.resolve(this.subPath('user-media', safeSub));
-    const fullPath = this.resolveMediaPath(safeSub, raw, false);
+    const resolvedDir = path.resolve(this.mediaDirectory(safeSub, folder));
+    const fullPath = this.resolveMediaPath(safeSub, raw, false, folder);
     if (!path.resolve(fullPath).startsWith(resolvedDir + path.sep)) {
       throw new Error('无效的文件名');
     }

@@ -88,7 +88,7 @@ async function waitWithAbort(ms: number, signal?: AbortSignal | null): Promise<v
 
 export function createResilientPublicReadFetch(
   nativeFetch: typeof fetch,
-  opts?: { maxRetries?: number; delaysMs?: readonly number[] },
+  opts?: { maxRetries?: number; delaysMs?: readonly number[]; readLibrary?: (url: string) => string | undefined },
 ): typeof fetch {
   const maxRetries = Math.max(0, Math.trunc(opts?.maxRetries ?? 2));
   const delays = opts?.delaysMs ?? [400, 1000];
@@ -114,6 +114,13 @@ export function createResilientPublicReadFetch(
     }
 
     const rawUrl = input instanceof URL ? input.href : (requestObj ? requestObj.url : String(input));
+    const library = opts?.readLibrary?.(rawUrl);
+    if (library !== undefined && !init?.integrity && !requestObj?.integrity) {
+      (init?.signal ?? requestObj?.signal)?.throwIfAborted();
+      return new Response(method === 'GET' ? library : null, {
+        headers: { 'Content-Type': 'text/javascript; charset=utf-8' },
+      });
+    }
     let parsedUrl: URL | null = null;
     try {
       parsedUrl = input instanceof URL ? input : new URL(rawUrl);
@@ -201,6 +208,32 @@ function matchUserMediaRoute(pathname: string): { kind: 'files' | 'images'; rawT
     }
   }
   return null;
+}
+
+function validImageFolder(name: string) {
+  return !!name && name.length <= 140 && !/[<>:"/\\|?*\x00-\x1f]|[. ]$/.test(name);
+}
+
+function parseMediaName(tail: string, images: boolean) {
+  const parts = tail.split('/');
+  try {
+    const filename = decodeURIComponent(parts.pop()!).trim();
+    if (!filename || filename === '.' || filename === '..' || /[/\\\x00-\x1f]/.test(filename)) return;
+    if (!parts.length) return { filename };
+    if (!images || parts.length !== 1) return;
+    const folder = decodeURIComponent(parts[0]);
+    if (validImageFolder(folder)) return { filename, folder };
+  } catch { /* malformed percent encoding */ }
+}
+
+export function isUserImageRequest(raw: string, baseUrl: string) {
+  const pathname = extractRawSameOriginPath(raw, baseUrl);
+  const media = pathname && matchUserMediaRoute(pathname);
+  if (!media) return false;
+  if (media.kind === 'images') return true;
+  // 缩略图也可通过 files 上传。避免为非图片附件发起读盘请求。
+  const file = parseMediaName(media.rawTail, false);
+  return !!file && /\.(?:png|jpe?g|webp|gif|svg)$/i.test(file.filename);
 }
 
 function extractRawSameOriginPath(raw: string, baseUrl: string): string | null {
@@ -309,7 +342,7 @@ function extractManagedExtensionStaticCandidatePath(raw: string, baseUrl: string
   return null;
 }
 
-function matchManagedExtensionStaticRoute(
+export function matchManagedExtensionStaticRoute(
   raw: string,
   baseUrl: string,
 ): ManagedExtensionStaticRouteMatch | null {
@@ -506,6 +539,10 @@ export function createStApiFetch(
       return Response.json({ error: '非法文件路径' }, { status: 400 });
     }
     const pathname = extractPathname(raw, baseUrl);
+    // 本地兼容路由没有 ST 服务端会话。只为同源的旧客户端提供请求头占位值。
+    if (pathname === '/csrf-token' && (init?.method ?? request?.method ?? 'GET').toUpperCase() === 'GET') {
+      return Response.json({ token: 'tavern-local' });
+    }
     const mediaRoute = pathname ? matchUserMediaRoute(pathname) : null;
     if (!pathname || (!pathname.startsWith('/api/') && pathname !== '/version' && !mediaRoute)) {
       return original(input, init);
@@ -523,6 +560,11 @@ export function createStApiFetch(
     const signal = init?.signal ?? request?.signal;
     signal?.throwIfAborted();
 
+    // 本地没有 ST 的向量索引服务。返回明确的 HTTP 状态，让扩展能选择本地索引，
+    // 同时避免把聊天片段误发到承载页面的服务器。
+    if (method === 'POST' && /^\/api\/vector\/(?:list|insert|delete|query|query-multi|purge|purge-all)$/.test(pathname)) {
+      return Response.json({ error: '未提供酒馆向量索引服务' }, { status: 501 });
+    }
     if (pathname === '/version' && (method === 'GET' || method === 'POST')) {
       return Response.json({
         pkgVersion: ST_COMPAT_VERSION,
@@ -628,6 +670,13 @@ export function createStApiFetch(
     }
 
     // 4. Local user files / images list, read, upload & delete
+    if (pathname === '/api/images/folders' && method === 'POST') {
+      const app = deps.getApp();
+      if (!app) return Response.json({ error: '侧栏未连接' }, { status: 503 });
+      const res = await callAppTool(app, 'story_app_st_media', { action: 'folders', kind: 'images' });
+      const sc = res?.structuredContent as { folders?: string[] } | undefined;
+      return Array.isArray(sc?.folders) ? Response.json(sc.folders) : Response.json({ error: '读取图片目录失败' }, { status: 500 });
+    }
     if (
       (pathname === '/api/files' ||
         pathname === '/api/files/list' ||
@@ -638,8 +687,12 @@ export function createStApiFetch(
       const app = deps.getApp();
       if (!app) return Response.json({ error: '侧栏未连接' }, { status: 503 });
       const kind = pathname.startsWith('/api/images') ? 'images' : 'files';
+      const body = pathname === '/api/images/list' && method === 'POST' ? await readJsonBody(input, init) : {};
+      const folder = typeof body.folder === 'string' ? body.folder : undefined;
+      if (folder && !validImageFolder(folder)) return Response.json({ error: '无效的图片目录' }, { status: 400 });
       const res = await callAppTool(app, 'story_app_st_media', {
         action: 'list',
+        ...(folder ? { folder } : {}),
         kind,
       });
       const sc = (res?.structuredContent ?? {}) as {
@@ -648,6 +701,14 @@ export function createStApiFetch(
       };
       if (res?.isError || sc.ok === false) {
         return Response.json({ error: '读取文件列表失败' }, { status: 500 });
+      }
+      // 酒馆的图库按角色目录请求文件名。旧版不带目录的调用仍返回完整文件信息。
+      if (folder) {
+        const files = (sc.files ?? []).filter(f => /\.(png|jpe?g|webp|gif|svg)$/i.test(f.name));
+        files.sort((a, b) => body.sortField === 'name'
+          ? a.name.localeCompare(b.name) : a.updatedAt.localeCompare(b.updatedAt));
+        if (body.sortOrder === 'desc') files.reverse();
+        return Response.json(files.map(f => f.name));
       }
       return Response.json(
         (sc.files ?? []).map((f) => ({
@@ -661,26 +722,12 @@ export function createStApiFetch(
     if (mediaRoute && (method === 'GET' || method === 'HEAD')) {
       const app = deps.getApp();
       if (!app) return Response.json({ error: '侧栏未连接' }, { status: 503 });
-      let filename = '';
-      try {
-        filename = decodeURIComponent(mediaRoute.rawTail).trim();
-      } catch {
-        return Response.json({ error: '无效的文件名编码' }, { status: 400 });
-      }
-      if (
-        !filename ||
-        filename === '.' ||
-        filename === '..' ||
-        filename.includes('/') ||
-        filename.includes('\\') ||
-        /[\x00-\x1f]/.test(filename)
-      ) {
-        return Response.json({ error: '非法文件名' }, { status: 400 });
-      }
+      const file = parseMediaName(mediaRoute.rawTail, mediaRoute.kind === 'images');
+      if (!file) return Response.json({ error: '非法文件名' }, { status: 400 });
       const res = await callAppTool(app, 'story_app_st_media', {
         action: 'read',
         kind: mediaRoute.kind,
-        filename,
+        ...file,
       });
       const sc = (res?.structuredContent ?? {}) as {
         ok?: boolean;
@@ -721,6 +768,11 @@ export function createStApiFetch(
         }
         dataBase64 = await blobToBase64(body.file);
       }
+      const folder = kind === 'images' && typeof body.ch_name === 'string' ? body.ch_name : undefined;
+      if (folder && !validImageFolder(folder)) return Response.json({ error: '无效的图片目录' }, { status: 400 });
+      if (kind === 'images' && filename && typeof body.format === 'string' && /^\.?(png|jpe?g|webp|gif)$/i.test(body.format)) {
+        filename = filename.replace(/\.[^./\\]+$/, '') + '.' + body.format.replace(/^\./, '');
+      }
       if (!filename) {
         const format = typeof body.format === 'string' ? body.format.replace(/^\./, '') : (kind === 'images' ? 'png' : 'bin');
         filename = `upload-${Date.now()}.${format}`;
@@ -728,6 +780,7 @@ export function createStApiFetch(
       const res = await callAppTool(app, 'story_app_st_media', {
         action: 'upload',
         kind,
+        ...(folder ? { folder } : {}),
         filename,
         dataBase64,
       });
@@ -744,10 +797,13 @@ export function createStApiFetch(
       const body = await readJsonBody(input, init);
       const rawPath = String(body.path ?? body.filename ?? body.name ?? '').trim();
       if (!rawPath) return Response.json({ ok: true, deleted: false });
+      const imagePath = kind === 'images' && /^\/?user\/(?:media\/)?images\/(.*)$/.exec(rawPath);
+      const file = imagePath ? parseMediaName(imagePath[1], true) : { filename: rawPath };
+      if (!file) return Response.json({ error: '非法图片路径' }, { status: 400 });
       const res = await callAppTool(app, 'story_app_st_media', {
         action: 'delete',
         kind,
-        filename: rawPath,
+        ...file,
       });
       const sc = (res?.structuredContent ?? {}) as { ok?: boolean; deleted?: boolean };
       return Response.json({ ok: Boolean(sc.ok), deleted: Boolean(sc.deleted) });

@@ -39,8 +39,12 @@ export function TurnList({ view, turns }: { view: FloorView; turns: TurnListProp
     const editingPlayer = playerEdit?.turnId === t.turnId;
     const later = arr.length - idx - 1;
     const depth = later;
+    const assistantId = view.extensionRows?.get('assistant:' + t.turnId);
+    const userId = view.extensionRows?.get('user:' + t.turnId);
     const userDisplayName = t.userName || data.config.legacyUserName || data.config.userName || 'User';
-    const userText = t.userMessage ?? '';
+    const userBlock = userId != null ? view.blocks?.get(userId) : undefined;
+    const replyBlock = assistantId != null ? view.blocks?.get(assistantId) : undefined;
+    const userText = userBlock?.text ?? t.userMessage ?? '';
     const userRegexHit =
       includeUserFull &&
       renderer.enableRegex &&
@@ -88,12 +92,13 @@ export function TurnList({ view, turns }: { view: FloorView; turns: TurnListProp
             </div>
           </div>
         ) : (
-          <div className={canMessage ? 'user-bubble editable-player-message' : 'user-bubble'}>
+          <div className={(canMessage ? 'user-bubble editable-player-message' : 'user-bubble') + (userId != null ? ' mes' : '')}
+            {...(userId != null && { mesid: String(userId), is_user: 'true', is_system: 'false', ch_name: userDisplayName })}>
             {canMessage && (
               <button className="pencil-btn" title="编辑我的发言" aria-label="编辑我的发言"
                 disabled={controls.blockPlayerEdit}
                 onClick={() => setPlayerEdit({
-                  turnId: t.turnId, original: userText, text: userText,
+                  turnId: t.turnId, original: t.userMessage ?? '', text: t.userMessage ?? '',
                   lastTurnId: data.storyTurns.at(-1)?.turnId ?? t.turnId, confirm: false,
                 })}>
                 <EditIcon />
@@ -103,6 +108,8 @@ export function TurnList({ view, turns }: { view: FloorView; turns: TurnListProp
             {userRegexHit ? (
               <FloorRenderer
                 {...renderer}
+                key={userBlock?.revision}
+                extensionMessage={userId != null}
                 narrative={userText}
                 placement={1}
                 messageId={t.index}
@@ -116,11 +123,12 @@ export function TurnList({ view, turns }: { view: FloorView; turns: TurnListProp
                 onSetInput={(txt) => onFill(txt, 'user')}
               />
             ) : (
-              t.userMessage
+              userId == null ? t.userMessage : <span className="mes_block"><span key={userBlock?.revision} className="mes_text">{userText}</span></span>
             )}
           </div>
         ))}
-        {!t.userOnly && <div className="story-paper">
+        {!t.userOnly && <div className={assistantId != null ? 'story-paper mes' : 'story-paper'}
+          {...(assistantId != null && { mesid: String(assistantId), is_user: 'false', is_system: 'false', ch_name: activeCard?.name })}>
           <div className="row">
             <span className="muted">
               #{t.index} · {activeCard?.name ?? '角色'}
@@ -205,10 +213,12 @@ export function TurnList({ view, turns }: { view: FloorView; turns: TurnListProp
           ) : (
             <StoryFloor
               {...renderer}
+              key={replyBlock?.revision}
+              extensionMessage={assistantId != null}
               turnId={t.turnId}
               loadSnapshot={loadFloorSnapshot}
-              narrative={t.narrative}
-              displayNarrative={t.displayNarrative}
+              narrative={replyBlock?.text ?? t.narrative}
+              displayNarrative={replyBlock ? undefined : t.displayNarrative}
               messageId={t.index}
               depth={depth}
               proseBeautifierScripts={view.proseBeautifierScripts}

@@ -209,6 +209,14 @@ export function registerSlotActions(deps: Dependencies) {
           delete sessionForCleanup.scopedVariables.chatByStoryKey[storyKey];
           cleaned = true;
         }
+        if (sessionForCleanup.scopedVariables.messageFieldsByStoryKey?.[storyKey]) {
+          delete sessionForCleanup.scopedVariables.messageFieldsByStoryKey[storyKey];
+          cleaned = true;
+        }
+        if (sessionForCleanup.scopedVariables.metadataByStoryKey?.[storyKey]) {
+          delete sessionForCleanup.scopedVariables.metadataByStoryKey[storyKey];
+          cleaned = true;
+        }
         if (sessionForCleanup.scopedVariables.scriptByStoryKey && storyKey in sessionForCleanup.scopedVariables.scriptByStoryKey) {
           delete sessionForCleanup.scopedVariables.scriptByStoryKey[storyKey];
           cleaned = true;

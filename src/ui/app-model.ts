@@ -114,6 +114,8 @@ export interface BootstrapData {
   pendingSwipe?: string;
   swipe?: { changed: boolean; prompt?: string; index?: number; count?: number };
   earlierFloorCount?: number;
+  messageFields?: Record<string, Record<string, unknown>>;
+  chatMetadata?: Record<string, unknown>;
   chatVariables?: Record<string, unknown>;
   statBeforePreview?: Record<string, unknown>;
   panelPreview?: true;

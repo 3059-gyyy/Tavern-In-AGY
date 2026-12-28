@@ -633,6 +633,28 @@ describe('sandbox-shim inline script escape safety', () => {
     const afterUpdate = await TH.getWorldbook('AliceBook');
     expect(afterUpdate[0].content).toBe('Updated origin');
 
+    const legacy = await TH.createLorebookEntries('AliceBook', [
+      { comment: 'Town', content: 'Map', type: 'constant', position: 'before_character_definition' },
+      { comment: 'River', content: 'Water' },
+    ]);
+    expect(legacy.new_uids).toEqual([expect.any(Number), expect.any(Number)]);
+    expect(legacy.new_uids[0]).not.toBe(legacy.new_uids[1]);
+    await TH.setLorebookEntries('AliceBook', [
+      { uid: String(legacy.new_uids[0]), content: 'Revised' },
+      { uid: 'missing', content: 'Ignore' },
+    ]);
+    const patched = await TH.getWorldbook('AliceBook');
+    expect(patched).toHaveLength(4);
+    expect(patched[0].content).toBe('Updated origin');
+    expect(patched[2]).toMatchObject({ name: 'Town', content: 'Revised', constant: true, position: 'before_char' });
+    expect(patched[3].content).toBe('Water');
+    await TH.setLorebookEntries('AliceBook', []);
+    expect(await TH.getWorldbook('AliceBook')).toEqual(patched);
+    const deleted = await TH.deleteLorebookEntries('AliceBook', [legacy.new_uids[0]]);
+    expect(deleted.entries).toHaveLength(3);
+    await TH.replaceWorldbook('AliceBook', afterUpdate);
+    expect(await TH.getWorldbook('AliceBook')).toHaveLength(2);
+
     const delWb = await TH.deleteWorldbookEntries('AliceBook', (e: Record<string, unknown>) => e.name === 'Sword');
     expect(delWb.deleted_entries).toHaveLength(1);
     expect(delWb.worldbook).toHaveLength(1);

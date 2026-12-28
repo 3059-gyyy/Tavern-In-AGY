@@ -790,38 +790,28 @@ export function scanModuleImportExportStatements(
     }
   }
 
-  // 4. Dynamic `import('spec')` (allows inline comments & optional trailing comma)
+  // 与静态导入共用字符串解码。保留原始位置，避免将转义后的路径当作源码下标。
   let m: RegExpExecArray | null;
-  const dynamicImportRe = /\bimport\s*\(\s*(['"])([^'"\r\n]+)\1\s*,?\s*\)/g;
-  while ((m = dynamicImportRe.exec(masked))) {
-    const fullEnd = m.index + m[0].length;
-    if (overlapsOccupied(m.index, fullEnd)) continue;
-    if (isOffsetInSpans(m.index, spans)) continue;
-    // Ignore `obj.import('...')`, `obj?.import('...')`, `$import('...')`, `foo$import('...')`, `中文import('...')`
-    if (isPrecededByDotOrIdentPart(masked, m.index)) continue;
-    const quote = m[1];
-    const spec = m[2];
-    const quotedSpec = `${quote}${spec}${quote}`;
-    const relSpecIdx = m[0].lastIndexOf(quotedSpec);
-    if (relSpecIdx < 0) continue;
-    statements.push({
-      kind: 'dynamic-import',
-      start: m.index,
-      end: fullEnd,
-      specStart: m.index + relSpecIdx,
-      specEnd: m.index + relSpecIdx + quotedSpec.length,
-      spec,
-    });
-    occupied.push([m.index, fullEnd]);
-  }
-
-  // 5. Dynamic computed `import(<expr>)` (e.g. `await import(`./locales/${lang}.js`)`), excluding `{ import(x) {} }` method definitions
   const dynamicImportExprRe = /\bimport\s*\(/g;
   while ((m = dynamicImportExprRe.exec(masked))) {
     const kwEnd = m.index + 'import'.length;
     if (overlapsOccupied(m.index, m.index + m[0].length)) continue;
     if (isOffsetInSpans(m.index, spans)) continue;
     if (isPrecededByDotOrIdentPart(masked, m.index)) continue;
+
+    const literal = readStringLiteralAt(src, spans, skipWs(masked, dynamicImportExprRe.lastIndex));
+    if (literal) {
+      let pos = skipWs(masked, literal.end);
+      if (masked[pos] === ',') pos = skipWs(masked, pos + 1);
+      if (masked[pos] === ')') {
+        statements.push({
+          kind: 'dynamic-import', start: m.index, end: pos + 1,
+          specStart: literal.start, specEnd: literal.end, spec: literal.value,
+        });
+        occupied.push([m.index, pos + 1]);
+        continue;
+      }
+    }
 
     // Scan to matching `)` to confirm it is NOT an object/class method definition `import(arg) { ... }`
     const openParenIdx = m.index + m[0].length - 1;

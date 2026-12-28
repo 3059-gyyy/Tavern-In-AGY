@@ -1,12 +1,11 @@
+import { createUmdImporter } from './extension-umd';
 import { getCapturedBlobForUrl } from '../export-bridge';
 import { base64ToUint8Array, encodeUtf8ToBase64 } from './binary';
-import { classifyManagedExtSpecifier, createExtensionSources } from './extension-sources';
+import { createExtensionSources } from './extension-sources';
 import { collectDeclaredExportBindings } from './extension-parser';
+import { formatModuleExportNameForClause } from './extension-lexer';
 import {
-  isOffsetInSpans, isPrecededByDotOrIdentPart, isFollowedByIdentPart, formatModuleExportNameForClause,
-} from './extension-lexer';
-import {
-  collectSourceMapStripEdits, convertCyclicImportClause, convertImportClauseToTargetExpr,
+  collectImportMetaEdits, collectSourceMapStripEdits, convertCyclicImportClause, convertImportClauseToTargetExpr,
   replaceRanges, ST_MODULE_STUB_PREAMBLE, ST_KNOWN_EXPORT_NAMES, parseNamedClauseItemsFromText,
 } from './extension-rewrite';
 import {
@@ -14,6 +13,11 @@ import {
 } from './extension-inline';
 
 export type ManagedExtensionUrlMode = 'inline-script' | 'blob' | 'data';
+
+interface GraphOptions {
+  urlMode?: ManagedExtensionUrlMode;
+  libraries?: ReadonlyMap<string, string>;
+}
 
 interface GlobalExtGraphRegistryEntry {
   urlMode: ManagedExtensionUrlMode;
@@ -26,6 +30,7 @@ interface GlobalExtGraphRegistryEntry {
   resolvedModules: Set<string>;
   blobUrls: string[];
   import: (relPath: string, callerRel?: string) => Promise<Record<string, unknown>>;
+  importUmd: ReturnType<typeof createUmdImporter>;
   dynamicImport: (
     fromRel: string,
     rawSpec: unknown,
@@ -123,13 +128,13 @@ function buildManagedExtensionModuleGraphInternal(
   ext: { id: string; jsFile: string },
   modules: Record<string, string>,
   rawOrigin?: string,
-  opts?: { urlMode?: ManagedExtensionUrlMode },
+  opts?: GraphOptions,
 ): InternalLinkedGraphBundle {
   const origin =
     rawOrigin && rawOrigin !== 'null' && /^https?:\/\//i.test(rawOrigin)
       ? rawOrigin
       : 'https://tavern.local';
-  const sources = createExtensionSources(ext, modules);
+  const sources = createExtensionSources(ext, modules, origin);
   const { normalizedModules, entryRel, getParsed, discoverStaticSubgraph } = sources;
 
   const isNodeWithoutDom =
@@ -191,19 +196,7 @@ function buildManagedExtensionModuleGraphInternal(
         });
       }
 
-      // Rewrite `import.meta.url` outside comments/strings/regexes/dot-access/identifiers
-      const metaRe = /\bimport\.meta\.url\b/g;
-      let mm: RegExpExecArray | null;
-      while ((mm = metaRe.exec(analysis.commentAndTemplateMasked))) {
-        if (isOffsetInSpans(mm.index, analysis.nonCodeSpans)) continue;
-        if (isPrecededByDotOrIdentPart(analysis.commentAndTemplateMasked, mm.index)) continue;
-        if (isFollowedByIdentPart(analysis.commentAndTemplateMasked, mm.index + mm[0].length)) continue;
-        edits.push({
-          start: mm.index,
-          end: mm.index + mm[0].length,
-          replacement: '__TAVERN_EXT_META_URL__',
-        });
-      }
+      edits.push(...collectImportMetaEdits(analysis));
 
       for (const stmt of statements) {
         if (stmt.kind === 'dynamic-import-expr') {
@@ -218,12 +211,7 @@ function buildManagedExtensionModuleGraphInternal(
           continue;
         }
 
-        const classified = classifyManagedExtSpecifier(
-          ext.id,
-          modRel,
-          stmt.spec,
-          normalizedModules,
-        );
+        const classified = sources.classify(modRel, stmt.spec);
         if (classified.kind === 'external') continue;
 
         if (classified.kind === 'st-host') {
@@ -793,6 +781,11 @@ function buildManagedExtensionModuleGraphInternal(
     resolvedModules,
     blobUrls,
     import: urlMode === 'inline-script' ? loadInternalInline : loadInternalUrlMode,
+    importUmd: createUmdImporter(normalizedModules, (path, factory) => {
+      if (g.__TAVERN_EXT_GRAPHS__?.[graphId] !== graphEntry) throw new Error('扩展已卸载');
+      const url = new URL('/scripts/extensions/third-party/' + ext.id + '/' + path, origin).href;
+      return executeInlineSyntheticSource('umd:' + path, '__umd__/' + path, factory, url);
+    }, opts?.libraries),
     dynamicImport: async (fromRel: string, rawSpec: unknown, stStub?: unknown) => {
       const specStr = String(rawSpec ?? '').trim();
       if (!specStr) {
@@ -821,7 +814,7 @@ function buildManagedExtensionModuleGraphInternal(
         }
       }
 
-      const classified = classifyManagedExtSpecifier(ext.id, fromRel, specStr, normalizedModules);
+      const classified = sources.classify(fromRel, specStr);
       if (classified.kind === 'st-host') {
         return stStub ?? {};
       }
@@ -943,7 +936,7 @@ export function linkManagedExtensionModuleGraph(
   ext: { id: string; jsFile: string },
   modules: Record<string, string>,
   rawOrigin?: string,
-  opts?: { urlMode?: ManagedExtensionUrlMode },
+  opts?: GraphOptions,
 ): LinkedManagedExtensionGraph {
   return buildManagedExtensionModuleGraphInternal(ext, modules, rawOrigin, opts).linked;
 }
@@ -961,7 +954,7 @@ export async function executeManagedExtensionModuleGraph(
   ext: { id: string; jsFile: string },
   modules: Record<string, string>,
   rawOrigin?: string,
-  opts?: { urlMode?: ManagedExtensionUrlMode },
+  opts?: GraphOptions,
 ): Promise<ExecutedManagedExtensionGraph> {
   const { linked, graphEntry } = buildManagedExtensionModuleGraphInternal(
     ext,

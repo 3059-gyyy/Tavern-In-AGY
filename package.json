@@ -32,6 +32,7 @@
     "zod4": "npm:zod@^4.6.7"
   },
   "devDependencies": {
+    "@fortawesome/fontawesome-free": "6.7.2",
     "@modelcontextprotocol/ext-apps": "^1.0.0",
     "@types/ejs": "^3.1.5",
     "@types/js-yaml": "^4.0.9",
@@ -40,7 +41,11 @@
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",
     "@vitejs/plugin-react": "^4.4.1",
+    "acorn": "8.15.0",
+    "acorn-walk": "8.3.4",
     "jquery": "3.7.1",
+    "localforage": "1.10.0",
+    "marked": "11.1.1",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "strip-literal": "^3.1.0",

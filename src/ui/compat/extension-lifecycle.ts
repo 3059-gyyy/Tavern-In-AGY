@@ -1,4 +1,5 @@
 import { ST_COMPAT_VERSION, type ManagedExtensionInfo } from '../../core/types';
+import { ExtensionResources } from './extension-resources';
 import { stableStringify } from '../stable-json';
 import { executeManagedExtensionModuleGraph, type ExecutedManagedExtensionGraph } from './extension-graph';
 import { captureGenerationInterceptor, runGenerationInterceptors, type GenerationInterceptor } from './extension-interceptors';
@@ -102,6 +103,7 @@ interface RunningExtension {
 // 一个侧栏只允许一个插件进入执行和副作用捕获阶段。清单在读包期间变化时，
 // 旧批次不能继续运行已停用的代码，也不要重跑仍然启用的旧式顶层脚本。
 export class ManagedExtensionRuntime {
+  readonly resources = new ExtensionResources();
   private active = new Map<string, RunningExtension>();
   private failed = new Map<string, { revision: string; message: string }>();
   private needsReload = new Set<string>();
@@ -233,11 +235,13 @@ export class ManagedExtensionRuntime {
   private async activate(ext: Extension, bundle: ExtensionBundle, host: ExtensionHost): Promise<RunningExtension> {
     const capture = host.beginExtensionCapture(ext.id);
     const interceptor = captureGenerationInterceptor(ext);
+    const { dispose: releaseResources, libraries } = this.resources.register(ext.id, bundle.modules);
     let style: HTMLStyleElement | undefined;
     let graph: ExecutedManagedExtensionGraph | undefined;
     let success = false;
     const dispose = () => {
       try { capture.dispose(); } finally {
+        releaseResources();
         interceptor?.dispose();
         style?.remove();
         graph?.dispose();
@@ -247,11 +251,11 @@ export class ManagedExtensionRuntime {
       if (bundle.css) {
         style = document.createElement('style');
         style.dataset.tavernManagedExt = ext.id;
-        style.textContent = bundle.css;
+        style.textContent = await timed('扩展样式加载', this.resources.stylesheet(ext.id, ext.cssFile ?? '', bundle.css), 15000);
         document.head.appendChild(style);
       }
       const execution = executeManagedExtensionModuleGraph(
-        { id: ext.id, jsFile: bundle.entryJsFile || ext.jsFile }, bundle.modules, host.origin);
+        { id: ext.id, jsFile: bundle.entryJsFile || ext.jsFile }, bundle.modules, host.origin, { libraries });
       try {
         graph = await timed('扩展入口加载', execution, 15000);
       } catch (error) {

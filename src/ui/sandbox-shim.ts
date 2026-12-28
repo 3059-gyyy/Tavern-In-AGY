@@ -7,6 +7,7 @@ import { IFRAME_EVENT_TYPES, ST_EVENT_TYPES } from './st-context';
 import { createChatApiFetch } from './sandbox-api-proxy';
 import { buildSandboxExportBridgeScript } from './export-bridge';
 import { sandboxJQueryScript } from './compat/panel-bridge';
+import { legacyLorebookScript } from './compat/legacy-lorebook';
 import type { SandboxShimOptions } from './compat/sandbox-protocol';
 import { buildInlineHelperTags, safeJsonForInlineScript, type InlineHelperScript } from './compat/helper-scripts';
 
@@ -547,7 +548,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         }
         const val = Reflect.get(target, prop, target);
         if (typeof val === 'function') {
-          if (!canOverrideProxyGet(target, prop)) return val;
+          // 助手会用严格相等判断自己的拦截器是否安装成功。再包一层会让它重复安装，
+          // 其它扩展接管 fetch 后，旧拦截器仍会处理同一请求。
+          if (recordedParentWrites.get(prop)?.assignedFunction === val || !canOverrideProxyGet(target, prop)) return val;
           let wrapped = parentWinFnCache.get(val);
           if (!wrapped) {
             const isJq = prop === '$' || prop === 'jQuery';
@@ -595,7 +598,10 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
             recordedParentWrites.set(prop, { exists, originalValue });
           }
         }
-        return Reflect.set(target, prop, value, target);
+        const written = Reflect.set(target, prop, value, target);
+        const record = recordedParentWrites.get(prop);
+        if (written && record) record.assignedFunction = typeof value === 'function' ? value : undefined;
+        return written;
       },
       deleteProperty(target, prop) {
         if (shouldTrackParentWrite(prop) && !window.__tavernPagehideDispatched && !recordedParentWrites.has(prop)) {
@@ -2526,6 +2532,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       strategy: Object.assign({ type: constant ? 'constant' : 'selective', keys: keys, keys_secondary: { logic: 'and_any', keys: secondaryKeys } }, obj.strategy || {}),
     });
   }
+  ${legacyLorebookScript}
   function getWorldbookNames(){
     return WORLDBOOK_NAMES.slice();
   }
@@ -2860,24 +2867,15 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     }
     return count > 0;
   }
-  async function saveChat(){
-    const hostSave = parentContext()?.saveChat;
-    if (typeof hostSave === 'function') {
-      await hostSave();
-      return true;
-    }
-    await requestHelperControl('saveChat', {}).catch(() => {});
-    return true;
+  async function saveThroughHost(conditional){
+    const ctx = parentContext();
+    const hostSave = (conditional && ctx?.saveChatConditional) || ctx?.saveChat;
+    if (typeof hostSave === 'function') return (await hostSave()) !== false;
+    const receipt = await requestHelperControl('saveChat', {});
+    return receipt.saved === true;
   }
-  async function saveChatConditional(){
-    const hostSave = parentContext()?.saveChatConditional || parentContext()?.saveChat;
-    if (typeof hostSave === 'function') {
-      await hostSave();
-      return true;
-    }
-    await requestHelperControl('saveChat', {}).catch(() => {});
-    return true;
-  }
+  function saveChat(){ return saveThroughHost(false); }
+  function saveChatConditional(){ return saveThroughHost(true); }
   async function deleteLastMessage(){
     const lastId = getLastMessageId();
     if (typeof lastId === 'number' && lastId > 0) {
@@ -3317,9 +3315,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     deletePreset,
     renamePreset,
     getLorebookEntries: getWorldbook,
-    setLorebookEntries: replaceWorldbook,
-    createLorebookEntries: createWorldbookEntries,
-    deleteLorebookEntries: deleteWorldbookEntries,
+    setLorebookEntries,
+    createLorebookEntries,
+    deleteLorebookEntries,
     registerVariableSchema: registerVariableSchemaUiOnly,
     registerMvuSchema: registerVariableSchemaUiOnly,
     getScriptId,
@@ -4637,9 +4635,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   window.deletePreset = deletePreset;
   window.renamePreset = renamePreset;
   window.getLorebookEntries = getWorldbook;
-  window.setLorebookEntries = replaceWorldbook;
-  window.createLorebookEntries = createWorldbookEntries;
-  window.deleteLorebookEntries = deleteWorldbookEntries;
+  window.setLorebookEntries = setLorebookEntries;
+  window.createLorebookEntries = createLorebookEntries;
+  window.deleteLorebookEntries = deleteLorebookEntries;
   window.getScriptId = getScriptId;
   window.getScriptName = getScriptName;
   Object.assign(window, { getScriptInfo, replaceScriptInfo, getButtonEvent, getScriptButtons, replaceScriptButtons, appendInexistentScriptButtons, updateScriptButtonsWith, getRequestHeaders });

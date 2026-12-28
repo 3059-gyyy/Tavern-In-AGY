@@ -25,6 +25,7 @@ interface ManagedExtensionOptions {
   latestDataForProxyRef: RefObject<BootstrapData | null>;
   setStatusMsg: (message: string) => void;
   hostMountEnabled: boolean;
+  waitingForHelper: boolean;
   settingsState: 'loading' | 'ready' | 'failed';
   eventSource: ReturnType<typeof createContextEventSource>;
   stageUploadText: StageUpload;
@@ -33,9 +34,17 @@ interface ManagedExtensionOptions {
 
 export function useManagedExtensions(
   session: ReturnType<typeof useExtensionSession>,
-  { appRef, data, setData, latestDataForProxyRef, setStatusMsg, hostMountEnabled, settingsState, eventSource, stageUploadText, beginExtensionCapture }: ManagedExtensionOptions,
+  { appRef, data, setData, latestDataForProxyRef, setStatusMsg, hostMountEnabled, waitingForHelper, settingsState, eventSource, stageUploadText, beginExtensionCapture }: ManagedExtensionOptions,
 ) {
   const { runtime, hostMountEnabledRef } = session;
+  // 只在启动时等助手。部分卡片前端加载失败时仍允许不依赖助手的扩展启动。
+  const [helperTimeout, setHelperTimeout] = useState(false);
+  useEffect(() => {
+    if (!waitingForHelper) { setHelperTimeout(false); return; }
+    const timer = window.setTimeout(() => setHelperTimeout(true), 4000);
+    return () => window.clearTimeout(timer);
+  }, [waitingForHelper]);
+  const helperPending = waitingForHelper && !helperTimeout;
   const activation = useRef<{ ready: Promise<void>; finish: () => void } | null>(null);
   const [loadedManagedExtIds, setLoadedManagedExtIds] = useState<string[]>([]);
   const [managedExtStatuses, setManagedExtStatuses] = useState<Record<string, ManagedExtensionStatus>>({});
@@ -61,7 +70,7 @@ export function useManagedExtensions(
       const ready = new Promise<void>(resolve => { finish = resolve; });
       activation.current = { ready, finish };
     }
-    if (hostMountEnabled && settingsState === 'loading') return;
+    if (hostMountEnabled && (settingsState === 'loading' || (hasEnabled && helperPending && settingsState === 'ready'))) return;
     if (hasEnabled && settingsState === 'failed') setStatusMsg('扩展设置读取失败，已暂停加载托管扩展。请刷新侧栏重试。');
     const enabled = hostMountEnabled && settingsState === 'ready' && !!app;
     if (enabled) ensureHostDomCompatShims();
@@ -94,7 +103,7 @@ export function useManagedExtensions(
         activation.current = null;
       });
     return () => { current = false; };
-  }, [hostMountEnabled, settingsState, manifestSignature, runtime, eventSource, beginExtensionCapture, setStatusMsg]);
+  }, [hostMountEnabled, helperPending, settingsState, manifestSignature, runtime, eventSource, beginExtensionCapture, setStatusMsg]);
 
   async function importManagedExtensions(fileList: FileList) {
     const app = appRef.current;

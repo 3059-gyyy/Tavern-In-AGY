@@ -249,6 +249,8 @@ export interface ScopedVariablesSnapshot {
 }
 
 export interface ScopedVariablesBuckets {
+  messageFieldsByStoryKey?: Record<string, Record<string, Record<string, unknown>>>;
+  metadataByStoryKey?: Record<string, Record<string, unknown>>;
   chatByStoryKey?: Record<string, Record<string, unknown>>;
   scriptByStoryKey?: Record<string, Record<string, Record<string, unknown>>>;
   characterByCardId?: Record<string, Record<string, unknown>>;

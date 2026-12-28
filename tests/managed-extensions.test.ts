@@ -43,6 +43,30 @@ import {
   linkManagedExtensionModuleGraph,
 } from '../src/ui/st-api-proxy.js';
 import { routeAppToolCalls } from './helpers/mcp-client.js';
+import { classifyManagedExtSpecifier } from '../src/ui/compat/extension-sources.js';
+
+it('keeps host modules, sibling extensions and remote lookalikes separate', () => {
+  const resolve = (spec: string) => classifyManagedExtSpecifier('sample', 'index.js', spec, { 'lib.js': '' }).kind;
+  expect(resolve('../../../extensions.js')).toBe('st-host');
+  expect(resolve('https://tavern.local/scripts/extensions.js')).toBe('st-host');
+  expect(resolve('/scripts/extensions/third-party/sample/lib.js')).toBe('internal');
+  expect(resolve('https://example.org/scripts/extensions/third-party/sample/lib.js')).toBe('external');
+  expect(resolve('../other/lib.js')).toBe('external');
+  expect(resolve('/scripts/extensions/third-party/other/lib.js')).toBe('external');
+  expect(resolve('/script.json')).toBe('external');
+});
+
+it('resolves escaped module paths consistently for static and dynamic imports', async () => {
+  const entry = await executeManagedExtensionModuleGraph({ id: 'sample', jsFile: 'index.js' }, {
+    'index.js': 'import { value } from "./l\\u0069b.js"; export const read = async () => value + (await import("./l\\u0069b.js")).value;',
+    'lib.js': 'export const value = 3;',
+  });
+  try {
+    expect(await (entry.namespace.read as () => Promise<number>)()).toBe(6);
+  } finally {
+    entry.dispose();
+  }
+});
 
 const tempDirs: string[] = [];
 
@@ -1296,6 +1320,24 @@ describe('managed ST extensions: MCP readModules/readFile & createStApiFetch sta
       await client.close();
       await serverModule.server.close();
     }
+  });
+
+  it('selects a deployable manifest tree before inflating an oversize source archive', () => {
+    const files = [
+      { name: 'repo/manifest.json', content: '{"js":"./dist/main.js","css":"theme/style.css"}' },
+      { name: 'repo/dist/main.js', content: "import './chunk.js'" },
+      { name: 'repo/dist/chunk.js', content: 'export default 1' },
+      { name: 'repo/theme/style.css', content: 'body{}' },
+      { name: 'repo/assets/icon.svg', content: '<svg/>' },
+      { name: 'repo/tests/large.ts', content: 'x'.repeat(8192), deflate: true },
+    ];
+    const zip = buildTestZipBuffer(files);
+    expect(extractZipBufferSafe(zip)).toHaveLength(6);
+    const deployment = extractZipBufferSafe(zip, { maxFiles: 5, maxTotalBytes: 256 });
+    expect(deployment.map(f => f.relPath)).toEqual(files.slice(0, 5).map(f => f.name));
+    expect(() => extractZipBufferSafe(zip, { maxFiles: 4 })).toThrow(/数量/);
+    expect(() => extractZipBufferSafe(zip, { maxTotalBytes: 60 })).toThrow(/上限/);
+    expect(() => extractZipBufferSafe(buildTestZipBuffer(files.slice(1)), { maxFiles: 4 })).toThrow(/数量/);
   });
 
   it('rejects ZIP64 sentinel fields and out-of-bounds local header data offsets in extractZipBufferSafe', () => {

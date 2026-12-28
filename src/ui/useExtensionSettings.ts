@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import { createExtensionSettingsWriter } from './compat/extension-settings-writer';
+import { parseRegexImportJson } from '../core/regex-parser';
+import type { RegexScript } from '../core/types';
 import { callAppTool } from './app-rpc';
 import type { AppClient, BootstrapData } from './app-model';
 
@@ -44,6 +46,16 @@ export function useExtensionSettings(
       ejs_enabled: true,
     },
   });
+  const [displayRules, setDisplayRules] = useState<RegexScript[]>([]);
+  const syncDisplayRules = useCallback(() => {
+    const raw = extensionSettingsRef.current.regex;
+    if (!Array.isArray(raw)) return;
+    const rules = raw.flatMap(item => {
+      try { return parseRegexImportJson(item).filter(rule => rule.markdownOnly && !rule.disabled); }
+      catch { return []; }
+    });
+    setDisplayRules(previous => JSON.stringify(previous) === JSON.stringify(rules) ? previous : rules);
+  }, []);
   const extSettingsHydratedRef = useRef<boolean>(false);
   const [settingsState, setSettingsState] = useState<'loading' | 'ready' | 'failed'>('loading');
   const extSettingsReadyRef = useRef<boolean>(false);
@@ -54,24 +66,26 @@ export function useExtensionSettings(
     const app = appRef.current;
     if (!app || companionMode || !extSettingsReadyRef.current) throw new Error('扩展设置尚不可写');
     await writeSettings(app, patch);
-  }, [companionMode, writeSettings]);
+    syncDisplayRules();
+  }, [companionMode, writeSettings, syncDisplayRules]);
   const persistExtensionSettingsNow = useCallback(async () => {
     const app = appRef.current;
-    if (!app || companionMode) return;
+    if (!app || companionMode) return false;
     if (!extSettingsReadyRef.current) {
       extSettingsDirtyBeforeReadyRef.current = true;
-      return;
+      return false;
     }
-    // 助手的防抖调用没有等待回执，保留原先的容错行为。
-    await writeSettings(app).catch(() => {});
-  }, [companionMode, writeSettings]);
+    syncDisplayRules();
+    await writeSettings(app);
+    return true;
+  }, [companionMode, writeSettings, syncDisplayRules]);
   const saveSettingsDebounced = useCallback(() => {
     if (extSettingsSaveTimerRef.current !== null) {
       window.clearTimeout(extSettingsSaveTimerRef.current);
     }
     extSettingsSaveTimerRef.current = window.setTimeout(() => {
       extSettingsSaveTimerRef.current = null;
-      void persistExtensionSettingsNow();
+      void persistExtensionSettingsNow().catch(error => console.warn('扩展设置未保存', error));
     }, 450);
   }, [persistExtensionSettingsNow]);
   useEffect(() => {
@@ -111,6 +125,7 @@ export function useExtensionSettings(
             }
           }
         }
+        extensionSettingsRef.current.sd ??= { prompts: {}, character_prompts: {}, character_negative_prompts: {} };
         if (!Array.isArray(extensionSettingsRef.current.regex)) {
           extensionSettingsRef.current.regex = [];
         }
@@ -129,16 +144,17 @@ export function useExtensionSettings(
           };
         }
         extSettingsReadyRef.current = true;
+        syncDisplayRules();
         setSettingsState('ready');
         if (extSettingsDirtyBeforeReadyRef.current) {
           extSettingsDirtyBeforeReadyRef.current = false;
-          void persistExtensionSettingsNow();
+          void persistExtensionSettingsNow().catch(error => console.warn('扩展设置未保存', error));
         }
       } catch {
         extSettingsHydratedRef.current = false;
         setSettingsState('failed');
       }
     })();
-  }, [data, persistExtensionSettingsNow]);
-  return { extensionSettingsRef, settingsState, saveSettingsDebounced, persistExtensionSettingsNow, saveExtensionSettings };
+  }, [data, persistExtensionSettingsNow, syncDisplayRules]);
+  return { displayRules, extensionSettingsRef, settingsState, saveSettingsDebounced, persistExtensionSettingsNow, saveExtensionSettings };
 }

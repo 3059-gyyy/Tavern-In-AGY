@@ -234,7 +234,7 @@ export function useScopedVariables(
     if (target.cardId !== cardId || target.chatSlot !== chatSlot || scopedPendingRef.current.has('chat')) return null;
     return scopedVarsRef.current.chat ?? {};
   }, []);
-  const acceptChatVariables = useCallback((scope: StChatState, variables: Record<string, unknown>) => {
+  const acceptChatVariables = useCallback((scope: Pick<StChatState, 'cardId' | 'chatSlot' | 'variables'>, variables: Record<string, unknown>) => {
     // 宿主已写入。只同步尚未发生新编辑的当前档，不能再次走 1500ms 防抖覆盖其他窗口。
     const current = readChatVariables(scope.cardId, scope.chatSlot);
     if (!current || stableStringify(current) !== stableStringify(scope.variables)) return;

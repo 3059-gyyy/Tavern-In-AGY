@@ -8,11 +8,13 @@ import { flushSync } from 'react-dom';
 import { useScopedVariables } from './useScopedVariables';
 import { useWorldbookBridge } from './useWorldbookBridge';
 import { useExtensionSession, useManagedExtensions } from './useManagedExtensions';
+import { createExtensionMacros } from './compat/extension-macros';
 import { createExtensionPromptRegistry } from './compat/extension-prompts';
 import { finishExtensionGeneration, hasGenerationListeners, prepareExtensionGeneration, waitForPreparation } from './compat/extension-generation';
 import { beginExtensionCapture } from './compat/extension-effects';
 import { BUILTIN_EXTENSION_NAMES } from './compat/extension-lifecycle';
 import { useExtensionSettings } from './useExtensionSettings';
+import { useChatMetadata } from './useChatMetadata';
 import { useHostModulePatch } from './useHostModulePatch';
 import { useHelperControl } from './useHelperControl';
 import { useSettingsDrafts } from './settings/useSettingsDrafts';
@@ -71,6 +73,8 @@ import { createChatApiFetch, type SandboxApiProxy, type SandboxProxyResult } fro
 import { installWindowExportBridge, type SandboxExportHandler } from './export-bridge';
 import { normalizeWorldInfoSortOrder, type WorldInfoSortOrder } from './world-info';
 import { stableStringify } from './stable-json';
+import { useMessageBlocks } from './compat/useMessageBlocks';
+import { saveContextEdit, type EditScope } from './compat/context-chat-edit';
 import { callAppTool } from './app-rpc';
 import { UpdateAboutCard, UpdateBanner, UpdateProgressNotice } from './UpdatePanel';
 import {
@@ -302,6 +306,7 @@ export function AppView() {
   const runtimeRef = useRef<MvuZodRuntimeHandle>(null);
   const [runtimeRevision, setRuntimeRevision] = useState(0);
   const [runtimeReady, setRuntimeReady] = useState(false);
+  const [failedFrontendSig, setFailedFrontendSig] = useState<string>();
   const frontendRef = useRef<CardFrontendPayload | null>(null);
   const callToolRef = useRef<AppToolCall | null>(null);
   const collectAvailableWorldbookNames = useCallback((overrideData?: BootstrapData | null): string[] => {
@@ -375,12 +380,12 @@ export function AppView() {
     scope: string; time: string; status?: number; excerpt: string;
   } | null>(null);
   const eventSource = useMemo(createContextEventSource, []);
-  const extensionPrompts = useMemo(() => createExtensionPromptRegistry(text => {
+  const extensionMacros = useMemo(() => createExtensionMacros(() => {
     const current = latestDataForProxyRef.current;
     const name = current?.cards.find(card => card.id === current.config.activeCardId)?.name;
-    return text.replace(/\{\{(user|char)\}\}/gi, (_, key: string) =>
-      key.toLowerCase() === 'user' ? current?.config.userName || 'User' : name || 'Character');
-  }), []);
+    return { user: current?.config.userName || 'User', char: name || 'Character' };
+  }, hostUuidv4), []);
+  const extensionPrompts = useMemo(() => createExtensionPromptRegistry(extensionMacros.substituteParams), [extensionMacros]);
   const preparingRef = useRef<AbortController | null>(null);
   const [preparing, setPreparing] = useState(false);
   const waitingGeneration = useRef<{
@@ -1082,6 +1087,13 @@ export function AppView() {
       setHostCanMessage(Boolean(caps.message));
     }
     try {
+      // 扩展可能已改动消息附加字段，还在等自己的延迟保存。离开旧档前只刷附加数据，
+      // 不把预览或生成过程中临时修改的正文写入历史。
+      if (hasManagedExtensions && cardKey && (name === 'story_app_new_chat_slot' ||
+          (name === 'story_app_switch_chat_slot' && args.slotId !== slotKey) ||
+          (name === 'story_app_update_config' && 'activeCardId' in args && args.activeCardId !== cardKey))) {
+        await metadata.flushBeforeSwitch();
+      }
       const isPresetMutation =
         name === 'story_app_bootstrap' ||
         name.includes('preset') ||
@@ -1315,7 +1327,7 @@ export function AppView() {
           }
           const helper = helperRuntime?.generationBridge();
           if (helperRuntime && !helper) throw new Error('卡片助手尚未就绪，请稍后重试');
-          const rows = (pendingSwipeView.current ?? chatViewRef.current).rows;
+          const rows = (pendingSwipeView.current ?? chatViewRef.current.view).rows;
           return prepareExtensionGeneration({
             source: eventSource, helper, runtime, resolvePrompts: extensionPrompts.resolve,
             rows: [...rows, { name: base?.config.userName || 'User', is_user: true, is_system: false, mes: text, message: text }],
@@ -1614,7 +1626,12 @@ export function AppView() {
     activeCard?.id, activePreset?.id, activeCard?.helperScripts, activePreset?.helperScripts,
     data?.globalHelperScripts?.filter(script => script.enabled),
   ]), [activeCard, activePreset, data?.globalHelperScripts]);
+  const hostMountEnabled = !companionMode && Boolean(data) && !data!.panelPreview && data!.config.allowHostDomHelperMount !== false;
+  // 普通卡没有脚本时，托管扩展也可以通过同一个后台 iframe 访问角色和世界书。
+  const hasManagedExtensions = hostMountEnabled && data?.managedExtensions?.some(ext => ext.enabled);
+  const extensionHelper = Boolean(hasManagedExtensions && activeCard);
   const needsFrontend = !data?.panelPreview && Boolean(
+    extensionHelper ||
     activeCard?.hasHelperScripts || activeCard?.hasFrontendHtml ||
     activePreset?.helperScripts?.some(s => s.enabled) || data?.globalHelperScripts?.some(s => s.enabled)
   );
@@ -1716,11 +1733,21 @@ export function AppView() {
     recentSnapshots,
   });
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  const chatView = useMemo(() => buildVisibleChat(data), [opening, activeCard?.name, activeCard?.activeGreetingIndex, activeCard?.allGreetings,
+  const chatView = useMemo(() => buildVisibleChat(data), [cardKey, slotKey, data?.panelPreview, opening, activeCard?.name, activeCard?.activeGreetingIndex, activeCard?.allGreetings,
     data?.config.legacyUserName, data?.config.userName, data?.storyTurns, data?.statData, savedSnapshots, recentSnapshots]);
   const storedChat = chatView.rows;
-  const chatViewRef = useRef(chatView);
-  chatViewRef.current = chatView;
+  const { blocks, updateMessageBlock } = useMessageBlocks(chatView, proxyScope, Boolean(hasManagedExtensions));
+  // 消息编号由可见聊天数组决定。跳过未映射的更早历史，避免扩展把插图挂到同楼号的另一条回复。
+  const extensionRows = useMemo(() => {
+    if (!hasManagedExtensions) return;
+    const ids = new Map<string, number>();
+    chatView.targets.forEach((target, id) => {
+      if (target && target.kind !== 'greeting') ids.set(target.kind + ':' + target.turnId, id);
+    });
+    return ids;
+  }, [hasManagedExtensions, chatView]);
+  const chatViewRef = useRef({ view: chatView, data, hasManagedExtensions });
+  chatViewRef.current = { view: chatView, data, hasManagedExtensions };
   const lastTurn = data?.storyTurns.at(-1);
   useLayoutEffect(() => {
     const waiting = waitingGeneration.current;
@@ -1748,7 +1775,7 @@ export function AppView() {
       }));
   }, [lastTurn, proxyScope, eventSource, chatView.rows.length]);
   const {
-    extensionSettingsRef, settingsState, saveSettingsDebounced, persistExtensionSettingsNow, saveExtensionSettings,
+    displayRules, extensionSettingsRef, settingsState, saveSettingsDebounced, persistExtensionSettingsNow, saveExtensionSettings,
   } = useExtensionSettings(appRef, data, companionMode);
   const extensionSettings = extensionSettingsRef.current;
   const rowExtras = useMemo(() => new Map<string | object, Record<string, unknown>>(), [cardKey, slotKey]);
@@ -1764,6 +1791,18 @@ export function AppView() {
   }
   // MESSAGE_RECEIVED / CHAT_CHANGED 的订阅方可以直接读 chat[id]，不一定会再调用 getContext。
   useLayoutEffect(() => { syncChatBuffer(); }, [chatView, pendingSend]);
+  const acceptChatEdit = (scope: EditScope, next: BootstrapData) => {
+    // 插件可能在 await save 后立即 get。先提交新行映射，但不让迟到的回执切回旧档。
+    flushSync(() => setData(prev => {
+      if (!prev || prev.config.activeCardId !== scope.cardId || prev.activeChatSlot !== scope.chatSlot ||
+          prev.storyRevision !== scope.revision || next.config.activeCardId !== scope.cardId ||
+          next.activeChatSlot !== scope.chatSlot) return prev;
+      return {
+        ...prev, storyTurns: next.storyTurns, storyRevision: next.storyRevision,
+        chatSlots: next.chatSlots, earlierFloorCount: next.earlierFloorCount,
+      };
+    }));
+  };
   const readContext = () => {
     const chatId = data?.activeChatSlot || 'default';
     const name1 = data?.config.userName || 'User';
@@ -1817,6 +1856,25 @@ export function AppView() {
       await handleSelectGreeting(requestedSwipe);
       return true;
     };
+    const saveChat = async (includeText: boolean) => {
+      const active = () => metadata.isCurrent() && latestDataForProxyRef.current?.config.activeCardId === data?.config.activeCardId &&
+        latestDataForProxyRef.current?.activeChatSlot === data?.activeChatSlot;
+      if (!active()) return false;
+      // chat 数组会原地更新，扩展也常在启动时保存方法引用。行映射与修订号必须来自同一次渲染。
+      const current = chatViewRef.current;
+      if (includeText && current.hasManagedExtensions && current.data && !pendingSwipeView.current) {
+        await saveContextEdit(appRef.current, current.data, current.view, chatBuffer,
+          Boolean(companionMode || waitingGeneration.current || pendingUserTextRef.current ||
+            sendingRef.current || updateFlowLockedRef.current), acceptChatEdit);
+        if (!active()) return false;
+      }
+      await metadata.save();
+      // 旧版 saveChat 同时提交扩展设置。单独保存元数据时不覆盖无关的全局配置。
+      if (includeText) await persistExtensionSettingsNow();
+      if (!active()) return false;
+      await syncChatZeroSwipeIfMutated();
+      return true;
+    };
     const updateWorldInfoList = async (): Promise<string[]> => {
       const freshData = await callToolRef.current?.('story_app_bootstrap', {});
       const sourceData = freshData ?? latestDataForProxyRef.current;
@@ -1828,8 +1886,9 @@ export function AppView() {
     return {
       name1, name2, chatId, getCurrentChatId: () => chatId, characterId: activeCard ? 0 : undefined, groupId: null,
       characters: activeCard ? [{ ...charData, avatar: frontend?.charData?.avatar || activeCard.avatar || name2 + '.png', data: charData }] : [],
-      chat: chatBuffer, loadWorldInfo, saveWorldInfo, deleteWorldInfo, reloadWorldInfoEditor, updateWorldInfoList,
+      chat: chatBuffer, updateMessageBlock, loadWorldInfo, saveWorldInfo, deleteWorldInfo, reloadWorldInfoEditor, updateWorldInfoList,
       getWorldInfoNames: () => collectAvailableWorldbookNames(),
+      globalWorldbookNames: [...(data?.globalWorldbookNames ?? [])],
       writeExtensionField: async (characterId: unknown, key: string, value: unknown): Promise<void> => {
         if (!key || typeof key !== 'string') return;
         const app = appRef.current;
@@ -1869,16 +1928,8 @@ export function AppView() {
       },
       rowTarget: (row: typeof chatBuffer[number]) => visible.targets[chatBuffer.indexOf(row)],
       rowExtras, extensionSettings, extensionNames, saveSettingsDebounced, onlineStatus: 'connected',
-      saveChat: async () => {
-        await persistExtensionSettingsNow();
-        await syncChatZeroSwipeIfMutated();
-        return true;
-      },
-      saveChatConditional: async () => {
-        await persistExtensionSettingsNow();
-        await syncChatZeroSwipeIfMutated();
-        return true;
-      },
+      saveSettings: persistExtensionSettingsNow, saveChat: () => saveChat(true), saveChatConditional: () => saveChat(true),
+      saveMetadata: () => saveChat(false), saveMetadataDebounced: metadata.saveDebounced,
       deleteLastMessage: async () => {
         const latest = latestDataForProxyRef.current;
         if (latest?.config.activeCardId !== data?.config.activeCardId || latest?.activeChatSlot !== data?.activeChatSlot) return false;
@@ -1894,7 +1945,7 @@ export function AppView() {
       chatCompletionSettings: completionSettingsRef.current,
       // The AGY model's tokenizer is not exposed here. UTF-8 bytes give card budget checks a conservative estimate.
       getTokenCountAsync: async (value: string) => new TextEncoder().encode(String(value)).length,
-      chatMetadata: { variables: scopedVarsRef.current.chat ?? {} },
+      chatMetadata: metadata.read(),
       replaceChatVariables: (value: Record<string, unknown>, scope: { cardId?: string; chatSlot: string }) => {
         const current = latestDataForProxyRef.current;
         if (!current || scope.cardId !== cardKey || scope.chatSlot !== slotKey ||
@@ -1960,8 +2011,7 @@ export function AppView() {
           emitHostEvent(ST_EVENT_TYPES.CHAT_CHANGED, [freshChatId]);
         }
       },
-      substituteParams: (s: unknown) => String(s ?? ''),
-      substituteParamsExtended: (s: unknown) => String(s ?? ''),
+      ...extensionMacros,
       renderExtensionTemplateAsync: async (
         extensionName?: unknown,
         templateId?: unknown,
@@ -2112,10 +2162,10 @@ export function AppView() {
     const originalFetch = window.fetch;
     const api = { getContext: () => contextReader.current() };
     for (const key of [
-      'extensionSettings', 'extensionNames', 'saveSettingsDebounced', 'saveChat', 'saveChatConditional',
+      'extensionSettings', 'extensionNames', 'saveSettings', 'saveSettingsDebounced', 'saveMetadata', 'saveMetadataDebounced', 'saveChat', 'saveChatConditional',
       'deleteLastMessage', 'executeSlashCommandsWithOptions', 'executeSlashCommands',
       'name1', 'name2', 'chatId', 'characterId', 'groupId',
-      'onlineStatus', 'getCurrentChatId', 'characters', 'chat', 'chatMetadata', 'chatCompletionSettings',
+      'onlineStatus', 'getCurrentChatId', 'characters', 'chat', 'updateMessageBlock', 'chatMetadata', 'chatCompletionSettings',
       'eventSource', 'eventTypes', 'getRequestHeaders', 'ToolManager', 'registerFunctionTool',
       'extensionPrompts', 'extension_prompts', 'setExtensionPrompt', 'getExtensionPrompt', 'stopGeneration',
       'getExtensionPromptByName', 'getExtensionPromptMaxDepth', 'getExtensionPromptRoleByName',
@@ -2125,7 +2175,7 @@ export function AppView() {
       'reloadCurrentChat', 'updateWorldInfoList', 'getWorldInfoNames',
       'loadWorldInfo', 'saveWorldInfo', 'reloadWorldInfoEditor',
       'writeExtensionField', 'writeExtensionFieldBulk',
-      'substituteParams', 'substituteParamsExtended', 'renderExtensionTemplateAsync', 't',
+      'MacrosParser', 'macros', 'substituteParams', 'substituteParamsExtended', 'renderExtensionTemplateAsync', 't',
       'generateRaw', 'generateQuietPrompt',
       'registerSlashCommand', 'SlashCommandParser', 'SlashCommand',
       'SlashCommandArgument', 'SlashCommandNamedArgument', 'SlashCommandEnumValue', 'ARGUMENT_TYPE',
@@ -2199,7 +2249,9 @@ export function AppView() {
       document.baseURI,
       typeof window.origin === 'string' ? window.origin : undefined,
     );
-    const resilientFetch = createResilientPublicReadFetch(originalFetch.bind(window));
+    const resilientFetch = createResilientPublicReadFetch(originalFetch.bind(window), {
+      readLibrary: url => extensionSession.runtime.resources.readLibrary(url),
+    });
     const stFetch = createStApiFetch(
       resilientFetch,
       {
@@ -2239,7 +2291,7 @@ export function AppView() {
           if (!cardId || !cur?.storyRevision || companionMode || pendingUserTextRef.current ||
               cur.pendingSwipe || updateFlowLockedRef.current) return null;
           const chatSlot = cur.activeChatSlot || 'default';
-          const view = chatViewRef.current;
+          const view = chatViewRef.current.view;
           const buffer = contextReader.current().chat;
           // 扩展可以自行重排 chat。即使两条消息文字相同，也不能沿用重排前的楼层下标。
           if (buffer.length !== view.rows.length || view.rows.some((row, i) => row !== buffer[i])) return null;
@@ -2247,18 +2299,7 @@ export function AppView() {
           return variables && { cardId, chatSlot, variables, revision: cur.storyRevision, targets: view.targets };
         },
         acceptChatVariables,
-        acceptChatEdit: (scope, next) => {
-          // 插件可能在 await save 后立即 get。先提交新行映射，但不让迟到的回执切回旧档。
-          flushSync(() => setData(prev => {
-            if (!prev || prev.config.activeCardId !== scope.cardId || prev.activeChatSlot !== scope.chatSlot ||
-                prev.storyRevision !== scope.revision || next.config.activeCardId !== scope.cardId ||
-                next.activeChatSlot !== scope.chatSlot) return prev;
-            return {
-              ...prev, storyTurns: next.storyTurns, storyRevision: next.storyRevision,
-              chatSlots: next.chatSlots, earlierFloorCount: next.earlierFloorCount,
-            };
-          }));
-        },
+        acceptChatEdit,
       },
       effectiveBaseUrl,
     );
@@ -2275,20 +2316,31 @@ export function AppView() {
     };
   }, [handleApiProxy, handleExportFile, saveExtensionSettings, collectAvailableWorldbookNames, companionMode]);
 
-  const hostMountEnabled = !companionMode && Boolean(data) && !data!.panelPreview && data!.config.allowHostDomHelperMount !== false;
   hostMountEnabledRef.current = hostMountEnabled;
+  const readerRegexScripts = useMemo(() => {
+    const base = data?.activeDisplayRegexScripts ?? [];
+    if (!hasManagedExtensions || !displayRules.length) return base;
+    const ids = new Set(base.map(rule => rule.id).filter(Boolean));
+    return [...displayRules.filter(rule => !rule.id || !ids.has(rule.id)), ...base];
+  }, [data?.activeDisplayRegexScripts, hasManagedExtensions, displayRules]);
   const userDisplayRegexScripts = useMemo(
     () =>
-      (data?.activeDisplayRegexScripts ?? []).filter(
+      readerRegexScripts.filter(
         (s) =>
           !s.disabled &&
           Boolean(s.findRegex?.trim()) &&
           !(s.promptOnly && !s.markdownOnly) &&
           (s.strictPlacement || s.placement?.length ? s.placement?.includes(1) : true),
       ),
-    [data?.activeDisplayRegexScripts],
+    [readerRegexScripts],
   );
-  useHostModulePatch(hostMountEnabled);
+  // 扩展可在启动后才注册显示正则。等真实楼层提交到 DOM，再通知它们重新扫描占位元素。
+  useEffect(() => {
+    if (hasManagedExtensions && tab === 'chat' && displayRules.length) {
+      void eventSource.emit(ST_EVENT_TYPES.MORE_MESSAGES_LOADED);
+    }
+  }, [hasManagedExtensions, tab, displayRules, eventSource]);
+  useHostModulePatch(hostMountEnabled && (needsScriptHistory || !!hasManagedExtensions), hasManagedExtensions ? extensionSession.runtime.resources : undefined);
 
   const {
     activation, loadedManagedExtIds, managedExtErrors, managedExtUpdateChecks, managedExtStatuses,
@@ -2296,7 +2348,7 @@ export function AppView() {
     updateManagedExtension, updateAllManagedExtensions, deleteManagedExtension,
   } = useManagedExtensions(extensionSession, {
     appRef, data, setData, latestDataForProxyRef, setStatusMsg, eventSource, stageUploadText, beginExtensionCapture,
-    hostMountEnabled, settingsState,
+    hostMountEnabled, settingsState, waitingForHelper: extensionHelper && !runtimeReady,
   });
 
   useEffect(() => {
@@ -2359,6 +2411,7 @@ export function AppView() {
     // when loading global/preset helpers without an active character.
     const targetCardId = activeCard?.id;
     const targetPresetId = activePreset?.id ?? null;
+    setFailedFrontendSig(undefined);
     void loadFrontendWithScriptCache(async skipScriptHashes => {
       const res = await callAppTool(app, 'story_app_get_card_frontend', {
         ...(targetCardId === undefined ? {} : { cardId: targetCardId }),
@@ -2377,7 +2430,9 @@ export function AppView() {
         setCardFrontend({ signature: enabledHelperSig, payload });
       })
       .catch(() => {
-        if (!cancelled) setStatusMsg('前端资源加载失败，请在「状态与设置 → 状态总览」重新加载。');
+        if (cancelled) return;
+        setFailedFrontendSig(enabledHelperSig);
+        setStatusMsg('前端资源加载失败，请在「状态与设置 → 状态总览」重新加载。');
       });
     return () => {
       cancelled = true;
@@ -2545,20 +2600,47 @@ export function AppView() {
   }, [emitHostEvent]);
 
   // 先切换变量，再通知插件。CHAT_CHANGED 回调可能在第一个 await 前就读取并写回聊天变量。
-  const { scopedVarsRef, activeScopedVars, readChatVariables, acceptChatVariables } = useScopedVariables(appRef, data, broadcastScopedVars);
+  const scoped = useScopedVariables(appRef, data, broadcastScopedVars);
+  const { scopedVarsRef, activeScopedVars, readChatVariables, acceptChatVariables } = scoped;
+  const metadata = useChatMetadata(appRef, data, scoped, chatView);
+
+  // 只比较已提交的楼层总数。翻页、取消输入和临时候选都不是删除。
+  // 助手 iframe 已在同步历史时自行发出本地事件，宿主只通知 ST 扩展。
+  const lastHistory = useRef<{ cardKey: string; slotKey: string; count: number } | undefined>(undefined);
+  useEffect(() => {
+    const previous = lastHistory.current;
+    if (!data || data.panelPreview || data.pendingSwipe) {
+      lastHistory.current = undefined;
+      return;
+    }
+    const count = (data.earlierFloorCount ?? 0) + countStoryFloors(data.storyTurns);
+    lastHistory.current = { cardKey, slotKey, count };
+    if (previous && previous.cardKey === cardKey && previous.slotKey === slotKey && count < previous.count) {
+      void eventSource.emit(ST_EVENT_TYPES.MESSAGE_DELETED, chatView.rows.length);
+    }
+  }, [cardKey, slotKey, data?.panelPreview, data?.pendingSwipe, data?.storyTurns, data?.earlierFloorCount, chatView, eventSource]);
 
   // Broadcast CHAT_CHANGED ('chat_id_changed') to all mounted iframes when active card or chat slot switches
   const prevBroadcastScopeRef = useRef<string | undefined>(undefined);
+  const pendingChatChange = useRef(false);
   useEffect(() => {
     const slot = data?.activeChatSlot;
     if (!slot) return;
     const scopeKey = `${data?.config.activeCardId || ''}:${slot}`;
     if (prevBroadcastScopeRef.current !== undefined && prevBroadcastScopeRef.current !== scopeKey) {
       broadcastScopedVars({ type: 'tavern:chatChanged', chatId: slot, variables: scopedVarsRef.current.chat ?? {} });
-      void eventSource.emit(ST_EVENT_TYPES.CHAT_CHANGED, slot).catch(() => {});
+      pendingChatChange.current = true;
     }
     prevBroadcastScopeRef.current = scopeKey;
-  }, [data?.config.activeCardId, data?.activeChatSlot, broadcastScopedVars, eventSource]);
+    if (!pendingChatChange.current) return;
+    // 切档会重建助手 iframe。上一帧的 ready 仍可能为真，扩展此时拿不到新档的世界书接口。
+    // 等当前窗口就绪再通知扩展。资源加载失败时仍让其它订阅者收到切档事件。
+    if (extensionHelper && failedFrontendSig !== enabledHelperSig &&
+        (!runtimeReady || !runtimeRef.current?.generationBridge())) return;
+    pendingChatChange.current = false;
+    void eventSource.emit(ST_EVENT_TYPES.CHAT_CHANGED, slot).catch(() => {});
+  }, [data?.config.activeCardId, data?.activeChatSlot, broadcastScopedVars, eventSource,
+    extensionHelper, enabledHelperSig, failedFrontendSig, runtimeReady]);
 
   const handleScriptError = useCallback((scriptName: string, message: string, detail?: string) => {
     setScriptErrors((prev) => {
@@ -2597,7 +2679,7 @@ export function AppView() {
     return results;
 
     async function applySandboxMessageOp(op: SandboxMessageOp): Promise<SandboxMessageResult> {
-      const currentChatView = chatViewRef.current;
+      const currentChatView = chatViewRef.current.view;
       const targets = currentChatView.targets;
       try {
         if (op.kind === 'edit') {
@@ -2667,10 +2749,11 @@ export function AppView() {
 
   const runtimeFrontend =
     needsScriptHistory && historicalIds !== '[]' && hydratedSnapshots !== savedSnapshots ? null : frontend;
-  const panelScope =
-    hostMountEnabled && activeCard && runtimeFrontend?.helperScripts.length
+  const bridgeScope =
+    hostMountEnabled && activeCard && runtimeFrontend && (runtimeFrontend.helperScripts.length || extensionHelper)
       ? JSON.stringify([enabledHelperSig, slotKey, runtimeRevision, data?.config.userName])
       : undefined;
+  const panelScope = runtimeFrontend?.helperScripts.length ? bridgeScope : undefined;
   const currentTurns = data?.storyTurns ?? [];
   const allStoryTurns = earlierPage ? [...earlierPage.turns, ...currentTurns] : currentTurns;
   let panelNarrative = opening ?? '';
@@ -3206,8 +3289,10 @@ export function AppView() {
         onRestartRequested={() => setRuntimeRevision((r) => r + 1)}
         runtimeRevision={runtimeRevision}
         onReadyChange={setRuntimeReady}
-        frontend={runtimeFrontend}
-        panelScope={panelScope}
+        frontend={runtimeFrontend && data.chatWorldbookName !== undefined
+          ? { ...runtimeFrontend, chatWorldbookName: data.chatWorldbookName }
+          : runtimeFrontend}
+        panelScope={bridgeScope}
         onScriptButtonsSync={handleButtonsSync}
         onWorldInfoSortSync={handleWorldInfoSortSync}
         onApiProxy={handleApiProxy}
@@ -3451,11 +3536,11 @@ export function AppView() {
         <ReaderStream
           visible={tab === 'chat'}
           view={{
-            data, activeCard, edits: readerEdits, callTool, setStatusMsg, unknownTagMode,
+            extensionRows, blocks, data, activeCard, edits: readerEdits, callTool, setStatusMsg, unknownTagMode,
             proseBeautifierScripts: activeProseBeautifierScripts,
             renderer: {
               cardContext: floorCardContext, onApiProxy: handleApiProxy, onHelperControl: handleHelperControl,
-              onExportFile: handleExportFile, regexScripts: data.activeDisplayRegexScripts ?? [],
+              onExportFile: handleExportFile, regexScripts: readerRegexScripts,
               enableRegex: enableRegexBeautify, scopedVariables: activeScopedVars, storyTurns: turnsWithCachedStat,
               worldbookNames: frontend?.worldbookNames,
               charWorldbookName: activeCard?.charWorldbookName || frontend?.charWorldbookName,

@@ -125,16 +125,20 @@ export function registerMediaActions(deps: Dependencies) {
       title: 'Upload, Read, List, or Delete Local ST Media/File Asset',
       description: 'Backends SillyTavern /api/files and /api/images (list, read, upload, delete) into sandboxed user-media storage.',
       inputSchema: {
-        action: z.enum(['upload', 'delete', 'list', 'read']),
+        action: z.enum(['upload', 'delete', 'list', 'read', 'folders']),
+        folder: z.string().max(140).optional(),
         kind: z.enum(['files', 'images']).optional().default('files'),
         filename: z.string().optional(),
         dataBase64: z.string().optional(),
       },
       _meta: APP_ONLY_META,
     },
-    async ({ action, kind, filename, dataBase64 }) => {
+    async ({ action, kind, filename, dataBase64, folder }) => {
+      if (action === 'folders') {
+        return { content: [], structuredContent: { ok: true, folders: storage.listImageFolders() } };
+      }
       if (action === 'list') {
-        const files = storage.listUserMedia(kind);
+        const files = storage.listUserMedia(kind, folder);
         return {
           content: [{ type: 'text', text: `listed ${files.length}` }],
           structuredContent: { ok: true, files },
@@ -160,7 +164,7 @@ export function registerMediaActions(deps: Dependencies) {
       if (action === 'read') {
         let item: { buffer: Buffer; filename: string } | null = null;
         try {
-          item = storage.readUserMedia(kind, trimmedFilename);
+          item = storage.readUserMedia(kind, trimmedFilename, folder);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           return {
@@ -190,7 +194,7 @@ export function registerMediaActions(deps: Dependencies) {
       }
 
       if (action === 'delete') {
-        const deleted = storage.deleteUserMedia(kind, trimmedFilename);
+        const deleted = storage.deleteUserMedia(kind, trimmedFilename, folder);
         return {
           content: [{ type: 'text', text: deleted ? 'deleted' : 'not found' }],
           structuredContent: { ok: true, deleted },
@@ -201,7 +205,7 @@ export function registerMediaActions(deps: Dependencies) {
       if (buf.byteLength > 15 * 1024 * 1024) {
         return { isError: true, content: [{ type: 'text', text: '媒体文件超过 15MB 上限' }] };
       }
-      const saved = storage.saveUserMedia(kind, trimmedFilename, buf);
+      const saved = storage.saveUserMedia(kind, trimmedFilename, buf, folder);
       return {
         content: [{ type: 'text', text: `uploaded ${saved.relativePath}` }],
         structuredContent: { ok: true, path: saved.relativePath, bytes: saved.bytes },

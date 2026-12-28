@@ -17,6 +17,13 @@ const extension = `
   import { getContext } from '../../../../scripts/extensions.js';
   const p = window.generationProbe;
   const ctx = getContext();
+  p.saveReply = ctx.saveChat;
+  p.bindBooks = () => {
+    const api = window.TavernHelper;
+    p.deleteEntries = api.deleteLorebookEntries.bind(api);
+    p.replaceBook = api.replaceWorldbook.bind(api);
+    return api === window.TavernHelper && api.getWorldbook === api.getWorldbook;
+  };
   const on = (name, fn) => ctx.eventSource.on(ctx.eventTypes[name], fn);
   on('APP_READY', () => { p.ready = true; });
   on('GENERATION_STARTED', async (type, options, dryRun) => {
@@ -26,7 +33,10 @@ const extension = `
     setExtensionPrompt('test', 'native {{char}}', extension_prompt_types.IN_CHAT, 1, true, 2);
   });
   on('MESSAGE_SENT', id => { p.events.push('user' + id); p.sentRow = chat[id]?.mes; });
-  on('CHAT_CHANGED', () => { p.switchedRow = chat[0]?.mes; });
+  on('CHAT_CHANGED', () => {
+    p.switchedRow = chat[0]?.mes;
+    (p.switches ??= []).push([getContext().chatId, typeof window.TavernHelper?.getWorldbook]);
+  });
   on('CHAT_COMPLETION_PROMPT_READY', payload => {
     p.events.push('prompt');
     p.chat = structuredClone(payload.chat);
@@ -49,6 +59,16 @@ const extension = `
   };
 `;
 const activeHelper = `
+  window.installRequestHook = () => {
+    const previous = parent.fetch;
+    const hook = (...args) => {
+      window.requestCount++;
+      return previous(...args);
+    };
+    window.requestCount = 0;
+    parent.fetch = hook;
+    return parent.fetch === hook;
+  };
   window.starts = 0;
   eventOn(tavern_events.GENERATION_STARTED, () => {
     window.starts++;
@@ -69,9 +89,17 @@ Object.assign(App.prototype, {
       if (mode === 'cold') await wait(750);
       result = { settings: {} };
     }
+    if (action === 'story_app_save_extension_settings') result = { ok: true };
+    if (action === 'story_app_edit_turn') {
+      state.edit = params;
+      result = { ...boot, saved: true, storyRevision: 'changed',
+        storyTurns: [{ index: 1, turnId: 'new', userMessage: 'probe', narrative: params.narrative }] };
+    }
     if (action === 'story_app_get_card_frontend') result = {
       cardId: 'A', cardName: 'Test', customExtensions: {}, charData: { name: 'Test' },
-      helperScripts: boot.cards[0].helperScripts, htmlTemplates: [], worldbooks: [], worldbookNames: [],
+      helperScripts: boot.cards[0].helperScripts, htmlTemplates: [],
+      worldbooks: mode === 'switch' ? [{ name: 'Test book', entries: [{ uid: 1, name: 'keep' }, { uid: 2, name: 'remove' }] }] : [],
+      worldbookNames: [],
     };
     if (action === 'story_app_managed_extension') result = {
       ok: true, entryJsFile: 'index.js', modules: { 'index.js': extension },
@@ -80,6 +108,14 @@ Object.assign(App.prototype, {
       state.stages.push(params);
       if (mode === 'switch' || mode === 'cancel') await new Promise<void>(resolve => { release = resolve; });
       result = { ok: true, nextTurnIndex: 1 };
+    }
+    if (action === 'story_app_set_chat_variables') {
+      state.beforeSwitch = params;
+      result = { saved: true };
+    }
+    if (action === 'story_app_new_chat_slot') {
+      state.receivedBeforeSwitch = Boolean(state.beforeSwitch);
+      result = { ...boot, activeChatSlot: 'other' };
     }
     if (action === 'story_app_cancel_submission') {
       state.cancels.push(params.submissionId);
@@ -102,12 +138,14 @@ async function scenario(name: string) {
   const scripts = ['empty', 'both', 'legacy'].includes(mode) ? [{
     id: 'example', name: 'example', enabled: true, content: (mode !== 'empty' ? activeHelper : '') + 'window.loadedProbe=true;',
   }] : [];
+  if (mode === 'switch') scripts.push({ id: 'global', name: 'global', enabled: true, content: 'window.loadedProbe=true;' });
   const directorMode = mode === 'both';
   boot = {
     config: { enabled: true, directorMode, activeCardId: 'A', userName: 'User', allowHostDomHelperMount: true },
     cards: [{ id: 'A', name: 'Test', hasFrontendHtml: true, hasHelperScripts: !!scripts.length, helperScripts: scripts, firstMessage: 'Start' }],
     sessionState: { affection: 0, inventory: [] }, latestOptions: [], presets: [], lorebooks: [], storyTurns: [],
-    statData: {}, activeChatSlot: 'slot', activeDisplayRegexScripts: [],
+    statData: {}, scopedVariables: { chat: {} }, activeChatSlot: 'slot', activeDisplayRegexScripts: [],
+    globalHelperScripts: mode === 'switch' ? scripts : [],
     managedExtensions: mode === 'legacy' ? [] : [{ id: 'probe', enabled: true, version: '1.0.0', jsFile: 'index.js',
       generateInterceptor: 'probeInterceptor', sizeBytes: 100, displayName: 'Probe' }],
   };
@@ -115,6 +153,19 @@ async function scenario(name: string) {
   root.render(<AppView />);
   await until(() => (state.ready || mode === 'legacy' || mode === 'cold') && input() && (!scripts.length || helper()?.loadedProbe));
   await wait(125);
+  if (mode === 'switch') check(state.bindBooks(), 'unstable helper references');
+  if (mode === 'both') {
+    const original = window.fetch;
+    try {
+      check(helper().installRequestHook(), 'helper cannot recognize its own request hook');
+      const inner = window.fetch;
+      window.fetch = (...args) => inner(...args);
+      const res = await window.fetch('/csrf-token');
+      check(res.ok && helper().requestCount === 1, 'layered request failed to reach host exactly once');
+    } finally {
+      window.fetch = original;
+    }
+  }
   Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input(), 'probe');
   input().dispatchEvent(new Event('input', { bubbles: true }));
   await wait(65);
@@ -132,6 +183,16 @@ async function scenario(name: string) {
         boot = { ...boot, activeChatSlot: 'different' };
         await client.ontoolresult({ structuredContent: boot });
         await until(() => context().chatId === 'different');
+        await until(() => input() && helper()?.loadedProbe && (window as any).EjsTemplate?.enabled);
+        await until(() => state.switches?.length);
+        check(state.switches.length === 1 && state.switches[0].join() === 'different,function',
+          'the new chat must expose its helper APIs at CHAT_CHANGED');
+        await state.deleteEntries('Test book', [2]);
+        const entries = await helper().TavernHelper.getWorldbook('Test book');
+        check(entries.length === 1 && entries[0].name === 'keep', 'cached edit reached a detached worldbook cache');
+        let rejected = false;
+        try { await state.replaceBook('', [{ uid: 1, name: 'wrong target' }]); } catch { rejected = true; }
+        check(rejected, 'cached implicit worldbook write crossed chat');
         check(!Object.keys(context().extensionPrompts).length, 'native prompt crossed chat');
       } else {
         const cancel = () => Array.from(document.querySelectorAll('button')).find(b => b.textContent === '取消等待并恢复输入');
@@ -172,10 +233,63 @@ async function scenario(name: string) {
       const committedTurn = { index: 1, turnId: 'new', userMessage: 'probe', narrative: 'answer' };
       await client.ontoolresult({ structuredContent: { delta: true, committedTurn } });
       await until(() => state.events.includes('end3'));
+      check(document.querySelectorAll('#chat').length === 1 &&
+        document.querySelector('#chat > .mes[mesid="1"][is_user="true"] > .mes_block > .mes_text')?.textContent === 'probe' &&
+        document.querySelector('#chat > .mes[mesid="2"][is_user="false"] > .mes_block > .mes_text')?.textContent?.includes('answer'),
+        'reader message ids differ from the extension chat');
+      check(context().extensionSettings.sd?.prompts, 'missing built-in image settings');
       check(state.sentRow === 'probe' && state.receivedRow === 'answer', 'imported chat is stale at message events');
       await client.ontoolresult({ structuredContent: { delta: true, committedTurn } });
       await wait(50);
       check(state.events.slice(5).join() === 'reply2normal,end3' && context().chat.at(-1).mes === 'answer', 'commit events');
+      if (mode === 'cold') {
+        // 插件可能只在初始化时读取一次上下文。后续的 chat 引用与保存方法必须看到同一条回复。
+        await client.ontoolresult({ structuredContent: { ...boot, storyRevision: 'committed', storyTurns: [committedTurn] } });
+        await until(() => context().chat.at(-1)?.mes === 'answer');
+        await wait(50);
+        context().chat.at(-1).mes = 'changed by extension';
+        check(await state.saveReply() && state.edit?.turnId === 'new' &&
+          state.edit?.expected?.previous === 'answer' && state.edit?.expected?.revision === 'committed' &&
+          state.edit?.narrative === 'changed by extension', 'cached save silently skipped the new turn');
+      }
+      if (mode === 'both') {
+        const ctx = context();
+        const id = 2;
+        const row = ctx.chat[id];
+        const target = () => document.querySelector('#chat > .mes[mesid="2"] .mes_text');
+        const user = document.querySelector('#chat > .mes[mesid="1"] .mes_text');
+        check(row.swipes[row.swipe_id] === row.mes, 'current reply missing from swipes');
+        ctx.updateMessageBlock(id, { ...row, extra: { display_text: 'preview' } });
+        check(target()?.textContent?.includes('preview') && row.mes === 'answer', 'display update changed saved text');
+        ctx.updateMessageBlock(id, row, { rerenderMessage: false });
+        check(target()?.textContent?.includes('preview'), 'rerenderMessage false ignored');
+        ctx.updateMessageBlock(id, row);
+        check(target()?.textContent?.includes('answer') &&
+          document.querySelector('#chat > .mes[mesid="1"] .mes_text') === user, 'unexpected adjacent row remount');
+        const deletions: number[][] = [];
+        ctx.eventSource.on(ctx.eventTypes.MESSAGE_DELETED, (count: number) => deletions.push([count, ctx.chat.length]));
+        await client.ontoolresult({ structuredContent: { ...boot, earlierFloorCount: 2 } });
+        await until(() => ctx.chat.length === 1);
+        check(!deletions.length, 'paged history treated as deletion');
+        await client.ontoolresult({ structuredContent: { ...boot, storyTurns: [committedTurn] } });
+        await until(() => ctx.chat.length === 3);
+        await client.ontoolresult({ structuredContent: { ...boot } });
+        await until(() => deletions.length);
+        check(JSON.stringify(deletions) === '[[1,1]]', 'deletion event fired against stale rows');
+        await client.ontoolresult({ structuredContent: { ...boot, storyTurns: [committedTurn] } });
+        await until(() => ctx.chat.length === 3);
+        ctx.chat.at(-1).extra = { unsaved: 'note' };
+        ctx.chat.at(-1).mes = 'temporary display';
+        const newSlot = document.querySelector<HTMLButtonElement>('button[title*="新建一个干净存档"]');
+        check(newSlot && !newSlot.disabled, 'slot action missing');
+        newSlot!.click();
+        await until(() => context().chatId === 'other');
+        check(state.receivedBeforeSwitch && state.beforeSwitch.chatSlot === 'slot' &&
+          state.beforeSwitch.messages[0].value.extra.unsaved === 'note' &&
+          !('mes' in state.beforeSwitch.messages[0].value) && !context().chat[0].extra, 'switch lost message data');
+        ctx.updateMessageBlock(0, { mes: 'old slot' });
+        check(deletions.length === 1 && !document.querySelector('#chat')?.textContent?.includes('old slot'), 'slot change leaked');
+      }
     }
   }
   root.unmount();

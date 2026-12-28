@@ -1180,6 +1180,8 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
     chatSlots,
     activeChatSlot,
     storyRevision: observedStory?.key === storyKey ? observedStory.revision : undefined,
+    messageFields: opts?.slimForPanelOpen ? undefined : session.scopedVariables?.messageFieldsByStoryKey?.[storyKey],
+    chatMetadata: opts?.slimForPanelOpen ? undefined : session.scopedVariables?.metadataByStoryKey?.[storyKey],
     chatVariables: opts?.slimForPanelOpen
       ? undefined
       : (session.scopedVariables?.chatByStoryKey?.[storyKey] ?? {}),

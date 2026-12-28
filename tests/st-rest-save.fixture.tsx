@@ -11,8 +11,9 @@ const boot = {
   storyTurns: [{ index: 1, turnId: 't1', userMessage: 'in', narrative: 'before', createdAt: new Date().toISOString() }],
   statData: {}, activeChatSlot: 'default', storyRevision: 'rev1', scopedVariables: { chat: {} },
 };
-let saved: Record<string, unknown> = { initial: true };
+let saved: Record<string, unknown> = { initial: true, sd: { prompts: { test: 'keep' } } };
 let writes = 0;
+const receipts: any[] = [];
 let client: any;
 const second = { ...boot.storyTurns[0], index: 2, turnId: 't2', narrative: 'next' };
 Object.assign(App.prototype, {
@@ -37,7 +38,10 @@ Object.assign(App.prototype, {
       return { structuredContent: { ...boot, saved: true, storyRevision: 'rev2',
         storyTurns: [{ ...boot.storyTurns[0], narrative: params.narrative }] } };
     }
-    if (action === 'story_app_set_chat_variables') return { structuredContent: { saved: true } };
+    if (action === 'story_app_set_chat_variables') {
+      receipts.push(structuredClone(params));
+      return { structuredContent: { saved: true } };
+    }
     return { structuredContent: boot };
   },
 });
@@ -57,6 +61,7 @@ async function run() {
   createRoot(document.getElementById('root')!).render(<AppView />);
   await until(() => context()?.extensionSettings.initial && context().chat.at(-1)?.mes === 'before');
   const settings = context().extensionSettings;
+  check(settings.sd.prompts.test === 'keep', 'persisted image settings overwritten');
   settings.direct = 'old path';
   context().saveSettingsDebounced();
   check((await api('settings/save', { extension_settings: { rest: 'new path' } })).ok, 'REST save failed');
@@ -64,6 +69,9 @@ async function run() {
   check(saved.rest === 'new path' && saved.direct === 'old path' && saved.initial, 'debounce lost settings');
   check(context().extensionSettings === settings && settings.rest === 'new path', 'settings reference replaced');
   check(!(await api('settings/save', { extension_settings: { fail: true } })).ok && !settings.fail, 'false receipt');
+  settings.fail = true;
+  check(await context().saveSettings().then(() => false, () => true), 'direct save swallowed a failed receipt');
+  delete settings.fail;
   const chat = await read();
   chat.at(-1).mes = 'after';
   check((await api('chats/save', { chat })).ok, 'message was not saved');
@@ -86,13 +94,30 @@ async function run() {
   const updated = await read();
   updated.at(-1).mes = 'edited immediately';
   check((await api('chats/save', { chat: updated })).ok, 'commit left an expired chat revision');
+  const row = context().chat.at(-1);
+  row.extra = { note: 'on this reply' };
+  row.additionalData = { items: [42] };
+  context().saveMetadataDebounced();
+  await until(() => receipts.at(-1)?.messages?.length);
+  check(writes === 2, 'a metadata save rewrote global extension settings');
+  const change = receipts.at(-1).messages[0];
+  check(receipts.at(-1).messages.length === 1 && change.key === JSON.stringify(['assistant', 't2']) && change.value.extra.note === 'on this reply' &&
+    change.value.additionalData.items[0] === 42 && !('mes' in change.value) && !('variables' in change.value), 'wrong message fields: ' + JSON.stringify(receipts.at(-1).messages));
   let seen: unknown;
   const oldContext = context();
+  oldContext.chatMetadata.note = 1;
+  const pending = oldContext.saveMetadata();
+  context().chatMetadata.note = 2;
+  await Promise.all([pending, context().saveChatConditional()]);
+  check(receipts.at(-2).metadata.value.note === 1 && receipts.at(-1).metadata.previous.note === 1 &&
+    receipts.at(-1).metadata.value.note === 2 && !('variables' in receipts.at(-1).metadata.value), 'metadata queue');
   context().eventSource.on(context().eventTypes.CHAT_CHANGED, () => { seen = context().chatMetadata.variables.note; });
   await client.ontoolresult({ structuredContent: {
     ...boot, activeChatSlot: 'new', storyRevision: 'other', scopedVariables: { chat: { note: 'new slot' } },
   } });
   await until(() => context().chatId === 'new' && seen !== undefined);
+  check(!context().chatMetadata.note && await oldContext.saveMetadata() === false, 'metadata crossed a slot');
+  check(!context().chat.some((m: any) => m.extra?.note || m.additionalData), 'message fields crossed slot');
   check(seen === 'new slot', 'CHAT_CHANGED received variables from old slot: ' + seen);
   try {
     oldContext.replaceChatVariables({ note: 'late' }, { cardId: 'pilot', chatSlot: 'default' });
@@ -103,6 +128,11 @@ async function run() {
   await new Promise(resolve => setTimeout(resolve, 70));
   check(context().chat.at(-1).mes === 'before', 'late old delta inserted a turn into the current chat');
   check(context().chatMetadata.variables.note === 'new slot', 'old chat variables landed in the new slot');
+  await client.ontoolresult({ structuredContent: boot });
+  await until(() => context().chatId === 'default');
+  const count = receipts.length;
+  oldContext.chatMetadata.note = 'obsolete';
+  check(await oldContext.saveMetadata() === false && receipts.length === count, 'old metadata revived after returning to the slot');
 }
 const report = (body: string) => fetch('/result', { method: 'POST', body });
 run().then(() => report('ok'), error => report(String(error)));

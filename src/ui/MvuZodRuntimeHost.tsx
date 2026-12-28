@@ -104,6 +104,7 @@ export function MvuZodRuntimeHost({
 }: MvuZodRuntimeHostProps) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const bridgeCleanupRef = useRef<(() => void) | null>(null);
+  const helperStage = useRef<{ frame: HTMLIFrameElement; cardId: string } | null>(null);
   const iframeLoadedRef = useRef<boolean>(false);
   const pendingPreparesRef = useRef(new Map<string, { resolve: (prompts: ScriptInjectedPrompt[]) => void; timer: number }>());
   const prepareSeqRef = useRef(0);
@@ -437,7 +438,7 @@ export function MvuZodRuntimeHost({
   }, [chatSlot]);
 
   const srcDoc = useMemo(() => {
-    if (!frontend || enabledScripts.length === 0) return '';
+    if (!frontend || (!panelScope && enabledScripts.length === 0)) return '';
     bakedStatJsonRef.current = stableStringify(statData ?? {});
     const html = buildHelperScriptsStageHtml(enabledScripts, {
       userName,
@@ -487,8 +488,15 @@ export function MvuZodRuntimeHost({
   useLayoutEffect(() => {
     bridgeCleanupRef.current?.();
     bridgeCleanupRef.current = null;
-    if (panelScope && iframeRef.current) {
-      const dispose = installPanelBridge(iframeRef.current);
+    if (panelScope && frontend && iframeRef.current) {
+      const stage = { frame: iframeRef.current, cardId: frontend.cardId };
+      helperStage.current = stage;
+      const uninstall = installPanelBridge(stage.frame, () => helperStage.current?.cardId === stage.cardId
+        ? helperStage.current.frame : null);
+      const dispose = () => {
+        if (helperStage.current === stage) helperStage.current = null;
+        uninstall();
+      };
       bridgeCleanupRef.current = dispose;
       return () => {
         if (bridgeCleanupRef.current === dispose) bridgeCleanupRef.current = null;

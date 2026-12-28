@@ -30,7 +30,7 @@ export function ReaderStream({
   const { data, activeCard } = view;
   const { hiddenFloors, visibleFloorLimit, loadingEarlier, loadEarlierFloors } = history;
   return (
-    <div className="chat-stream" style={visible ? undefined : { display: 'none' }}>
+    <div id={view.extensionRows ? "chat" : undefined} className="chat-stream" style={visible ? undefined : { display: 'none' }}>
       {visible && !activeCard && (
         <div className="story-paper">
           <div className="story-prose">

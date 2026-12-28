@@ -49,7 +49,11 @@ async function runBrowserFixture(entry: string) {
   if (!('output' in result)) throw new Error('Missing fixture bundle');
   const js = result.output[0].code;
   const html = [
-    '<!doctype html><meta charset="utf-8"><div id="root"></div>',
+    '<!doctype html><meta charset="utf-8">',
+    entry === 'tests/st-extension-runtime.fixture.tsx'
+      ? `<meta http-equiv="Content-Security-Policy" content="script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:">`
+      : '',
+    '<div id="root"></div>',
     '<script>window.onerror=m=>fetch("/result",{method:"POST",body:String(m)})</script>',
     '<script src="/app.js"></script>',
   ].join('');

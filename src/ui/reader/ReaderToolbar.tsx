@@ -45,9 +45,9 @@ export function ReaderToolbar({
                   value={data.activeChatSlot || 'default'}
                   disabled={controls.blockSlots}
                   onChange={(e) =>
-                    callTool('story_app_switch_chat_slot', { slotId: e.target.value }).then(() =>
-                      setStatusMsg('已切换至选定存档'),
-                    )
+                    callTool('story_app_switch_chat_slot', { slotId: e.target.value }).then(ok => {
+                      if (ok) setStatusMsg('已切换至选定存档');
+                    })
                   }
                   title="切换该角色卡的历史聊天存档（旧记录全部保留）"
                 >
@@ -63,8 +63,8 @@ export function ReaderToolbar({
               className="btn composer-tool-btn"
               disabled={controls.blockSlots}
               onClick={async () => {
-                await callTool('story_app_new_chat_slot', {});
-                setStatusMsg('已开启新存档（旧记录完好保留，随时可在下拉栏切回）');
+                const ok = await callTool('story_app_new_chat_slot', {});
+                if (ok) setStatusMsg('已开启新存档（旧记录完好保留，随时可在下拉栏切回）');
               }}
               title="保留旧聊天记录，新建一个干净存档并重置初始状态"
             >

@@ -10,6 +10,7 @@ import { resolveTableDatabaseConfig } from '../src/core/types.js';
 import { captureTableFloorSnapshot } from '../src/core/table-db-engine.js';
 import { loadOrCreateStoryTableDb } from '../src/agy/table-db-runner.js';
 import { createExtensionSettingsWriter } from '../src/ui/compat/extension-settings-writer.js';
+import { saveContextEdit } from '../src/ui/compat/context-chat-edit.js';
 import { createStApiFetch } from '../src/ui/st-api-proxy.js';
 import { buildChatRows } from '../src/ui/chat-rows.js';
 import { callAppTool, type AppRpcClient } from '../src/ui/app-rpc.js';
@@ -76,6 +77,48 @@ describe('ST REST writes through the real app gateway', () => {
     if (path.dirname(fs.realpathSync(dir)) === tmp) fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  it('stores extension metadata per chat and rejects stale paired changes atomically', async () => {
+    const initial = data.chatVariables ?? {};
+    const args = { cardId, chatSlot: 'default', previous: initial, variables: initial,
+      metadata: { previous: {}, value: { plugin: { note: 'a' } } } };
+    await call('story_app_set_chat_variables', args);
+    const stale = await callAppTool(app, 'story_app_set_chat_variables', {
+      ...args, variables: { changed: true }, metadata: { previous: {}, value: { plugin: 'b' } },
+    });
+    expect(stale.isError).toBe(true);
+    const next = await call('story_app_bootstrap');
+    expect(next.chatMetadata).toEqual(args.metadata.value);
+    expect(next.chatVariables).toEqual(initial);
+    try {
+      const other = await call('story_app_new_chat_slot');
+      expect(other.chatMetadata).toBeUndefined();
+      expect((await callAppTool(app, 'story_app_set_chat_variables', args)).isError).toBe(true);
+    } finally {
+      data = await call('story_app_switch_chat_slot', { slotId: 'default' });
+    }
+    expect(data.chatMetadata).toEqual(args.metadata.value);
+  });
+
+  it('saves extension fields by stable row and rolls back the entire batch on a stale write', async () => {
+    const rowKey = JSON.stringify(['assistant', data.storyTurns.at(-1)!.turnId]);
+    const note = { extra: { note: 'one' }, custom: { values: [1, 2] } };
+    const args = { cardId, chatSlot: 'default', previous: {}, variables: {},
+      messages: [{ key: rowKey, previous: null, value: note }] };
+    await call('story_app_set_chat_variables', args);
+    const conflict = await callAppTool(app, 'story_app_set_chat_variables', {
+      ...args, variables: { stale: true }, messages: [
+        { key: JSON.stringify(['greeting', 0]), previous: null, value: { custom: true } },
+        { key: rowKey, previous: null, value: { extra: { note: 'late' } } },
+      ],
+    });
+    expect(conflict.isError).toBe(true);
+    const next = await call('story_app_bootstrap');
+    expect(next.messageFields).toEqual({ [rowKey]: note });
+    expect(next.chatVariables).toEqual({});
+    await call('story_app_set_chat_variables', { ...args, messages: [{ key: rowKey, previous: note, value: null }] });
+    expect((await call('story_app_bootstrap')).messageFields).toEqual({});
+  });
+
   it('waits for a real settings write and reads a request-only marker back', async () => {
     const patch = { probe: { enabled: true } };
     expect((await post('settings/save', { extension_settings: patch })).ok).toBe(true);
@@ -95,6 +138,37 @@ describe('ST REST writes through the real app gateway', () => {
     expect(after.at(-1)).toEqual({ ...before.at(-1), narrative: 'only in REST body' });
     expect(after.slice(0, -1)).toEqual(before.slice(0, -1));
     expect((await get()).at(-1).mes).toBe('only in REST body');
+  });
+
+  it('rejects a replaced or removed row even when the original row objects are untouched', async () => {
+    const current = view();
+    const accept = vi.fn();
+    const replaced = [...current.rows];
+    replaced[replaced.length - 1] = { ...replaced.at(-1)!, mes: 'replacement' };
+    await expect(saveContextEdit(app, data, current, replaced, false, accept)).rejects.toThrow();
+    await expect(saveContextEdit(app, data, current, current.rows.slice(0, -1), false, accept)).rejects.toThrow();
+    expect(accept).not.toHaveBeenCalled();
+  });
+
+  it('saves one in-place context edit, rejecting reorders, concurrent edits and stale revisions', async () => {
+    const current = view();
+    const before = data;
+    const latest = current.rows.at(-1)!;
+    latest.mes = 'edited through context';
+    const accept = vi.fn((_scope: unknown, next: BootstrapData) => { data = next; });
+    const save = (buffer = current.rows) => saveContextEdit(app, before, current, buffer, false, accept);
+    await expect(save([...current.rows].reverse())).rejects.toThrow();
+    const another = current.rows.at(-2)!;
+    another.mes = 'second edit';
+    await expect(save()).rejects.toThrow();
+    another.mes = another.message;
+    expect(accept).not.toHaveBeenCalled();
+    await save();
+    expect(log.readTurns(cardId).at(-1)?.narrative).toBe('edited through context');
+    latest.mes = 'late';
+    await expect(save()).rejects.toThrow();
+    expect(accept).toHaveBeenCalledTimes(1);
+    expect(log.readTurns(cardId).at(-1)?.narrative).toBe('edited through context');
   });
 
   it('rejects unsupported fields and incomplete writes with no side effects', async () => {
