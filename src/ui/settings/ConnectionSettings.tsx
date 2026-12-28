@@ -68,6 +68,13 @@ export function ConnectionSettings({
               }
               setStatusMsg('配对码已重置，旧设备登录会话已全部失效');
             }}
+            onCopyFallback={async (text) => {
+              const app = appRef.current;
+              if (!app) return false;
+              const res = await callAppTool(app, 'story_app_copy_clipboard', { text });
+              const sc = res?.structuredContent as { ok?: boolean } | undefined;
+              return Boolean(sc?.ok) && !res?.isError;
+            }}
           />
 
           <ImBridgeSettings
