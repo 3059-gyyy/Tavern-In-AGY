@@ -7,7 +7,6 @@ interface CatalogEntry {
   repoUrl: string;
   testedVersion: string;
   description: string;
-  limitation: string;
 }
 
 export interface ExtensionCatalogEntry extends CatalogEntry {
@@ -27,7 +26,6 @@ export const EXTENSION_CATALOG: readonly ExtensionCatalogEntry[] = [
     testedVersion: '2.2.2',
     testedCommit: '93dde3eb09f80099a8a218aa4d68293c09f9da71',
     description: '自动填表、同步世界书，支持历史快照与回滚。',
-    limitation: '首次补填历史可能分批请求模型，锁行拦截全部操作时插件可能报错。',
   },
   {
     name: '玉子手机',
@@ -36,7 +34,6 @@ export const EXTENSION_CATALOG: readonly ExtensionCatalogEntry[] = [
     testedVersion: '2.4.0',
     testedCommit: '6b8431bf63dfa462b1ae89d9ad576b05ad2785eb',
     description: '私聊、群聊、朋友圈和联系人管理，支持切档恢复。',
-    limitation: '语音合成和图片生成尚未连接真实服务验证。',
   },
   {
     name: '柏宝书',
@@ -44,8 +41,7 @@ export const EXTENSION_CATALOG: readonly ExtensionCatalogEntry[] = [
     repoUrl: 'https://github.com/baibai-git/ST-BaiBai-Book',
     testedVersion: '1.3.7',
     testedCommit: 'c0ecedb5c84fec74f4f485b14e88e39f39415df9',
-    description: '自动补摘、合并与恢复摘要，通过宏和命令检索历史。',
-    limitation: '请先配置摘要通道，否则可能中断发送。带数据新建对话未通过。',
+    description: '自动补摘、合并与恢复摘要，通过宏和命令检索历史。首次发送前请配置摘要通道。',
   },
   {
     name: '柏宝绘',
@@ -54,7 +50,6 @@ export const EXTENSION_CATALOG: readonly ExtensionCatalogEntry[] = [
     testedVersion: '0.3.10',
     testedCommit: '65350fa55077057fff80a38289641513ead2d11a',
     description: '自动生成绘图标签，支持正文配图、重绘和图库管理。',
-    limitation: '使用模拟 ComfyUI 验证，真实工作流和出图效果待验证。',
   },
   {
     name: '智绘姬',
@@ -63,7 +58,6 @@ export const EXTENSION_CATALOG: readonly ExtensionCatalogEntry[] = [
     testedVersion: '3.2.7',
     testedCommit: 'd2e42f527958b95ebbdab15edd2bce93a713f674',
     description: '自动生成绘图提示词，支持多图、重绘和批量导出。',
-    limitation: '已用模拟绘图服务验证即时显示和切档恢复，真实出图待验证。',
   },
   {
     name: '柚月の记忆',
@@ -72,7 +66,6 @@ export const EXTENSION_CATALOG: readonly ExtensionCatalogEntry[] = [
     testedVersion: '1.3.2',
     testedCommit: '1aae887e9aa4ec41cb4663b870bf8eb77f47747f',
     description: '管理记忆表格、主支线总结和人物关系，支持备份与回滚。',
-    limitation: '可手动召回向量记忆。预设和世界书中的插件宏、向量自动注入尚未支持。',
   },
 ];
 
@@ -85,7 +78,6 @@ export const HELPER_CATALOG: readonly HelperCatalogEntry[] = [
     communityUrl: 'https://discord.com/channels/1134557553011998840/1570292892340322344',
     testedVersion: '5.1.2',
     description: '全局助手脚本，支持改写 ST 请求、查看日志与保存设置。',
-    limitation: '上游流式回复会在收齐后显示。AGY 主窗请求尚未验证。',
   },
 ];
 

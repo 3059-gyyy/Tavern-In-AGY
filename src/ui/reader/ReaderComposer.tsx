@@ -6,6 +6,7 @@ import { ReaderToolbar, type ToolbarProps } from './ReaderToolbar';
 import type { ReaderControls } from './reader-controls';
 
 interface ReaderComposerProps {
+  visible: boolean;
   controls: ReaderControls;
   readOnly: boolean;
   companionMode: boolean;
@@ -19,10 +20,6 @@ interface ReaderComposerProps {
     sendTextToChat: (text: string) => void;
   };
   shortcuts: {
-    hostMountEnabled: boolean;
-    extMenuOpen: boolean;
-    extMenuHasItems: boolean;
-    setExtMenuOpen: Dispatch<SetStateAction<boolean>>;
     helperScripts?: CardFrontendPayload['helperScripts'];
     buttonOverrides: ReadonlyMap<string, TavernHelperScriptButton[]>;
     runtimeReady: boolean;
@@ -35,41 +32,28 @@ interface ReaderComposerProps {
 }
 
 export function ReaderComposer({
-  controls, readOnly, companionMode, mobileToolsOpen, setMobileToolsOpen, draft, shortcuts,
+  visible, controls, readOnly, companionMode, mobileToolsOpen, setMobileToolsOpen, draft, shortcuts,
   generationReceipt, toolbar, onRestore,
 }: ReaderComposerProps) {
   const { canMessage, waiting } = controls;
   const { composerRef, composerTextRef, composerText, setComposerText, sendTextToChat } = draft;
   const {
-    hostMountEnabled, extMenuOpen, extMenuHasItems, setExtMenuOpen, helperScripts, buttonOverrides,
+    helperScripts, buttonOverrides,
     runtimeReady, sendingRef, runtimeRef,
   } = shortcuts;
 
   function sendDraft() {
+    if (!visible) return;
     // 卡片脚本能通过 #send_textarea 写入后立刻点击 #send_but，React 此时可能尚未更新。
     setMobileToolsOpen(false);
     sendTextToChat(composerRef.current?.value ?? composerTextRef.current);
   }
 
   return (
-    <div id="send_form" className={companionMode
+    <div id="send_form" style={visible ? undefined : { display: 'none' }} className={companionMode
       ? `composer-dock${mobileToolsOpen ? ' cm-tools-open' : ''}`
       : 'composer-dock desktop-composer'}>
       <div id="qr--bar" className="script-shortcuts">
-        {hostMountEnabled && (
-          <button
-            type="button"
-            id="extensionsMenuButton"
-            className="btn btn-xs"
-            title="打开宿主扩展菜单 (#extensionsMenu)"
-            aria-expanded={extMenuOpen}
-            hidden={!extMenuHasItems}
-            style={extMenuHasItems ? undefined : { display: 'none' }}
-            onClick={() => setExtMenuOpen((v) => !v)}
-          >
-            🧩 扩展菜单
-          </button>
-        )}
         {helperScripts?.flatMap(script => {
           if (!script.enabled || script.button?.enabled === false || !script.id) return [];
           const id = script.id;
@@ -138,7 +122,7 @@ export function ReaderComposer({
         <button
           id="send_but"
           className="btn btn-primary composer-send"
-          disabled={controls.blockSend}
+          disabled={!visible || controls.blockSend}
           style={companionMode ? { opacity: composerText.trim() ? 1 : 0.65 } : undefined}
           onClick={sendDraft}
         >

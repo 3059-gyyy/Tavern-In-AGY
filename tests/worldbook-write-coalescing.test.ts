@@ -119,6 +119,33 @@ describe('worldbook write diffing, coalescing, and server no-op guards', () => {
     queue.dispose();
   });
 
+  it('waits for active and coalesced writes before switching cards, surfaces failure and recovers', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const persisted: number[] = [];
+    const queue = createWorldbookWriteQueue<number>(async batch => {
+      persisted.push(batch.entries[0]);
+      if (batch.entries[0] === 1) {
+        await gate;
+        throw Error('write failed');
+      }
+    }, 60000);
+    const enqueue = (n: number) => queue.enqueue({ bookName: 'Atlas', cardId: 'A', allowEmpty: false, entries: [n] });
+    enqueue(1);
+    queue.flush();
+    enqueue(2);
+    const waiting = queue.flushAndWait();
+    enqueue(3);
+    expect(persisted).toEqual([1]);
+    release();
+    await expect(waiting).rejects.toThrow('write failed');
+    expect(persisted).toEqual([1, 3]);
+    enqueue(4);
+    await queue.flushAndWait();
+    expect(persisted).toEqual([1, 3, 4]);
+    queue.dispose();
+  });
+
   it('ignores Go/host alphabetical key reordering vs Zod schema key order in runRegisteredSchemas and statSync', () => {
     expect(stableStringify({ z: 1, a: { c: 3, b: 2, u: undefined } })).toBe(
       stableStringify({ a: { b: 2, c: 3 }, z: 1 }),

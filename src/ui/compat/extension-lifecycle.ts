@@ -21,7 +21,7 @@ interface ExtensionBundle {
 }
 
 export interface ExtensionHost {
-  readModules(id: string): Promise<ExtensionBundle>;
+  readModules(id: string, signal: AbortSignal): Promise<ExtensionBundle>;
   beginExtensionCapture(id: string): { finish(): void; dispose(): void };
   publish(statuses: Record<string, ManagedExtensionStatus>, loaded: string[]): void;
   ready(): Promise<void>;
@@ -111,7 +111,29 @@ export class ManagedExtensionRuntime {
   private initialized = false;
   private generation = 0;
   private queue = Promise.resolve();
+  private pendingRead?: AbortController;
   private desired = new Map<string, string>();
+
+  // 分片下载和入口执行共用队列。取消时让 RPC 停止读后续分片，
+  // 即使宿主没有回执，也不能把下一次启停和发送堵在旧请求后面。
+  private async readBundle(host: ExtensionHost, id: string) {
+    const controller = new AbortController();
+    this.pendingRead = controller;
+    const { signal } = controller;
+    try {
+      const read = host.readModules(id, signal);
+      const canceled = new Promise<never>((_, reject) => {
+        if (signal.aborted) reject(signal.reason);
+        else signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+      return await timed('读取扩展模块', Promise.race([read, canceled]), 30000);
+    } catch (error) {
+      controller.abort();
+      throw error;
+    } finally {
+      this.pendingRead = undefined;
+    }
+  }
 
   private generationInterceptors() {
     const interceptors: GenerationInterceptor[] = [];
@@ -133,6 +155,7 @@ export class ManagedExtensionRuntime {
 
   reconcile(list: Extension[], enabled: boolean, host: ExtensionHost) {
     const current = ++this.generation;
+    this.pendingRead?.abort();
     const { ordered, blocked, dependencies } = planExtensionActivation(enabled ? list : []);
     const wanted = new Map(ordered.map(ext => [ext.id, extensionRevision(ext)]));
     this.desired = wanted;
@@ -177,12 +200,14 @@ export class ManagedExtensionRuntime {
         if (missing.length) {
           statuses.set(id, { state: 'missing', message: `依赖未激活：${missing.join('、')}` });
         } else {
+          let executing = false;
           try {
-            const bundle = await timed('读取扩展模块', host.readModules(id), 30000);
+            const bundle = await this.readBundle(host, id);
             if (current !== this.generation) return;
             if (bundle.info && (!bundle.info.enabled || extensionRevision(bundle.info) !== extensionRevision(ext))) {
               throw new Error('扩展清单已变化，请刷新侧栏');
             }
+            executing = true;
             const instance = await this.activate(ext, bundle, host);
             if (this.desired.get(id) !== wanted.get(id)) {
               await this.stop(instance, false);
@@ -193,7 +218,7 @@ export class ManagedExtensionRuntime {
             this.disabled.delete(id);
             statuses.set(id, { state: 'ready' });
           } catch (error) {
-            if (current !== this.generation && !this.desired.has(id)) return;
+            if (current !== this.generation && (!executing || !this.desired.has(id))) return;
             const message = describe(error);
             this.failed.set(id, { revision: extensionRevision(ext), message });
             statuses.set(id, { state: 'failed', message });
@@ -280,6 +305,7 @@ export class ManagedExtensionRuntime {
 
   dispose() {
     ++this.generation;
+    this.pendingRead?.abort();
     this.desired.clear();
     for (const instance of this.active.values()) instance.dispose();
     this.active.clear();

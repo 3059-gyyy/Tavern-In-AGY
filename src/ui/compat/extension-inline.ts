@@ -1,3 +1,4 @@
+import { collectExtensionFrameEdits } from './extension-frame';
 import { collectUmdLoaderEdits } from './extension-umd';
 import { scanModuleImportExportStatements, collectDeclaredExportBindings } from './extension-parser';
 import type { createExtensionSources } from './extension-sources';
@@ -217,6 +218,7 @@ export function createInlineCompiler(graphId: string, sources: ReturnType<typeof
 
     const edits: Array<{ start: number; end: number; replacement: string }> = [
       ...collectSourceMapStripEdits(src, analysis.nonCodeSpans),
+      ...collectExtensionFrameEdits(src, sources.origin),
       ...(!isSyntheticBlobModule ? collectUmdLoaderEdits(src) : []),
     ];
 

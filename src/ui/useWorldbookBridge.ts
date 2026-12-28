@@ -190,21 +190,13 @@ export function useWorldbookBridge({
 
   persistWorldbookBatchRef.current = async ({ bookName, entries, allowEmpty, cardId }) => {
     const app = appRef.current;
-    if (!app) return;
-    invalidateWorldbookCache(bookName);
     try {
+      if (!app) throw new Error('酒馆面板尚未连接');
       const serialized = JSON.stringify(entries);
       let replaceArgs: Record<string, unknown>;
       if (serialized.length > 240_000) {
         const staged = await stageUploadText(serialized, '世界书 ' + bookName);
-        if (!staged) {
-          setStatusMsg((prev) =>
-            prev.startsWith('上传失败') || prev.startsWith('分片上传失败')
-              ? prev
-              : `操作失败: 世界书 ${bookName} 上传未完成`,
-          );
-          return;
-        }
+        if (!staged) throw new Error(`世界书 ${bookName} 上传未完成`);
         replaceArgs = staged.uploadId
           ? { bookName, uploadId: staged.uploadId, allowEmpty, cardId, receiptOnly: true }
           : { bookName, entries, allowEmpty, cardId, receiptOnly: true };
@@ -218,8 +210,7 @@ export function useWorldbookBridge({
             .map((c) => ('text' in c && typeof c.text === 'string' ? c.text : ''))
             .filter(Boolean)
             .join(' ') || '未知工具错误';
-        setStatusMsg(`操作失败: ${errText}`);
-        return;
+        throw new Error(errText);
       }
       const receipt = res?.structuredContent as
         | {
@@ -234,47 +225,50 @@ export function useWorldbookBridge({
           }
         | undefined;
       if (receipt?.changed === false) return;
-      if (receipt?.saved) {
-        setData((current) => {
-          if (!current) return current;
-          if (receipt.embeddedCardId) {
-            return {
-              ...current,
-              cards: current.cards.map((card) =>
-                card.id === receipt.embeddedCardId
-                  ? {
-                      ...card,
-                      embeddedLorebookCount: receipt.entryCount ?? card.embeddedLorebookCount,
-                      embeddedLorebookEntries: receipt.embeddedEntries ?? card.embeddedLorebookEntries,
-                    }
-                  : card,
-              ),
-            };
-          }
-          if (receipt.bookId) {
-            return {
-              ...current,
-              lorebooks: current.lorebooks.map((book) =>
-                book.id === receipt.bookId
-                  ? {
-                      ...book,
-                      entryCount: receipt.entryCount ?? book.entryCount,
-                      constantCount: receipt.constantCount ?? book.constantCount,
-                    }
-                  : book,
-              ),
-            };
-          }
-          return current;
-        });
-      }
+      if (!receipt?.saved) throw new Error(`世界书 ${bookName} 保存未确认`);
+      // 上传和分片期间其他扩展可能仍读到旧文档。等回执后、发更新事件之前再清缓存。
+      invalidateWorldbookCache(bookName);
+      setData((current) => {
+        if (!current) return current;
+        if (receipt.embeddedCardId) {
+          return {
+            ...current,
+            cards: current.cards.map((card) =>
+              card.id === receipt.embeddedCardId
+                ? {
+                    ...card,
+                    embeddedLorebookCount: receipt.entryCount ?? card.embeddedLorebookCount,
+                    embeddedLorebookEntries: receipt.embeddedEntries ?? card.embeddedLorebookEntries,
+                  }
+                : card,
+            ),
+          };
+        }
+        if (receipt.bookId) {
+          return {
+            ...current,
+            lorebooks: current.lorebooks.map((book) =>
+              book.id === receipt.bookId
+                ? {
+                    ...book,
+                    entryCount: receipt.entryCount ?? book.entryCount,
+                    constantCount: receipt.constantCount ?? book.constantCount,
+                  }
+                : book,
+            ),
+          };
+        }
+        return current;
+      });
       try {
         await eventSource.emit(ST_EVENT_TYPES.WORLDINFO_UPDATED, bookName, entries);
       } catch (err) {
         handleScriptError('runtime', String(err));
       }
     } catch (err) {
-      setStatusMsg(`操作失败: ${String(err)}`);
+      setStatusMsg(previous => previous.startsWith('上传失败') || previous.startsWith('分片上传失败')
+        ? previous : `操作失败: ${String(err)}`);
+      throw err;
     }
   };
 
@@ -317,5 +311,6 @@ export function useWorldbookBridge({
   return {
     loadWorldInfo, saveWorldInfo, deleteWorldInfo, reloadWorldInfoEditor, persistWorldbook, invalidateWorldbookCache,
     handleGetWorldbook, handleReplaceWorldbook,
+    flushWorldbookWrites: worldbookWriteQueue.flushAndWait,
   };
 }

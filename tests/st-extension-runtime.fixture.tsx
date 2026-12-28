@@ -99,6 +99,7 @@ const reads: string[] = [];
 let settings = { saved: 42, clicks: 0 };
 let settingsReads = 0;
 let releasePhoto: (() => void) | undefined;
+let avatarReads = 0;
 Object.assign(App.prototype, {
   async connect() {}, async close() {}, getHostCapabilities() { return { message: {} }; },
   getHostContext() { return {}; }, async sendSizeChanged() {},
@@ -117,6 +118,10 @@ Object.assign(App.prototype, {
     if (action === 'story_app_save_extension_settings') {
       settings = JSON.parse(params.jsonText);
       return { structuredContent: { ok: true } };
+    }
+    if (action === 'story_app_card_avatars') {
+      avatarReads++;
+      return { structuredContent: { avatars: [{ id: 'fixture', dataUrl: 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==' }] } };
     }
     if (action === 'story_app_st_media' && params.action === 'read') {
       const gallery = params.kind === 'images' && params.folder === 'Gallery' && ['photo.svg', 'pending.svg'].includes(params.filename);
@@ -154,7 +159,8 @@ Object.assign(App.prototype, {
     return { structuredContent: {
       config: { enabled: true, activeCardId: 'fixture', userName: 'User' }, activeChatSlot: 'default',
       cards: [{ id: 'fixture', name: 'Fixture', firstMessage: 'Start' }],
-      sessionState: { affection: 0, inventory: [] }, latestOptions: [], presets: [], lorebooks: [], storyTurns: [], statData: {},
+      sessionState: { affection: 0, inventory: [] }, latestOptions: [], presets: [], lorebooks: [], statData: {},
+      storyTurns: [{ index: 1, turnId: 't1', createdAt: '2026-10-10T10:00:00.000Z', userMessage: 'go', narrative: 'probe floor' }],
       managedExtensions: extensions,
     } };
   },
@@ -203,6 +209,30 @@ async function run() {
   first.render(<AppView />);
   await until(() => state.log.includes('ready'));
   await until(() => get('probe-action'));
+  const menuSlot = get('extensionsMenu')!;
+  const trigger = get('extensionsMenuButton')!;
+  const panel = get('reader-extensions')!;
+  const entry = document.createElement('a');
+  entry.className = 'list-group-item';
+  entry.textContent = 'Menu action';
+  let selections = 0;
+  entry.onclick = event => {
+    event.stopPropagation();
+    selections++;
+    menuSlot.style.display = 'none';
+  };
+  check(trigger.hidden && trigger.previousElementSibling?.classList.contains('composer-replay'), 'empty menu or wrong position');
+  menuSlot.append(entry);
+  await until(() => !trigger.hidden);
+  trigger.click();
+  await until(() => panel.matches(':popover-open'));
+  entry.click();
+  await until(() => !panel.matches(':popover-open'));
+  trigger.click();
+  await until(() => entry.getClientRects().length);
+  check(selections === 1, 'duplicate menu action');
+  entry.remove();
+  await until(() => trigger.hidden && !panel.matches(':popover-open'));
   const inline = document.createElement('script');
   inline.type = 'module';
   inline.textContent = 'import(' + JSON.stringify(location.origin + '/scripts/world-info.js') +
@@ -279,6 +309,16 @@ async function run() {
   await until(() => (content.nextElementSibling as HTMLImageElement)?.naturalWidth === 7);
   content.innerHTML = '<img src="/user/media/files/thumb.svg?rev=1"/><img src="/user/media/images/Gallery/photo.svg"/>';
   await until(() => Array.from(content.querySelectorAll('img')).every(img => img.naturalWidth === 11));
+  // A template can render a card avatar and reuse that node for a gallery image.
+  const previousReads = avatarReads;
+  content.innerHTML = '<img src="/characters/Fixture.png"/>';
+  const preview = content.querySelector('img')!;
+  await until(() => preview.naturalWidth === 1);
+  preview.setAttribute('src', '/user/images/Gallery/photo.svg');
+  await until(() => preview.naturalWidth === 11);
+  preview.setAttribute('src', base + 'icon.svg');
+  await until(() => preview.naturalWidth === 7);
+  check(avatarReads === previousReads + 1, 'repeated avatar fetch');
   const lateHost = document.body.appendChild(document.createElement('div'));
   await wait(20);
   const lateRoot = lateHost.attachShadow({ mode: 'open' });
@@ -298,13 +338,21 @@ async function run() {
   check(!button.getClientRects().length && get('send_textarea'), 'not a cold start on the reader');
   check(state.log.join(',') === 'legacy,modern entry,modern active,initialized,ready,modern ready', 'startup order');
   check(!reads.includes('blocked') && !get('failed-control') && !context().SlashCommandParser.commands['failed-command'], 'failed extension leaked');
+  const form = get('send_form')!;
+  const quick = get('qr--bar')!.appendChild(document.createElement('button'));
+  const floor = Array.from(document.querySelectorAll('#chat .mes_text')).find(el => el.textContent?.includes('probe floor'));
+  check(floor, 'missing reader floor');
+  const panelNode = floor!.appendChild(document.createElement('span'));
   for (let i = 0; i < 2; ++i) {
     await tab('设置');
+    check(!form.getClientRects().length && (get('send_but') as HTMLButtonElement)?.disabled, 'background send enabled');
     await tab('扩展与插件');
     check(get('probe-action') === button && get('extensions_settings2') === slot && button.getClientRects().length, 'lost controls');
     check(document.querySelector('[data-state="missing"]') && document.querySelector('[data-state="failed"]'), 'missing statuses');
     button.click();
     await tab('正文');
+    check(form === get('send_form') && quick.isConnected && panelNode.isConnected && form.getClientRects().length,
+      'lost extension controls in the reader');
   }
   check(state.actions === 2 && reads.filter(id => id === 'legacy').length === 1, 'duplicate handlers');
   await until(() => settings.clicks === 2);

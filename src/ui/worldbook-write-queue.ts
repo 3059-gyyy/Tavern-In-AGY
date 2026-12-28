@@ -8,6 +8,7 @@ export interface WorldbookWriteBatch<TEntry = unknown> {
 export interface WorldbookWriteQueue<TEntry = unknown> {
   enqueue: (batch: WorldbookWriteBatch<TEntry>) => void;
   flush: () => void;
+  flushAndWait: () => Promise<void>;
   dispose: () => void;
 }
 
@@ -25,10 +26,12 @@ export function createWorldbookWriteQueue<TEntry>(
   let timer: ReturnType<typeof setTimeout> | null = null;
   let inFlight = false;
   let disposed = false;
+  const waiters: Array<{ resolve: () => void; reject: (error: unknown) => void }> = [];
 
   const drain = async () => {
     if (inFlight) return;
     inFlight = true;
+    let failure: { error: unknown } | undefined;
     try {
       while (pending.size > 0) {
         const nextEntry = pending.entries().next().value as [string, WorldbookWriteBatch<TEntry>] | undefined;
@@ -37,12 +40,17 @@ export function createWorldbookWriteQueue<TEntry>(
         pending.delete(key);
         try {
           await persist(batch);
-        } catch {
-          // Caller handles error reporting inside persist; never wedge the queue.
+        } catch (error) {
+          // 一次失败不能堵住其余书的保存，但等待切卡的调用方必须知道发生过失败。
+          failure ??= { error };
         }
       }
     } finally {
       inFlight = false;
+      for (const waiter of waiters.splice(0)) {
+        if (failure) waiter.reject(failure.error);
+        else waiter.resolve();
+      }
       if (pending.size > 0 && !timer && !disposed) {
         void drain();
       }
@@ -83,5 +91,14 @@ export function createWorldbookWriteQueue<TEntry>(
     }
   };
 
-  return { enqueue, flush, dispose };
+  // 在切卡 RPC 前等到旧卡的写入回执。切卡成功后 MCP 会拒绝旧卡的写入。
+  const flushAndWait = () => {
+    if (!inFlight && !pending.size) return Promise.resolve();
+    return new Promise<void>((resolve, reject) => {
+      waiters.push({ resolve, reject });
+      flush();
+    });
+  };
+
+  return { enqueue, flush, flushAndWait, dispose };
 }

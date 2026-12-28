@@ -16,11 +16,12 @@ export interface ToolbarProps {
   prepareReplay: (turn: StoryTurnItem | undefined) => void;
   handleSelectDirectorSubagent: (value: string) => void;
   switchingWriter: boolean;
+  extensionMenu?: boolean;
 }
 
 export function ReaderToolbar({
   data, appRef, hasCard, statusMsg, setStatusMsg, callTool, handleImportChatHistory, prepareReplay,
-  handleSelectDirectorSubagent, switchingWriter, companionMode, controls, onRestore,
+  handleSelectDirectorSubagent, switchingWriter, extensionMenu, companionMode, controls, onRestore,
 }: ToolbarProps & { companionMode: boolean; controls: ReaderControls; onRestore: () => void }) {
   const { canMessage, rollingBack } = controls;
   const activeSlot = data.chatSlots?.find(slot => slot.slotId === (data.activeChatSlot || 'default'));
@@ -138,6 +139,14 @@ export function ReaderToolbar({
           {companionMode ? '↻ ' : <ReaderIcon name="replay" />}
           {rollingBack ? '撤回中...' : '重Roll本楼'}
         </button>
+        {extensionMenu !== undefined && (
+          <button type="button" id="extensionsMenuButton" className="reader-menu-trigger composer-extensions"
+            title="扩展菜单" aria-label="扩展菜单" popoverTarget="reader-extensions" hidden={!extensionMenu}>
+            <ReaderIcon name="extensions" />
+            <span>扩展<span className="extension-menu-suffix">菜单</span></span>
+            <ReaderIcon name="down" />
+          </button>
+        )}
       </div>
 
       <div className="composer-toolbar-group">

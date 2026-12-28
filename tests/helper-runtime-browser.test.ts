@@ -55,6 +55,10 @@ it.skipIf(!chrome)('shows extension toast messages without blocking sidebar cont
   await runBrowserFixture('tests/host-toast.fixture.tsx');
 }, 60_000);
 
+it.skipIf(!chrome)('activates managed modules inside cross-origin srcdoc and blob sidebars', async () => {
+  await runBrowserFixture('tests/extension-frame.fixture.ts');
+}, 60_000);
+
 async function runBrowserFixture(entry: string) {
   const bundle = await build({
     configFile: false,

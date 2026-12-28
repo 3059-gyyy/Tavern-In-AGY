@@ -38,8 +38,7 @@
   line-height: 1.55;
 }
 
-.extension-catalog .extension-catalog-note,
-.extension-catalog .extension-catalog-limit {
+.extension-catalog .extension-catalog-note {
   color: var(--ink-quote-text);
   font-size: 12px;
 }

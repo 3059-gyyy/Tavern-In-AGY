@@ -1,3 +1,4 @@
+import { collectExtensionFrameEdits } from './extension-frame';
 import { createUmdImporter } from './extension-umd';
 import { getCapturedBlobForUrl } from '../export-bridge';
 import { base64ToUint8Array, encodeUtf8ToBase64 } from './binary';
@@ -175,6 +176,7 @@ function buildManagedExtensionModuleGraphInternal(
 
       const edits: Array<{ start: number; end: number; replacement: string }> = [
         ...collectSourceMapStripEdits(src, analysis.nonCodeSpans),
+        ...collectExtensionFrameEdits(src, origin),
       ];
       let needsStStub = false;
       let needsGraphRuntime = cycleTargetModules.has(modRel);

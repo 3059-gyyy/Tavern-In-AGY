@@ -25,7 +25,7 @@ interface ManagedExtensionOptions {
   latestDataForProxyRef: RefObject<BootstrapData | null>;
   setStatusMsg: (message: string) => void;
   hostMountEnabled: boolean;
-  waitingForHelper: boolean;
+  waitingForHelper: false | 'frontend' | 'iframe';
   settingsState: 'loading' | 'ready' | 'failed';
   eventSource: ReturnType<typeof createContextEventSource>;
   stageUploadText: StageUpload;
@@ -37,14 +37,16 @@ export function useManagedExtensions(
   { appRef, data, setData, latestDataForProxyRef, setStatusMsg, hostMountEnabled, waitingForHelper, settingsState, eventSource, stageUploadText, beginExtensionCapture }: ManagedExtensionOptions,
 ) {
   const { runtime, hostMountEnabledRef } = session;
-  // 只在启动时等助手。部分卡片前端加载失败时仍允许不依赖助手的扩展启动。
-  const [helperTimeout, setHelperTimeout] = useState(false);
+  // AGY 仍在分片读取卡片时还没有助手 iframe，不能提前耗尽其挂载时间。
+  // 读取失败由 App 直接放行。宿主不响应时保留有界等待，避免卡住发送。
+  const [helperTimeout, setHelperTimeout] = useState<typeof waitingForHelper>(false);
   useEffect(() => {
-    if (!waitingForHelper) { setHelperTimeout(false); return; }
-    const timer = window.setTimeout(() => setHelperTimeout(true), 4000);
+    setHelperTimeout(false);
+    if (!waitingForHelper) return;
+    const timer = window.setTimeout(() => setHelperTimeout(waitingForHelper), waitingForHelper === 'frontend' ? 30000 : 4000);
     return () => window.clearTimeout(timer);
   }, [waitingForHelper]);
-  const helperPending = waitingForHelper && !helperTimeout;
+  const helperPending = !!waitingForHelper && waitingForHelper !== helperTimeout;
   const activation = useRef<{ ready: Promise<void>; finish: () => void } | null>(null);
   // 下载可能跨越设置页切换。与扩展列表一起保留状态，避免重复发起安装。
   const [installingCatalogUrl, setInstallingCatalogUrl] = useState<string | null>(null);
@@ -80,9 +82,9 @@ export function useManagedExtensions(
     void runtime.reconcile(all, enabled, {
       origin: new URL(resolveEffectiveHostBaseUrl(document.baseURI, window.origin)).origin,
       beginExtensionCapture,
-      readModules: async id => {
+      readModules: async (id, signal) => {
         if (!app || !hostMountEnabledRef.current) throw new Error('已关闭扩展挂载');
-        const res = await callAppTool(app, 'story_app_managed_extension', { action: 'readModules', id });
+        const res = await callAppTool(app, 'story_app_managed_extension', { action: 'readModules', id }, { signal });
         const sc = res?.structuredContent as {
           ok?: boolean; info?: ManagedExtensionInfo; entryJsFile?: string;
           modules?: Record<string, string>; css?: string;

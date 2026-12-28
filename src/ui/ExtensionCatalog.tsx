@@ -28,7 +28,6 @@ function CatalogSource({ entry }: { entry: ExtensionCatalogEntry | HelperCatalog
         ) : <span>{version}</span>}
       </div>
       <p>{entry.description}</p>
-      <p className="extension-catalog-limit">{entry.limitation}</p>
     </>
   );
 }

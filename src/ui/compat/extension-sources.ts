@@ -174,5 +174,5 @@ export function createExtensionSources(ext: { id: string; jsFile: string }, modu
     return { postOrder, cyclicBackEdges, cycleTargetModules, prereqReadyDeps };
   };
 
-  return { ext, entryRel, normalizedModules, classify, getParsed, discoverStaticSubgraph };
+  return { ext, origin: origin ?? 'https://tavern.local', entryRel, normalizedModules, classify, getParsed, discoverStaticSubgraph };
 }

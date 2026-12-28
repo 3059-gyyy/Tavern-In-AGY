@@ -49,6 +49,7 @@ import { ReaderStream } from './reader/ReaderStream';
 import { chatSlotSummary } from '../core/chat-slots';
 import { createMessageFormatter } from './compat/message-formatting';
 import { useReaderScroll } from './reader/useReaderScroll';
+import { ReaderExtensionMenu } from './reader/ReaderExtensionMenu';
 import { ReaderComposer } from './reader/ReaderComposer';
 import { readerControls } from './reader/reader-controls';
 import { useReaderEdits } from './reader/useReaderEdits';
@@ -165,9 +166,7 @@ export function AppView() {
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const composerTextRef = useRef<string>('');
   const [data, setData] = useState<BootstrapData | null>(null);
-  const [extMenuOpen, setExtMenuOpen] = useState(false);
   const [extMenuHasItems, setExtMenuHasItems] = useState(false);
-  const extMenuRef = useRef<HTMLDivElement | null>(null);
   const slashRegistry = useMemo(createHostSlashCommandRegistry, []);
   const latestDataForProxyRef = useRef<BootstrapData | null>(null);
   latestDataForProxyRef.current = data;
@@ -800,6 +799,10 @@ export function AppView() {
   }, []);
 
   const hasRealChatData = Boolean(data && !data.panelPreview);
+  const hostMountEnabled = !companionMode && Boolean(data) && !data!.panelPreview && data!.config.allowHostDomHelperMount !== false;
+  const hasManagedExtensions = hostMountEnabled && data?.managedExtensions?.some(ext => ext.enabled);
+  // ST 扩展会长期持有楼层和输入区节点，切页时卸载会丢失按钮、监听和插图。
+  const keepReader = tab === 'chat' || hasManagedExtensions;
 
   useEffect(() => {
     const el = composerRef.current;
@@ -814,7 +817,7 @@ export function AppView() {
       el.removeEventListener('input', onNativeInput);
       el.removeEventListener('change', onNativeInput);
     };
-  }, [tab, hasRealChatData, companionNeedsPair]);
+  }, [keepReader, hasRealChatData, companionNeedsPair]);
 
   // Reset pagination when switching active card or chat slot
   useEffect(() => {
@@ -1062,12 +1065,18 @@ export function AppView() {
     try {
       // 扩展可能已改动消息附加字段，还在等自己的延迟保存。离开旧档前只刷附加数据，
       // 不把预览或生成过程中临时修改的正文写入历史。
-      if (hasManagedExtensions && cardKey && (name === 'story_app_new_chat_slot' ||
+      const leavingCard = cardKey && (
+        (name === 'story_app_update_config' && 'activeCardId' in args && args.activeCardId !== cardKey) ||
+        (name === 'story_app_import_card' && (args.setActive || args.replaceCardId === cardKey)) ||
+        (name === 'story_app_delete_asset' && args.kind === 'card' && args.id === cardKey)
+      );
+      if (hasManagedExtensions && cardKey && (leavingCard || name === 'story_app_new_chat_slot' ||
           name === 'story_app_import_chat_history' ||
-          (name === 'story_app_switch_chat_slot' && args.slotId !== slotKey) ||
-          (name === 'story_app_update_config' && 'activeCardId' in args && args.activeCardId !== cardKey))) {
+          (name === 'story_app_switch_chat_slot' && args.slotId !== slotKey))) {
         await metadata.flushBeforeSwitch();
       }
+      // MCP 只允许保存当前角色的内嵌书，切卡回执后再刷新队列已经太晚。
+      if (leavingCard) await flushWorldbookWrites();
       const isPresetMutation =
         name === 'story_app_bootstrap' ||
         name.includes('preset') ||
@@ -1620,9 +1629,7 @@ export function AppView() {
     activeCard?.id, activePreset?.id, activeCard?.helperScripts, activePreset?.helperScripts,
     data?.globalHelperScripts?.filter(script => script.enabled),
   ]), [activeCard, activePreset, data?.globalHelperScripts]);
-  const hostMountEnabled = !companionMode && Boolean(data) && !data!.panelPreview && data!.config.allowHostDomHelperMount !== false;
   // 普通卡没有脚本时，托管扩展也可以通过同一个后台 iframe 访问角色和世界书。
-  const hasManagedExtensions = hostMountEnabled && data?.managedExtensions?.some(ext => ext.enabled);
   const extensionHelper = Boolean(hasManagedExtensions && activeCard);
   const needsFrontend = !data?.panelPreview && Boolean(
     extensionHelper ||
@@ -2347,28 +2354,10 @@ export function AppView() {
     updateManagedExtension, updateAllManagedExtensions, deleteManagedExtension,
   } = useManagedExtensions(extensionSession, {
     appRef, data, setData, latestDataForProxyRef, setStatusMsg, eventSource, stageUploadText, beginExtensionCapture,
-    hostMountEnabled, settingsState, waitingForHelper: extensionHelper && !runtimeReady,
+    hostMountEnabled, settingsState,
+    waitingForHelper: !extensionHelper || failedFrontendSig === enabledHelperSig ? false
+      : !frontend ? 'frontend' : !runtimeReady ? 'iframe' : false,
   });
-
-  useEffect(() => {
-    if (!hostMountEnabled || tab !== 'chat') {
-      setExtMenuHasItems(false);
-      setExtMenuOpen(false);
-      return;
-    }
-    const el = extMenuRef.current;
-    if (!el) return;
-    const sync = () => {
-      const hasItems = el.childElementCount > 0 || Boolean(el.textContent?.trim());
-      setExtMenuHasItems(hasItems);
-      if (!hasItems) setExtMenuOpen(false);
-    };
-    sync();
-    if (typeof MutationObserver === 'undefined') return;
-    const observer = new MutationObserver(sync);
-    observer.observe(el, { childList: true, subtree: true, characterData: true });
-    return () => observer.disconnect();
-  }, [hostMountEnabled, tab, hasRealChatData, companionNeedsPair]);
 
   const cardRegexRevision = activeCard?.regexRevision;
 
@@ -2659,7 +2648,7 @@ export function AppView() {
 
   const {
     loadWorldInfo, saveWorldInfo, deleteWorldInfo, reloadWorldInfoEditor, persistWorldbook, invalidateWorldbookCache,
-    handleGetWorldbook, handleReplaceWorldbook,
+    handleGetWorldbook, handleReplaceWorldbook, flushWorldbookWrites,
   } = useWorldbookBridge({
     appRef, cardKey, slotKey, setData, setStatusMsg, stageUploadText, worldbookCacheRef,
     syncWorldbookNamesState, collectAvailableWorldbookNames, eventSource, scheduleBootstrapSync, handleScriptError,
@@ -3531,7 +3520,7 @@ export function AppView() {
 
         </>
       )}
-      {(tab === 'chat' || panelScope) && (
+      {(keepReader || panelScope) && (
         <ReaderStream
           visible={tab === 'chat'}
           view={{
@@ -3574,27 +3563,10 @@ export function AppView() {
           setTab={setTab}
         />
       )}
-      {hostMountEnabled && (
-        <div
-          ref={extMenuRef}
-          id="extensionsMenu"
-          hidden={tab !== 'chat' || !extMenuOpen || !extMenuHasItems}
-          style={{
-            display: tab === 'chat' && extMenuOpen && extMenuHasItems ? 'flex' : 'none',
-            flexDirection: 'column',
-            gap: 4,
-            padding: '6px 8px',
-            marginBottom: 4,
-            borderRadius: 6,
-            border: '1px solid var(--border, rgba(128,128,128,.25))',
-            background: 'var(--bg-card, rgba(0,0,0,.06))',
-            maxHeight: 220,
-            overflowY: 'auto',
-          }}
-        />
-      )}
-      {tab === 'chat' && (
+      {hostMountEnabled && <ReaderExtensionMenu inChat={tab === 'chat'} onItemsChange={setExtMenuHasItems} />}
+      {keepReader && (
         <ReaderComposer
+          visible={tab === 'chat'}
           controls={controls}
           readOnly={readOnly}
           companionMode={companionMode}
@@ -3602,12 +3574,12 @@ export function AppView() {
           setMobileToolsOpen={setMobileToolsOpen}
           draft={{ composerRef, composerTextRef, composerText, setComposerText, sendTextToChat }}
           shortcuts={{
-            hostMountEnabled, extMenuOpen, extMenuHasItems, setExtMenuOpen,
             helperScripts: frontend?.helperScripts, buttonOverrides, runtimeReady, sendingRef, runtimeRef,
           }}
           generationReceipt={generationReceipt?.scope === proxyScope ? generationReceipt : undefined}
           toolbar={{
             data, hasCard: Boolean(activeCard), statusMsg, setStatusMsg, callTool, appRef,
+            extensionMenu: hostMountEnabled ? extMenuHasItems : undefined,
             handleImportChatHistory, prepareReplay, handleSelectDirectorSubagent,
             switchingWriter: enhancedConfirmBusy || subagentSwitching,
           }}

@@ -169,4 +169,28 @@ describe('managed ST manifest and lifecycle', () => {
     await Promise.all([loading, off]);
     expect(log).toEqual(['ready']);
   });
+
+  it('releases the activation queue when a disabled extension is still fetching chunks', async () => {
+    const { host, log, readModules, last } = fixture({ other: 'globalThis.lifecycleTrace.push("other")' });
+    let signal: AbortSignal | undefined;
+    let release!: () => void;
+    readModules.mockImplementationOnce(async (_id, abort) => {
+      signal = abort;
+      await new Promise<void>(resolve => { release = resolve; });
+      return { modules: { 'index.js': 'globalThis.lifecycleTrace.push("disabled")' } };
+    });
+    const loading = runtime.reconcile([ext('slow')], true, host);
+    await Promise.resolve();
+    const changed = runtime.reconcile([ext('other')], true, host);
+    try {
+      expect(signal?.aborted).toBe(true);
+      // 即使宿主未响应取消通知，新的扩展也能立即启动。
+      await changed;
+      expect(last()[1]).toEqual(['other']);
+    } finally {
+      release();
+      await Promise.all([loading, changed]);
+    }
+    expect(log).toEqual(['start other', 'other', 'finish other', 'ready']);
+  });
 });

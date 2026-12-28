@@ -200,13 +200,21 @@ export class ExtensionResources {
     }
   }
 
-  // 脚本必须在插入前处理。模板生成的图片和样式只观察新增节点，
-  // 不改写 innerHTML / insertAdjacentHTML，也不重新扫描原有兄弟节点。
+  // 脚本必须在插入前处理。模板可能直接生成头像，图库也会复用已有的 img 切换资源。
+  // 这里只观察新增节点和 src 变更，不改写 innerHTML、setAttribute 或重新扫描兄弟节点。
   private observeMarkup() {
     const watch = new MutationObserver(records => {
       if (!this.owners.size) return;
-      const selector = 'img[src*="user/"],img[src*="/extensions/"],link[href*="/extensions/"]';
+      const selector = 'img[src*="user/"],img[src*="characters/"],img[src*="/extensions/"],link[href*="/extensions/"]';
       for (const record of records) {
+        if (record.type === 'attributes') {
+          const image = record.target;
+          // 加载中会移除 src，完成后写入 data: 或 blob:。这两步都不用再次接管。
+          if (!(image instanceof HTMLImageElement)) continue;
+          const src = image.getAttribute('src');
+          if (src && !/^(?:data|blob):/i.test(src) && image.matches(selector)) this.prepareElement(image);
+          continue;
+        }
         for (const node of record.addedNodes) {
           if (!(node instanceof Element)) continue;
           if (node.matches(selector)) this.prepareElement(node);
@@ -214,7 +222,7 @@ export class ExtensionResources {
         }
       }
     });
-    const options = { childList: true, subtree: true };
+    const options = { childList: true, subtree: true, attributeFilter: ['src'] };
     watch.observe(document, options);
     // 文档的 observer 看不到 Shadow DOM。只观察启用期间创建的开放根。
     const attach = Element.prototype.attachShadow;
