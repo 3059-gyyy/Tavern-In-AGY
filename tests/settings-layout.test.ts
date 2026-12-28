@@ -261,4 +261,18 @@ describe('settings tabs', () => {
     expect(html).toContain('多周目存档管理');
     expect(html).toMatch(/<button[^>]* disabled=""[^>]*>\+ 开启新周目/);
   });
+
+  it('stacks runtime setting controls below their descriptions on desktop and mobile', () => {
+    const html = renderToStaticMarkup(createElement(RuntimeSettings, {
+      data: bootstrap(), activeCard: null, actions, pendingSend: false, updateFlowLocked: false,
+      writerSwitchLocked: false, handleSelectDirectorSubagent: vi.fn(),
+    }));
+    expect(html.match(/class="row runtime-setting-row"/g)).toHaveLength(6);
+    expect(html.match(/class="input runtime-setting-select"/g)).toHaveLength(5);
+    expect(html).not.toMatch(/<select[^>]*style=/);
+
+    const stylesCss = fs.readFileSync(path.join(root, 'src', 'ui', 'styles.css'), 'utf8');
+    expect(stylesCss).toMatch(/\.runtime-setting-row\s*\{[^}]*flex-direction:\s*column;[^}]*align-items:\s*flex-start;/s);
+    expect(stylesCss).toMatch(/\.runtime-setting-row\s*>\s*\.runtime-setting-select\s*\{[^}]*width:\s*100%;[^}]*min-width:\s*0;/s);
+  });
 });
