@@ -1519,10 +1519,25 @@ export function AppView() {
 
   async function prepareReplay(turn: StoryTurnItem | undefined) {
     if (!turn || !canMessage || rollingBack || pendingSend || sendingRef.current || swiping.current || updateFlowLocked) return;
+    // 卡片可以直接写入 #send_textarea，甚至在等待撤回时写入。同步到 React，避免提示刷新时冲掉草稿。
+    function syncDraft() {
+      const input = composerRef.current?.value;
+      if (input?.trim() && input !== composerTextRef.current) stageHelperInput(input);
+      return composerTextRef.current.trim();
+    }
+    if (syncDraft()) {
+      setStatusMsg('底部有草稿，未撤回楼层。请先保存或清空草稿。');
+      return;
+    }
     setRollingBack(true);
     try {
       const ok = await callTool('story_app_rollback_turn', { turnId: turn.turnId, inclusive: false });
+      const draft = syncDraft();
       if (!ok) return;
+      if (draft) {
+        setStatusMsg(`已撤回第 #${turn.index} 楼，保留了新草稿，未填回原指令。`);
+        return;
+      }
       const prompt = turn.userMessage ?? '';
       composerTextRef.current = prompt;
       setComposerText(prompt);
