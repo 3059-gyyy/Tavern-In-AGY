@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { chatSlotSummary } from './chat-slots.js';
 import type { ChatSlotSummary, MemoryPluginConfig, RegexScript, StoryTurn, TableReplySnapshot, TavernConfig } from './types.js';
 import { applyRegexScripts, stripPromptOptionBlocks } from './regex-engine.js';
 import { renameWithRetry } from './storage.js';
@@ -200,7 +201,6 @@ export class StoryLogStore {
     }
 
     const items: ChatSlotSummary[] = [];
-    let extraIndex = 2;
     const orderedIds = Array.from(slotIds).sort((a, b) => {
       if (a === 'default') return -1;
       if (b === 'default') return 1;
@@ -214,18 +214,7 @@ export class StoryLogStore {
       const turns = this.readTurns(storyKey);
       const stat = fs.existsSync(p) ? fs.statSync(p) : null;
       const updatedAt = turns[turns.length - 1]?.createdAt ?? stat?.mtime.toISOString() ?? '';
-      const label =
-        slotId === 'default'
-          ? `存档 1 · ${turns.length}轮`
-          : `存档 ${extraIndex++} · ${turns.length}轮`;
-      items.push({
-        revision,
-        slotId,
-        storyKey,
-        label,
-        turnCount: turns.length,
-        updatedAt,
-      });
+      items.push(chatSlotSummary(items.length + 1, slotId, storyKey, turns.length, updatedAt, revision));
     }
 
     return items;

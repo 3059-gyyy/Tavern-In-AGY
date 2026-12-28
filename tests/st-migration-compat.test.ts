@@ -30,6 +30,7 @@ import {
   createAutoCardUpdaterBridge,
   createResilientPublicReadFetch,
   createStApiFetch,
+  isUserImageRequest,
   PUBLIC_READONLY_RETRY_HOSTS,
   resolveEffectiveHostBaseUrl,
   rewriteManagedExtensionModuleJs,
@@ -439,6 +440,21 @@ describe('SillyTavern full compatibility upgrades', () => {
     expect(bridge.getAllTables()).toHaveLength(1);
   });
 
+  it('clears previously exported tables when the current chat explicitly has no sheets', () => {
+    const sheets = [{ uid: 'sheet_1', name: '日程', content: [['日期'], ['周六']] }];
+    let current: typeof sheets | null = sheets;
+    const bridge = createAutoCardUpdaterBridge({ getApp: () => null, getCachedTables: () => current });
+    expect(bridge.getTableByName('日程')?.content).toEqual(sheets[0].content);
+    current = null;
+    expect(bridge.getAllTables()).toHaveLength(1);
+    current = [];
+    expect(bridge.getAllTables()).toEqual([]);
+    current = null;
+    expect(bridge.exportTableAsJson()).toEqual({});
+    current = sheets;
+    expect(bridge.getTableByName('日程')?.content).toEqual(sheets[0].content);
+  });
+
   it('auto-chunks oversized MCP responses with UTF-8 fidelity and releases memory once read', async () => {
     const chunker = new McpResponseChunker({ thresholdBytes: 2048, chunkRawBytes: 900, ttlMs: 60_000 });
 
@@ -766,6 +782,36 @@ describe('SillyTavern full compatibility upgrades', () => {
       hasPrepare: true,
       streamingProcessor: null,
     });
+  });
+
+  it('serves only the active character thumbnail and drops a late result after switching cards', async () => {
+    const base = 'https://tavern.local/';
+    const src = '/characters/' + encodeURIComponent('甲 乙.png') + '?v=1';
+    let card = { id: 'a', name: '甲 乙', avatar: '' };
+    const load = vi.fn(async () => ({
+      structuredContent: { avatars: [{ id: 'a', dataUrl: 'data:image/webp;base64,YQ==' }] },
+    }));
+    const stFetch = createStApiFetch(async () => new Response('external'), {
+      getApp: () => ({ callServerTool: load }),
+      getActiveCard: () => card,
+      readWorldInfo: async () => null,
+      saveWorldInfo: async () => {},
+      getChatSlots: () => [],
+      getChatBuffer: () => [],
+    }, base);
+    expect(isUserImageRequest(src, base)).toBe(true);
+    expect(isUserImageRequest('https://example.org' + src, base)).toBe(false);
+    expect(await (await stFetch('https://example.org' + src)).text()).toBe('external');
+    expect((await stFetch('/characters/other.png')).status).toBe(404);
+    expect(load).not.toHaveBeenCalled();
+    const image = await stFetch(src);
+    expect(image.headers.get('Content-Type')).toBe('image/webp');
+    expect(await image.text()).toBe('a');
+    card.avatar = 'portrait.png';
+    expect((await stFetch(src)).status).toBe(404);
+    const pending = stFetch('/characters/portrait.png');
+    card = { ...card, id: 'b' };
+    expect((await pending).status).toBe(404);
   });
 
   it('proxies /api/files list and /user/media/{files,images}/* reads while blocking path traversal and illegal filenames', async () => {

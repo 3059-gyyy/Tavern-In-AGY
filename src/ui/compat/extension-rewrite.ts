@@ -59,7 +59,7 @@ export const ST_KNOWN_EXPORT_NAMES = [
   'this_chid',
   'chat',
   'chat_metadata',
-  'updateMessageBlock', 'saveChat', 'saveChatConditional', 'saveMetadata', 'saveMetadataDebounced', 'saveSettings', 'saveSettingsDebounced',
+  'messageFormatting', 'updateMessageBlock', 'saveChat', 'saveChatConditional', 'saveMetadata', 'saveMetadataDebounced', 'saveSettings', 'saveSettingsDebounced',
   'power_user',
   'delay',
   'debounce',
@@ -141,7 +141,7 @@ export const ST_MODULE_STUB_PREAMBLE = [
   '  get event_types() { return __TAVERN_HOST_WIN__.event_types ?? __TAVERN_HOST_WIN__.SillyTavern?.getContext?.()?.eventTypes ?? {}; },',
   '  get this_chid() { return __TAVERN_HOST_WIN__.SillyTavern?.getContext?.()?.characterId; },',
   '  get chat_metadata() { return __TAVERN_HOST_WIN__.SillyTavern?.getContext?.()?.chatMetadata ?? {}; },',
-  ...['updateMessageBlock', 'saveChat', 'saveChatConditional', 'saveMetadata', 'saveMetadataDebounced', 'saveSettings', 'saveSettingsDebounced'].map(
+  ...['messageFormatting', 'updateMessageBlock', 'saveChat', 'saveChatConditional', 'saveMetadata', 'saveMetadataDebounced', 'saveSettings', 'saveSettingsDebounced'].map(
     name => `  ${name}: (...args) => __TAVERN_HOST_WIN__.SillyTavern?.getContext?.()?.${name}?.(...args),`,
   ),
   '  get world_names() { return __TAVERN_HOST_WIN__.SillyTavern?.getContext?.()?.getWorldInfoNames?.() ?? []; },',

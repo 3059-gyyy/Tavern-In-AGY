@@ -46,6 +46,8 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { App } from '@modelcontextprotocol/ext-apps';
 import { readerArrowAction } from './reader-arrows';
 import { ReaderStream } from './reader/ReaderStream';
+import { chatSlotSummary } from '../core/chat-slots';
+import { createMessageFormatter } from './compat/message-formatting';
 import { useReaderScroll } from './reader/useReaderScroll';
 import { ReaderComposer } from './reader/ReaderComposer';
 import { readerControls } from './reader/reader-controls';
@@ -374,7 +376,8 @@ export function AppView() {
   const [buttonOverrides, setButtonOverrides] = useState(() => new Map<string, TavernHelperScriptButton[]>());
   const [newOrigins, setNewOrigins] = useState<string[]>([]);
   const [pendingProxySetting, setPendingProxySetting] = useState<boolean | null>(null);
-  const proxyScope = JSON.stringify([data?.config.activeCardId, data?.activeChatSlot]);
+  const [chatReset, setChatReset] = useState(0);
+  const proxyScope = JSON.stringify([data?.config.activeCardId, data?.activeChatSlot, chatReset]);
   const generationSequence = useRef(0);
   const [generationReceipt, setGenerationReceipt] = useState<{
     scope: string; time: string; status?: number; excerpt: string;
@@ -691,16 +694,19 @@ export function AppView() {
         }
         setData((prev) => {
           if (!prev || !accepts(prev) || (scope && prev.storyRevision !== scope.previousRevision)) return prev;
-          const nextTurns = sc.committedTurn
-            ? [
-                ...prev.storyTurns.filter((t) => t.turnId !== sc.committedTurn!.turnId),
-                sc.committedTurn,
-              ]
+          const turn = sc.committedTurn;
+          const nextTurns = turn
+            ? [...prev.storyTurns.filter(t => t.turnId !== turn.turnId), turn]
             : prev.storyTurns;
           return {
             ...prev,
             pendingSwipe: sc.committedTurn ? undefined : prev.pendingSwipe,
             storyRevision: scope ? sc.storyRevision : prev.storyRevision,
+            chatSlots: scope && sc.storyRevision && turn
+              ? prev.chatSlots?.map((slot, index) => slot.slotId === scope.chatSlot
+                ? chatSlotSummary(index + 1, slot.slotId, slot.storyKey, turn.index, turn.createdAt, sc.storyRevision)
+                : slot)
+              : prev.chatSlots,
             storyTurns: nextTurns.length > 200 ? nextTurns.slice(-200) : nextTurns,
             earlierFloorCount: prev.earlierFloorCount === undefined ? undefined : prev.earlierFloorCount + countStoryFloors(nextTurns.slice(0, -200)),
             statBeforePreview: undefined,
@@ -1057,6 +1063,7 @@ export function AppView() {
       // 扩展可能已改动消息附加字段，还在等自己的延迟保存。离开旧档前只刷附加数据，
       // 不把预览或生成过程中临时修改的正文写入历史。
       if (hasManagedExtensions && cardKey && (name === 'story_app_new_chat_slot' ||
+          name === 'story_app_import_chat_history' ||
           (name === 'story_app_switch_chat_slot' && args.slotId !== slotKey) ||
           (name === 'story_app_update_config' && 'activeCardId' in args && args.activeCardId !== cardKey))) {
         await metadata.flushBeforeSwitch();
@@ -1093,6 +1100,11 @@ export function AppView() {
         }
         const prevCardId = latestDataForProxyRef.current?.config.activeCardId;
         const prevSlot = latestDataForProxyRef.current?.activeChatSlot;
+        // 清空默认档后仍叫 default。撤销旧聊天的延迟写入，并让扩展重新取上下文。
+        if (name === 'story_app_delete_chat_slot' && prevCardId && prevSlot && args.slotId === prevSlot) {
+          scoped.discardDeletedChat(prevCardId, prevSlot);
+          if (prevCardId === sc.config.activeCardId && prevSlot === sc.activeChatSlot) setChatReset(n => n + 1);
+        }
         const merged: BootstrapData = {
           ...sc,
           updateInfo: sc.updateInfo ?? latestDataForProxyRef.current?.updateInfo,
@@ -1757,10 +1769,10 @@ export function AppView() {
       }));
   }, [lastTurn, proxyScope, eventSource, chatView.rows.length]);
   const {
-    displayRules, extensionSettingsRef, settingsState, saveSettingsDebounced, persistExtensionSettingsNow, saveExtensionSettings,
-  } = useExtensionSettings(appRef, data, companionMode);
+    displayRules, extensionSettingsRef, settingsState, saveSettings, saveSettingsDebounced, persistExtensionSettingsNow, saveExtensionSettings,
+  } = useExtensionSettings(appRef, data, companionMode, eventSource);
   const extensionSettings = extensionSettingsRef.current;
-  const rowExtras = useMemo(() => new Map<string | object, Record<string, unknown>>(), [cardKey, slotKey]);
+  const rowExtras = useMemo(() => new Map<string | object, Record<string, unknown>>(), [proxyScope]);
   function syncChatBuffer() {
     const draft = pendingUserTextRef.current ?? (waitingGeneration.current && pendingSend);
     const visible = (draft && pendingSwipeView.current) || chatView;
@@ -1869,6 +1881,10 @@ export function AppView() {
       name1, name2, chatId, getCurrentChatId: () => chatId, characterId: activeCard ? 0 : undefined, groupId: null,
       characters: activeCard ? [{ ...charData, avatar: frontend?.charData?.avatar || activeCard.avatar || name2 + '.png', data: charData }] : [],
       chat: chatBuffer, updateMessageBlock, loadWorldInfo, saveWorldInfo, deleteWorldInfo, reloadWorldInfoEditor, updateWorldInfoList,
+      messageFormatting: createMessageFormatter({
+        chat: chatBuffer, name1, name2, scripts: data?.config.enableRegexBeautify === false ? [] : readerRegexScripts,
+        substituteParams: extensionMacros.substituteParams,
+      }),
       getWorldInfoNames: () => collectAvailableWorldbookNames(),
       globalWorldbookNames: [...(data?.globalWorldbookNames ?? [])],
       writeExtensionField: async (characterId: unknown, key: string, value: unknown): Promise<void> => {
@@ -1910,7 +1926,7 @@ export function AppView() {
       },
       rowTarget: (row: typeof chatBuffer[number]) => visible.targets[chatBuffer.indexOf(row)],
       rowExtras, extensionSettings, extensionNames, saveSettingsDebounced, onlineStatus: 'connected',
-      saveSettings: persistExtensionSettingsNow, saveChat: () => saveChat(true), saveChatConditional: () => saveChat(true),
+      saveSettings, saveChat: () => saveChat(true), saveChatConditional: () => saveChat(true),
       saveMetadata: () => saveChat(false), saveMetadataDebounced: metadata.saveDebounced,
       deleteLastMessage: async () => {
         const latest = latestDataForProxyRef.current;
@@ -2147,7 +2163,7 @@ export function AppView() {
       'extensionSettings', 'extensionNames', 'saveSettings', 'saveSettingsDebounced', 'saveMetadata', 'saveMetadataDebounced', 'saveChat', 'saveChatConditional',
       'deleteLastMessage', 'executeSlashCommandsWithOptions', 'executeSlashCommands',
       'name1', 'name2', 'chatId', 'characterId', 'groupId',
-      'onlineStatus', 'getCurrentChatId', 'characters', 'chat', 'updateMessageBlock', 'chatMetadata', 'chatCompletionSettings',
+      'onlineStatus', 'getCurrentChatId', 'characters', 'chat', 'updateMessageBlock', 'messageFormatting', 'chatMetadata', 'chatCompletionSettings',
       'eventSource', 'eventTypes', 'getRequestHeaders', 'ToolManager', 'registerFunctionTool',
       'extensionPrompts', 'extension_prompts', 'setExtensionPrompt', 'getExtensionPrompt', 'stopGeneration',
       'getExtensionPromptByName', 'getExtensionPromptMaxDepth', 'getExtensionPromptRoleByName',
@@ -2585,7 +2601,7 @@ export function AppView() {
   // 先切换变量，再通知插件。CHAT_CHANGED 回调可能在第一个 await 前就读取并写回聊天变量。
   const scoped = useScopedVariables(appRef, data, broadcastScopedVars);
   const { scopedVarsRef, activeScopedVars, readChatVariables, acceptChatVariables } = scoped;
-  const metadata = useChatMetadata(appRef, data, scoped, chatView);
+  const metadata = useChatMetadata(appRef, data, scoped, chatView, chatReset);
 
   // 只比较已提交的楼层总数。翻页、取消输入和临时候选都不是删除。
   // 助手 iframe 已在同步历史时自行发出本地事件，宿主只通知 ST 扩展。
@@ -2609,7 +2625,7 @@ export function AppView() {
   useEffect(() => {
     const slot = data?.activeChatSlot;
     if (!slot) return;
-    const scopeKey = `${data?.config.activeCardId || ''}:${slot}`;
+    const scopeKey = proxyScope;
     if (prevBroadcastScopeRef.current !== undefined && prevBroadcastScopeRef.current !== scopeKey) {
       broadcastScopedVars({ type: 'tavern:chatChanged', chatId: slot, variables: scopedVarsRef.current.chat ?? {} });
       pendingChatChange.current = true;
@@ -2622,7 +2638,7 @@ export function AppView() {
         (!runtimeReady || !runtimeRef.current?.generationBridge())) return;
     pendingChatChange.current = false;
     void eventSource.emit(ST_EVENT_TYPES.CHAT_CHANGED, slot).catch(() => {});
-  }, [data?.config.activeCardId, data?.activeChatSlot, broadcastScopedVars, eventSource,
+  }, [proxyScope, broadcastScopedVars, eventSource,
     extensionHelper, enabledHelperSig, failedFrontendSig, runtimeReady]);
 
   const handleScriptError = useCallback((scriptName: string, message: string, detail?: string) => {

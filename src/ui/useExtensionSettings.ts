@@ -4,6 +4,7 @@ import { parseRegexImportJson } from '../core/regex-parser';
 import type { RegexScript } from '../core/types';
 import { callAppTool } from './app-rpc';
 import type { AppClient, BootstrapData } from './app-model';
+import { ST_EVENT_TYPES, type createContextEventSource } from './st-context';
 
 async function readStoredSettings(app: AppClient): Promise<Record<string, unknown>> {
   const parts: string[] = [];
@@ -31,6 +32,7 @@ async function readStoredSettings(app: AppClient): Promise<Record<string, unknow
 // ST 扩展会长期保留 extension_settings 的引用。加载完成时在原对象上合并，保留早到的用户修改。
 export function useExtensionSettings(
   appRef: RefObject<AppClient | null>, data: BootstrapData | null, companionMode: boolean,
+  eventSource: ReturnType<typeof createContextEventSource>,
 ) {
   const extensionSettingsRef = useRef<Record<string, unknown>>({
     regex: [],
@@ -79,15 +81,22 @@ export function useExtensionSettings(
     await writeSettings(app);
     return true;
   }, [companionMode, writeSettings, syncDisplayRules]);
+  const saveSettings = useCallback(async () => {
+    const app = appRef.current;
+    if (!await persistExtensionSettingsNow()) return false;
+    // ST 仅在 saveSettings 成功后通知插件。聊天存盘和 REST 局部写入不能确认仍在防抖的设置。
+    if (appRef.current === app) await eventSource.emit(ST_EVENT_TYPES.SETTINGS_UPDATED);
+    return true;
+  }, [persistExtensionSettingsNow, eventSource]);
   const saveSettingsDebounced = useCallback(() => {
     if (extSettingsSaveTimerRef.current !== null) {
       window.clearTimeout(extSettingsSaveTimerRef.current);
     }
     extSettingsSaveTimerRef.current = window.setTimeout(() => {
       extSettingsSaveTimerRef.current = null;
-      void persistExtensionSettingsNow().catch(error => console.warn('扩展设置未保存', error));
-    }, 450);
-  }, [persistExtensionSettingsNow]);
+      void saveSettings().catch(error => console.warn('扩展设置未保存', error));
+    }, 1000); // 与 ST 的 DEFAULT_SAVE_EDIT_TIMEOUT 一致，防止插件把过早的确认当作旧请求而反复补写。
+  }, [saveSettings]);
   useEffect(() => {
     if (!data || extSettingsHydratedRef.current) return;
     const app = appRef.current;
@@ -148,13 +157,13 @@ export function useExtensionSettings(
         setSettingsState('ready');
         if (extSettingsDirtyBeforeReadyRef.current) {
           extSettingsDirtyBeforeReadyRef.current = false;
-          void persistExtensionSettingsNow().catch(error => console.warn('扩展设置未保存', error));
+          void saveSettings().catch(error => console.warn('扩展设置未保存', error));
         }
       } catch {
         extSettingsHydratedRef.current = false;
         setSettingsState('failed');
       }
     })();
-  }, [data, persistExtensionSettingsNow, syncDisplayRules]);
-  return { displayRules, extensionSettingsRef, settingsState, saveSettingsDebounced, persistExtensionSettingsNow, saveExtensionSettings };
+  }, [data, saveSettings, syncDisplayRules]);
+  return { displayRules, extensionSettingsRef, settingsState, saveSettings, saveSettingsDebounced, persistExtensionSettingsNow, saveExtensionSettings };
 }

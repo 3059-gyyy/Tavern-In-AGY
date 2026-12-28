@@ -121,7 +121,7 @@ export class ExtensionResources {
 
   // 图库路径由宿主代理读取，浏览器无法直接加载。不可缓存可覆盖的用户文件。
   private prepareUserImage(el: HTMLImageElement, raw: string) {
-    if (!this.owners.size || raw.startsWith('data:') || !raw.includes('user/') || !isUserImageRequest(raw, window.location.href)) return false;
+    if (!this.owners.size || raw.startsWith('data:') || !/(?:user|characters)\//.test(raw) || !isUserImageRequest(raw, window.location.href)) return false;
     const token = {};
     this.pending.set(el, token);
     el.removeAttribute('src');

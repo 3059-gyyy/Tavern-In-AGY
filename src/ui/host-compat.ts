@@ -71,6 +71,37 @@ export function hostTranslateTag(strings: TemplateStringsArray | string, ...vals
 
 export { createHostSlashCommandRegistry } from './compat/host-slash-commands';
 
+// 插件浮窗会遮住侧栏状态栏。只保留一条提示，避免批量处理时刷屏或挡住控件。
+function createHostToastr(jquery: unknown) {
+  const options: { timeOut?: number } = {};
+  let active: HTMLElement | undefined;
+  let timer: number | undefined;
+  function clear(target?: HTMLElement | { 0?: HTMLElement }) {
+    if (!active || (target && target !== active && (target as { 0?: HTMLElement })[0] !== active)) return;
+    window.clearTimeout(timer);
+    active.remove();
+    active = undefined;
+  }
+  const show = (urgent: boolean) => (message: unknown, title?: unknown, overrides?: typeof options) => {
+    const text = [title, message].map(value =>
+      typeof value === 'string' ? value.trim() : extractPopupMessageText(value),
+    ).filter(Boolean).join(' · ');
+    if (!text || !document.body || (!urgent && active?.role === 'alert')) return;
+    clear();
+    const toast = document.createElement('div');
+    toast.className = 'st-host-toast';
+    toast.setAttribute('role', urgent ? 'alert' : 'status');
+    toast.textContent = text;
+    document.body.append(toast);
+    active = toast;
+    const duration = Number(overrides?.timeOut ?? options.timeOut);
+    timer = window.setTimeout(() => clear(toast),
+      duration > 0 ? Math.min(duration, 10000) : urgent ? 5000 : 2500);
+    return typeof jquery === 'function' ? jquery(toast) : toast;
+  };
+  return { options, clear, remove: clear, info: show(false), success: show(false), warning: show(true), error: show(true) };
+}
+
 export function ensureHostDomCompatShims(): void {
   if (typeof window === 'undefined') return;
   ensureHostJQuery();
@@ -183,18 +214,9 @@ export function ensureHostDomCompatShims(): void {
     }
   }
   if (!host.toastr) {
-    const noopToast = () => undefined;
     try {
       Object.defineProperty(host, 'toastr', {
-        value: {
-          info: noopToast,
-          success: noopToast,
-          warning: noopToast,
-          error: noopToast,
-          clear: noopToast,
-          remove: noopToast,
-          options: {},
-        },
+        value: createHostToastr(host.jQuery),
         writable: true,
         configurable: true,
       });

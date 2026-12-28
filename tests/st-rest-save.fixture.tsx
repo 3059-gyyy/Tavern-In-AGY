@@ -62,16 +62,24 @@ async function run() {
   await until(() => context()?.extensionSettings.initial && context().chat.at(-1)?.mes === 'before');
   const settings = context().extensionSettings;
   check(settings.sd.prompts.test === 'keep', 'persisted image settings overwritten');
+  const confirmations: number[] = [];
+  context().eventSource.on(context().eventTypes.SETTINGS_UPDATED, async () => {
+    await new Promise(resolve => setTimeout(resolve, 10));
+    confirmations.push(writes);
+  });
   settings.direct = 'old path';
   context().saveSettingsDebounced();
+  context().saveSettingsDebounced();
   check((await api('settings/save', { extension_settings: { rest: 'new path' } })).ok, 'REST save failed');
-  await until(() => writes >= 2);
+  await until(() => confirmations.length > 0);
+  check(confirmations.join() === '2', 'missing, duplicate or premature settings confirmation');
   check(saved.rest === 'new path' && saved.direct === 'old path' && saved.initial, 'debounce lost settings');
   check(context().extensionSettings === settings && settings.rest === 'new path', 'settings reference replaced');
   check(!(await api('settings/save', { extension_settings: { fail: true } })).ok && !settings.fail, 'false receipt');
   settings.fail = true;
   check(await context().saveSettings().then(() => false, () => true), 'direct save swallowed a failed receipt');
   delete settings.fail;
+  check(confirmations.length === 1, 'failed settings write emitted a success event');
   const chat = await read();
   chat.at(-1).mes = 'after';
   check((await api('chats/save', { chat })).ok, 'message was not saved');
@@ -133,6 +141,10 @@ async function run() {
   const count = receipts.length;
   oldContext.chatMetadata.note = 'obsolete';
   check(await oldContext.saveMetadata() === false && receipts.length === count, 'old metadata revived after returning to the slot');
+  check(confirmations.join() === '2', 'chat save signalled settings update');
+  const beforeDirect = writes;
+  check(await context().saveSettings() && writes === beforeDirect + 1 && confirmations.join() === '2,' + (beforeDirect + 1),
+    'saveSettings did not await SETTINGS_UPDATED');
 }
 const report = (body: string) => fetch('/result', { method: 'POST', body });
 run().then(() => report('ok'), error => report(String(error)));

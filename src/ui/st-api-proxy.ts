@@ -228,6 +228,7 @@ function parseMediaName(tail: string, images: boolean) {
 
 export function isUserImageRequest(raw: string, baseUrl: string) {
   const pathname = extractRawSameOriginPath(raw, baseUrl);
+  if (pathname?.startsWith('/characters/')) return true;
   const media = pathname && matchUserMediaRoute(pathname);
   if (!media) return false;
   if (media.kind === 'images') return true;
@@ -544,7 +545,8 @@ export function createStApiFetch(
       return Response.json({ token: 'tavern-local' });
     }
     const mediaRoute = pathname ? matchUserMediaRoute(pathname) : null;
-    if (!pathname || (!pathname.startsWith('/api/') && pathname !== '/version' && !mediaRoute)) {
+    const avatarRoute = pathname?.startsWith('/characters/');
+    if (!pathname || (!pathname.startsWith('/api/') && pathname !== '/version' && !mediaRoute && !avatarRoute)) {
       return original(input, init);
     }
     // Leave external model backend endpoints to createChatApiFetch downstream.
@@ -620,6 +622,24 @@ export function createStApiFetch(
     }
 
     // 2. Character metadata / chats / attribute merge
+    if (avatarRoute && (method === 'GET' || method === 'HEAD')) {
+      // ST 的头像文件名只用于匹配当前卡。始终用宿主卡 ID 读取缩略图，切卡后丢弃旧响应。
+      const card = deps.getActiveCard();
+      const file = parseMediaName(pathname.slice('/characters/'.length), false);
+      if (!card || !file || file.filename !== (card.avatar || card.name + '.png')) return new Response(null, { status: 404 });
+      const app = deps.getApp();
+      if (!app) return Response.json({ error: '侧栏未连接' }, { status: 503 });
+      const res = await callAppTool(app, 'story_app_card_avatars', { ids: [card.id] });
+      signal?.throwIfAborted();
+      const sc = res?.structuredContent as { avatars?: Array<{ id: string; dataUrl: string }> } | undefined;
+      const data = sc?.avatars?.find(item => item.id === card.id)?.dataUrl;
+      const match = data?.match(/^data:(image\/(?:jpeg|png|webp|gif));base64,/i);
+      if (!data || !match || deps.getActiveCard()?.id !== card.id) return new Response(null, { status: 404 });
+      const bytes = base64ToUint8Array(data.slice(match[0].length));
+      return new Response(method === 'HEAD' ? null : bytes, {
+        headers: { 'Content-Type': match[1], 'Content-Length': String(bytes.byteLength) },
+      });
+    }
     if (pathname === '/api/characters/get' && method === 'POST') {
       const card = deps.getActiveCard();
       if (!card) return Response.json({ error: '当前未选择角色卡' }, { status: 404 });
@@ -881,7 +901,12 @@ export function createAutoCardUpdaterBridge(deps: AutoCardUpdaterBridgeDeps) {
 
   function buildSyncSnapshot(): Record<string, unknown> {
     const sheets = deps.getCachedTables();
-    if (!sheets || sheets.length === 0) return cachedExportJson;
+    // null 表示宿主尚未提供快照，空数组则明确表示当前档没有表，不能沿用上一档。
+    if (!sheets) return cachedExportJson;
+    if (sheets.length === 0) {
+      cachedExportJson = {};
+      return cachedExportJson;
+    }
     const out: Record<string, unknown> = {};
     for (const s of sheets) {
       out[s.uid] = {

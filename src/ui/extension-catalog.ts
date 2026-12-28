@@ -27,7 +27,7 @@ export const EXTENSION_CATALOG: readonly ExtensionCatalogEntry[] = [
     testedVersion: '2.2.2',
     testedCommit: '93dde3eb09f80099a8a218aa4d68293c09f9da71',
     description: '自动填表、同步世界书，支持历史快照与回滚。',
-    limitation: '首轮可能多次请求模型，锁行时插件操作日志可能报错。',
+    limitation: '首次补填历史可能分批请求模型，锁行拦截全部操作时插件可能报错。',
   },
   {
     name: '玉子手机',
@@ -63,7 +63,7 @@ export const EXTENSION_CATALOG: readonly ExtensionCatalogEntry[] = [
     testedVersion: '3.2.7',
     testedCommit: 'd2e42f527958b95ebbdab15edd2bce93a713f674',
     description: '自动生成绘图提示词，支持多图、重绘和批量导出。',
-    limitation: '使用模拟绘图服务验证，部分图片可能需要刷新后显示。',
+    limitation: '已用模拟绘图服务验证即时显示和切档恢复，真实出图待验证。',
   },
   {
     name: '柚月の记忆',
@@ -72,7 +72,7 @@ export const EXTENSION_CATALOG: readonly ExtensionCatalogEntry[] = [
     testedVersion: '1.3.2',
     testedCommit: '1aae887e9aa4ec41cb4663b870bf8eb77f47747f',
     description: '管理记忆表格、主支线总结和人物关系，支持备份与回滚。',
-    limitation: '可手动召回向量记忆，自动注入提示词未通过。',
+    limitation: '可手动召回向量记忆。预设和世界书中的插件宏、向量自动注入尚未支持。',
   },
 ];
 
@@ -85,7 +85,7 @@ export const HELPER_CATALOG: readonly HelperCatalogEntry[] = [
     communityUrl: 'https://discord.com/channels/1134557553011998840/1570292892340322344',
     testedVersion: '5.1.2',
     description: '全局助手脚本，支持改写 ST 请求、查看日志与保存设置。',
-    limitation: 'AGY 主窗请求尚未验证。',
+    limitation: '上游流式回复会在收齐后显示。AGY 主窗请求尚未验证。',
   },
 ];
 

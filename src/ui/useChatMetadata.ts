@@ -11,7 +11,7 @@ type Variables = ReturnType<typeof useScopedVariables>;
 
 // 元数据是扩展可直接修改的工作副本。variables 仍归原有聊天变量通道，不能把扩展字段混入提示词。
 export function useChatMetadata(
-  app: RefObject<AppClient | null>, data: BootstrapData | null, vars: Variables, view: ChatRowView,
+  app: RefObject<AppClient | null>, data: BootstrapData | null, vars: Variables, view: ChatRowView, chatReset: number,
 ) {
   const cardId = data?.config.activeCardId ?? '';
   const chatSlot = data?.activeChatSlot ?? 'default';
@@ -24,7 +24,7 @@ export function useChatMetadata(
     source: undefined as Fields | undefined,
     revision: 0,
     tail: Promise.resolve(),
-  }), [cardId, chatSlot, data?.panelPreview]);
+  }), [cardId, chatSlot, data?.panelPreview, chatReset]);
   useLayoutEffect(() => state.messages.bind(view), [state, view]);
   // A → B → A 仍是两次打开。旧上下文持有旧的工作副本，不能因档名相同而恢复写权限。
   useLayoutEffect(() => {

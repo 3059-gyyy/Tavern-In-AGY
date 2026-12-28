@@ -13,9 +13,11 @@ let mode = '';
 let release: () => void;
 let state: any;
 const extension = `
-  import { setExtensionPrompt, extension_prompt_types, chat } from '../../../../script.js';
+  import { setExtensionPrompt, extension_prompt_types, chat, messageFormatting } from '../../../../script.js';
+  import * as script from '../../../../script.js';
   import { getContext } from '../../../../scripts/extensions.js';
   const p = window.generationProbe;
+  p.formatters = [messageFormatting, script.messageFormatting];
   const ctx = getContext();
   p.saveReply = ctx.saveChat;
   p.bindBooks = () => {
@@ -259,6 +261,12 @@ async function scenario(name: string) {
         const target = () => document.querySelector('#chat > .mes[mesid="2"] .mes_text');
         const user = document.querySelector('#chat > .mes[mesid="1"] .mes_text');
         check(row.swipes[row.swipe_id] === row.mes, 'current reply missing from swipes');
+        for (const format of [...state.formatters, ctx.messageFormatting]) {
+          const element = document.createElement('div');
+          element.innerHTML = format('**preview** <img src=x onerror="alert(1)">', row.name, false, false, id);
+          check(element.querySelector('strong')?.textContent === 'preview' && !element.querySelector('img'),
+            'extension formatter returned unsafe or unformatted text');
+        }
         ctx.updateMessageBlock(id, { ...row, extra: { display_text: 'preview' } });
         check(target()?.textContent?.includes('preview') && row.mes === 'answer', 'display update changed saved text');
         ctx.updateMessageBlock(id, row, { rerenderMessage: false });

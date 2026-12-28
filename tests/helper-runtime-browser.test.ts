@@ -51,6 +51,10 @@ it.skipIf(!chrome)('confirms destructive history actions and routes desktop and 
   await runBrowserFixture('tests/history-controls.fixture.tsx');
 }, 60_000);
 
+it.skipIf(!chrome)('shows extension toast messages without blocking sidebar controls', async () => {
+  await runBrowserFixture('tests/host-toast.fixture.tsx');
+}, 60_000);
+
 async function runBrowserFixture(entry: string) {
   const bundle = await build({
     configFile: false,

@@ -29,6 +29,32 @@
   box-sizing: border-box;
 }
 
+.st-host-toast {
+  position: fixed;
+  z-index: 2147483647;
+  pointer-events: none;
+  left: 50%;
+  bottom: calc(62px + env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: min(30rem, calc(100vw - 28px));
+  padding: 6px 12px;
+  border: 1px solid var(--ink-border-strong);
+  border-radius: 8px;
+  color: var(--ink-text-bright);
+  background: var(--ink-surface);
+  box-shadow: 0 4px 16px #0005;
+  overflow-wrap: anywhere;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+}
+
+.st-host-toast[role="alert"] {
+  border-color: var(--ink-danger);
+}
+
 body {
   margin: 0;
   padding: 0;

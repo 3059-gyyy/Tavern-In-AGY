@@ -242,5 +242,24 @@ export function useScopedVariables(
     scopedPersistedJsonRef.current.set('chat', stableStringify(variables));
     broadcastScopedVars({ type: 'tavern:scopedVarsSync', rev: ++scopedVarsRevRef.current, scope: 'chat', data: variables });
   }, [readChatVariables, broadcastScopedVars]);
-  return { scopedVarsRef, activeScopedVars, readChatVariables, acceptChatVariables };
+  function discardDeletedChat(cardId: string, chatSlot: string) {
+    for (const [key, entry] of scopedPendingRef.current) {
+      if (entry.target.cardId !== cardId || entry.target.chatSlot !== chatSlot ||
+          (entry.scope !== 'chat' && entry.scope !== 'script')) continue;
+      clearTimeout(scopedPersistTimersRef.current.get(key));
+      scopedPersistTimersRef.current.delete(key);
+      scopedPendingRef.current.delete(key);
+    }
+    // 不动仍在编辑的全局、角色和预设变量。切到其他档时由正常的切档流程重新加载。
+    const target = scopedTargetRef.current;
+    if (target.cardId !== cardId || target.chatSlot !== chatSlot) return;
+    for (const key of scopedPersistedJsonRef.current.keys()) {
+      if (key === 'chat' || key.startsWith('script:')) scopedPersistedJsonRef.current.delete(key);
+    }
+    scopedVarsRef.current = { ...scopedVarsRef.current, chat: {}, script: {} };
+    broadcastScopedVars({
+      type: 'tavern:scopedVarsSync', rev: ++scopedVarsRevRef.current, scopedVariables: scopedVarsRef.current,
+    });
+  }
+  return { scopedVarsRef, activeScopedVars, readChatVariables, acceptChatVariables, discardDeletedChat };
 }
