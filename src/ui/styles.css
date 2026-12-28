@@ -94,6 +94,18 @@ body {
   padding: 4px 2px 8px 0;
 }
 
+@media (forced-colors: none) {
+  .app-shell:not(.is-companion-web) > .chat-stream {
+    scrollbar-color: var(--ink-text-muted) transparent;
+    scrollbar-width: thin;
+  }
+
+  /* Keep the reader's inherited scrollbar color out of embedded card content. */
+  :where(.app-shell:not(.is-companion-web) > .chat-stream > *) {
+    scrollbar-color: auto;
+  }
+}
+
 .chat-stream > .story-paper,
 .chat-stream > .user-bubble,
 .chat-stream > .st-compat-chat-host,
