@@ -1,5 +1,6 @@
 import React, { useRef, useState } from 'react';
 import type { ManagedExtensionInfo, ManagedExtensionUpdateCheck } from '../core/types';
+import { ExtensionCatalog } from './ExtensionCatalog';
 import type { ManagedExtensionStatus } from './compat/extension-lifecycle';
 
 interface ManagedExtensionsSettingsProps {
@@ -12,7 +13,9 @@ interface ManagedExtensionsSettingsProps {
   busy?: boolean;
   onToggle: (id: string, enabled: boolean) => Promise<void>;
   onImportFiles?: (files: FileList) => Promise<void>;
-  onInstallUrl?: (url: string, branch?: string) => Promise<boolean | void>;
+  onImportHelper?: (file: File) => Promise<boolean>;
+  onInstallUrl?: (url: string, branch?: string, catalogCommit?: string) => Promise<boolean | void>;
+  installingCatalogUrl?: string | null;
   onCheckUpdates?: (id?: string) => Promise<void>;
   onUpdateExtension?: (id: string) => Promise<void>;
   onUpdateAll?: () => Promise<void>;
@@ -47,7 +50,9 @@ export function ManagedExtensionsSettings({
   busy = false,
   onToggle,
   onImportFiles,
+  onImportHelper,
   onInstallUrl,
+  installingCatalogUrl,
   onCheckUpdates,
   onUpdateExtension,
   onUpdateAll,
@@ -66,7 +71,7 @@ export function ManagedExtensionsSettings({
   const [toggling, setToggling] = useState(false);
 
   const actionBusy =
-    busy || importing || installingUrl || checkingUpdates || updatingAll || updatingId !== null || toggling;
+    busy || importing || installingUrl || Boolean(installingCatalogUrl) || checkingUpdates || updatingAll || updatingId !== null || toggling;
   const updatableCount = extensions.filter((e) => updateChecks[e.id]?.hasUpdate).length;
 
   const submitInstallUrl = async () => {
@@ -86,10 +91,10 @@ export function ManagedExtensionsSettings({
     }
   };
 
-  return (
+  const manager = (
     <div className="card-box" style={{ minWidth: 0, maxWidth: '100%' }}>
       <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-        <strong>📱 托管原生酒馆扩展（兼容挂载槽）</strong>
+        <strong>管理已安装的扩展</strong>
         <div className="row" style={{ gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
           <span className="muted">
             {extensions.filter((e) => e.enabled).length}/{extensions.length}
@@ -226,7 +231,7 @@ export function ManagedExtensionsSettings({
       )}
 
       <div className="muted" style={{ marginTop: 6 }}>
-        支持粘贴 GitHub / HTTPS Git 仓库地址在线下载、一键检查与更新，或本地导入原生 SillyTavern 前端扩展包（含多文件 ESM 扩展）。新导入扩展默认未启用，可按需勾选；如需停用全部扩展与宿主挂载，可关闭上方总开关。
+        新导入扩展默认未启用，可按需勾选；如需停用全部扩展与宿主挂载，可关闭上方总开关。
       </div>
       {!hostMountEnabled && extensions.length > 0 && (
         <div className="muted" style={{ marginTop: 6, color: 'var(--ink-warn, #d69e2e)' }}>
@@ -235,7 +240,7 @@ export function ManagedExtensionsSettings({
       )}
       {extensions.length === 0 ? (
         <div className="muted" style={{ marginTop: 6 }}>
-          暂无托管扩展。可点击右上角「🌐 按地址安装」粘贴 GitHub 仓库链接，或点击「+ 本地导入」上传 <code>.zip</code> / <code>.js</code>。
+          暂无已安装的扩展。可从目录安装，也可以粘贴仓库地址或本地导入。
         </div>
       ) : (
         <div className="st-prompt-list" style={{ marginTop: 8, minWidth: 0, maxWidth: '100%' }}>
@@ -442,5 +447,16 @@ export function ManagedExtensionsSettings({
         </div>
       )}
     </div>
+  );
+
+  return (
+    <>
+      {onInstallUrl && (
+        <ExtensionCatalog extensions={extensions} busy={actionBusy} installingUrl={installingCatalogUrl}
+          onImportHelper={onImportHelper}
+          onInstall={entry => onInstallUrl(entry.repoUrl, undefined, entry.testedCommit)} />
+      )}
+      {manager}
+    </>
   );
 }

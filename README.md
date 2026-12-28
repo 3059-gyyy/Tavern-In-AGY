@@ -170,6 +170,14 @@ npm run install:plugin
 
 ---
 
+### 安装酒馆扩展（实验性）
+
+在桌面侧栏打开 **状态与设置 → 扩展与插件 → 兼容插件目录**。每项列出了作者、GitHub 来源、实测版本和已知限制。
+
+- 点击「一键安装」下载实测提交。安装后默认关闭，确认信任来源后，在「管理已安装的扩展」中启用。
+- 「检查更新」继续跟踪原仓库。更新后的版本可能与[实测版本](./docs/ST_EXTENSION_ROADMAP.md#第一轮功能复测)不同。
+- 双马尾是全局助手脚本。请从目录中的作者社区帖获取 JSON，点击「导入 JSON」确认导入，再到「预设 → 全局助手脚本」启用。
+
 ### Windows 面板全屏（实验性）
 
 **更新插件后请重启酒馆的 MCP 服务**。在 Antigravity 打开「插件 → 已安装 → TavernInAGY → MCP」，点击 `tavern-in-agy` 右侧的「更多操作 → 重启」。仅刷新面板不会重载后台，旧服务可能报 `Unknown app action: story_app_toggle_fullscreen`。

@@ -62,6 +62,8 @@ export interface RemoteExtensionSafetyOptions {
 
 export interface ExtensionInstallOptions extends RemoteExtensionSafetyOptions {
   branch?: string;
+  /** Fixed GitHub revision for an initial catalog install. Updates follow the repository. */
+  catalogCommit?: string;
   httpsRequestOnce?: SingleHopHttpsRequestFn;
   gitExec?: GitExecFn;
   downloadTimeoutMs?: number;
@@ -204,6 +206,10 @@ function encodeRefForUrlPath(ref: string): string {
     .filter(Boolean)
     .map((part) => encodeURIComponent(part))
     .join('/');
+}
+
+function githubArchiveUrl(owner: string, repo: string, ref: string): string {
+  return `https://codeload.github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/zip/${encodeRefForUrlPath(ref)}`;
 }
 
 function isBlockedIpv4Octets(a: number, b: number, c: number, d: number): boolean {
@@ -1591,6 +1597,16 @@ export async function downloadExtensionPayloadFromUrl(
   const timeoutMs = opts?.downloadTimeoutMs ?? EXT_DOWNLOAD_TIMEOUT_MS;
   const maxBytes = opts?.maxDownloadBytes ?? EXT_MAX_ARCHIVE_BYTES;
   const now = new Date().toISOString();
+  // 目录固定首次下载的提交，不能把 SHA 当 --branch，也不能在失败时改装最新版本。
+  const commit = opts?.catalogCommit;
+  let catalogArchive: string | undefined;
+  if (commit !== undefined) {
+    if (!parsed.github || parsed.branch || !/^[0-9a-f]{40}$/i.test(commit)) {
+      throw new Error('目录安装需要 GitHub 仓库根地址和完整的提交 SHA');
+    }
+    const { owner, repo } = parsed.github;
+    catalogArchive = githubArchiveUrl(owner, repo, commit.toLowerCase());
+  }
 
   if (parsed.kind === 'js-url') {
     const res = await fetchSafeHttps(parsed.downloadUrl!, {
@@ -1633,8 +1649,8 @@ export async function downloadExtensionPayloadFromUrl(
     };
   }
 
-  if (parsed.kind === 'zip-url') {
-    const res = await fetchSafeHttps(parsed.downloadUrl!, {
+  if (parsed.kind === 'zip-url' || catalogArchive) {
+    const res = await fetchSafeHttps(catalogArchive ?? parsed.downloadUrl!, {
       timeoutMs,
       maxBytes,
       dnsLookup: opts?.dnsLookup,
@@ -1656,7 +1672,13 @@ export async function downloadExtensionPayloadFromUrl(
     return {
       files,
       fallbackName: parsed.fallbackName,
-      sourceMeta: {
+      sourceMeta: commit ? {
+        sourceType: 'git',
+        repoUrl: parsed.repoUrl,
+        commitSha: commit.toLowerCase(),
+        installedAt: now,
+        updatedAt: now,
+      } : {
         sourceType: 'zip-url',
         downloadUrl: parsed.downloadUrl,
         etag,
@@ -1788,8 +1810,7 @@ export async function downloadExtensionPayloadFromUrl(
       httpsRequestOnce: opts?.httpsRequestOnce,
     });
     const effectiveBranch = parsed.branch ?? meta.defaultBranch;
-    const zipRef = effectiveBranch ? encodeRefForUrlPath(effectiveBranch) : 'HEAD';
-    const codeloadUrl = `https://codeload.github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/zip/${zipRef}`;
+    const codeloadUrl = githubArchiveUrl(owner, repo, effectiveBranch || 'HEAD');
     const res = await fetchSafeHttps(codeloadUrl, {
       timeoutMs,
       maxBytes,

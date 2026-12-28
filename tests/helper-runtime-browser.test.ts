@@ -23,6 +23,10 @@ it.skipIf(!chrome)('starts and unloads managed extensions in the sidebar without
   await runBrowserFixture('tests/st-extension-runtime.fixture.tsx');
 }, 60_000);
 
+it.skipIf(!chrome)('installs catalog extensions with a pinned revision and imports helpers separately', async () => {
+  await runBrowserFixture('tests/extension-catalog.fixture.tsx');
+}, 60_000);
+
 it.skipIf(!chrome)('preserves native extension controls and status at narrow and wide widths', async () => {
   await runBrowserFixture('tests/extension-settings.fixture.tsx');
 }, 60_000);

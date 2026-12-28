@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { githubRepository } from './extension-source.js';
 import { readUserPersonas } from './user-personas.js';
 import {
   addCardMediaOrigins,
@@ -1792,6 +1793,7 @@ export class TavernStorage {
     const payload = await downloadExtensionPayloadFromUrl(url, opts);
     return this.writeManagedExtensionBundle(payload.files, payload.fallbackName, {
       sourceMeta: payload.sourceMeta,
+      newInstallOnly: opts?.catalogCommit !== undefined,
     });
   }
 
@@ -1842,6 +1844,7 @@ export class TavernStorage {
 
     const payload = await downloadExtensionPayloadFromUrl(sourceUrl, {
       ...opts,
+      catalogCommit: undefined,
       branch: opts?.branch ?? existing.branch,
     });
     const now = new Date().toISOString();
@@ -1864,6 +1867,7 @@ export class TavernStorage {
     opts?: {
       targetExtId?: string;
       preserveEnabled?: boolean;
+      newInstallOnly?: boolean;
       sourceMeta?: ManagedExtensionSourceMeta;
     },
   ): { info: ManagedExtensionInfo; warning?: string } {
@@ -1916,13 +1920,24 @@ export class TavernStorage {
     }
 
     const prevCfgMap = this.getConfig().managedExtensions ?? {};
-    const prevEnabled = Boolean(prevCfgMap[extId]?.enabled);
+    const prevEnabled = !opts?.newInstallOnly && Boolean(prevCfgMap[extId]?.enabled);
 
     const baseDir = this.subPath('managed-extensions');
     fs.mkdirSync(baseDir, { recursive: true });
     const targetDir = path.resolve(baseDir, extId);
     if (!TavernStorage.isPathInsideDir(baseDir, targetDir)) {
       throw new Error('非法的扩展 ID');
+    }
+    // 下载期间另一个面板也可能安装。目录安装不能覆盖本地修改或同名的其他扩展。
+    if (opts?.newInstallOnly) {
+      const repo = githubRepository(opts.sourceMeta?.repoUrl);
+      const existing = this.listManagedExtensions().find(item =>
+        item.id.toLowerCase() === extId.toLowerCase() ||
+        (repo && githubRepository(item.repoUrl || item.downloadUrl || item.homePage) === repo),
+      );
+      if (existing || fs.existsSync(targetDir)) {
+        throw new Error(`扩展已安装或目录已被占用：${existing?.displayName ?? extId}。请在已安装列表中管理。`);
+      }
     }
     const prevSourceMeta = fs.existsSync(targetDir)
       ? this.readManagedExtensionSourceMeta(targetDir)
@@ -1959,6 +1974,7 @@ export class TavernStorage {
         );
       }
       if (fs.existsSync(targetDir)) {
+        if (opts?.newInstallOnly) throw new Error(`扩展已安装：${extId}`);
         renameWithRetry(targetDir, backupDir);
         movedExistingToBackup = true;
       }
@@ -1970,8 +1986,9 @@ export class TavernStorage {
       const info = this.listManagedExtensions().find((item) => item.id === extId);
       if (!info) throw new Error('扩展写入完成但校验失败');
       const cfgMap = this.getConfig().managedExtensions ?? {};
-      if (opts?.preserveEnabled || !(extId in cfgMap)) {
+      if (opts?.newInstallOnly || opts?.preserveEnabled || !(extId in cfgMap)) {
         this.saveConfig({ managedExtensions: { ...cfgMap, [extId]: { enabled: prevEnabled } } });
+        if (opts?.newInstallOnly) info.enabled = false;
       }
       if (movedExistingToBackup) {
         try {

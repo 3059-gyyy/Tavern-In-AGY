@@ -2327,7 +2327,7 @@ export function AppView() {
 
   const {
     activation, loadedManagedExtIds, managedExtErrors, managedExtUpdateChecks, managedExtStatuses,
-    importManagedExtensions, installManagedExtensionFromUrl, checkManagedExtensionUpdates,
+    importManagedExtensions, installManagedExtensionFromUrl, installingCatalogUrl, checkManagedExtensionUpdates,
     updateManagedExtension, updateAllManagedExtensions, deleteManagedExtension,
   } = useManagedExtensions(extensionSession, {
     appRef, data, setData, latestDataForProxyRef, setStatusMsg, eventSource, stageUploadText, beginExtensionCapture,
@@ -3683,7 +3683,9 @@ export function AppView() {
                   updateChecks={managedExtUpdateChecks}
                   busy={regexBusy || Boolean(data.panelPreview)}
                   onImportFiles={importManagedExtensions}
+                  onImportHelper={scriptLibrary.importGlobalHelpers}
                   onInstallUrl={installManagedExtensionFromUrl}
+                  installingCatalogUrl={installingCatalogUrl}
                   onCheckUpdates={checkManagedExtensionUpdates}
                   onUpdateExtension={updateManagedExtension}
                   onUpdateAll={updateAllManagedExtensions}

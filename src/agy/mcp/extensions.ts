@@ -112,6 +112,7 @@ export function registerExtensionActions(deps: Dependencies, consumeUploadPayloa
         uploadId: z.string().optional(),
         url: z.string().optional(),
         branch: z.string().optional(),
+        catalogCommit: z.string().regex(/^[0-9a-f]{40}$/i).optional(),
         all: z.boolean().optional(),
         relPath: z.string().optional(),
         files: z
@@ -138,6 +139,7 @@ export function registerExtensionActions(deps: Dependencies, consumeUploadPayloa
       uploadId,
       url,
       branch,
+      catalogCommit,
       all,
       relPath,
       files,
@@ -182,6 +184,7 @@ export function registerExtensionActions(deps: Dependencies, consumeUploadPayloa
         }
         const { info, warning } = await storage.installManagedExtensionFromUrl(url.trim(), {
           branch: branch?.trim() || undefined,
+          catalogCommit,
         });
         return {
           content: [{ type: 'text', text: `installed ${info.id}` }],

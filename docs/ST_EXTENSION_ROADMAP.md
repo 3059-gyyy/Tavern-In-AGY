@@ -100,6 +100,12 @@
 - **阅读器与图片**　启用托管扩展时用聊天行映射正文 DOM 编号。扩展显示正则沿用阅读器渲染路径。图片支持按角色分目录保存及回显，不带目录的旧请求保持原返回格式。
 - **世界书**　[旧助手接口](../src/ui/compat/legacy-lorebook.ts)按 UID 局部更新，保留未提及的条目。需要整本替换时仍用 `replaceWorldbook`。
 
+### 兼容插件目录
+
+桌面侧栏「扩展与插件」中的[目录数据](../src/ui/extension-catalog.ts)随应用发布。新增条目时核对仓库、清单署名、版本号、完整提交 SHA、实测功能和限制。托管扩展与全局助手分开维护，没有公开安装包的助手只指向作者发布渠道，沿用本地导入。
+
+首次安装走 `story_app_managed_extension` 的 `installUrl` 动作。指定 `catalogCommit` 时只下载该提交，保留 GitHub 仓库供后续检查更新，默认停用并拒绝覆盖同源或同 ID 的扩展。用户主动更新仍跟踪仓库默认分支。回归见[来源匹配](../tests/extension-catalog.test.ts)、[安装与更新](../tests/managed-extensions.test.ts)和[侧栏交互](../tests/extension-catalog.fixture.tsx)。
+
 ### 第一轮功能复测
 
 **功能复测环境**　基于 `dev 2060aae` 的 P3 工作区。Windows Chrome 159 加载原版插件和实际侧栏，使用合成角色与临时存档。持久化走实际 MCP 或浏览器存储。AGY 通道、部分生成事件和服务响应使用模拟输入，图片为 1 × 1 PNG。下表只描述实测步骤。真实 AGY、外部模型、大图和长对话均待验证。

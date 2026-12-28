@@ -46,6 +46,8 @@ export function useManagedExtensions(
   }, [waitingForHelper]);
   const helperPending = waitingForHelper && !helperTimeout;
   const activation = useRef<{ ready: Promise<void>; finish: () => void } | null>(null);
+  // 下载可能跨越设置页切换。与扩展列表一起保留状态，避免重复发起安装。
+  const [installingCatalogUrl, setInstallingCatalogUrl] = useState<string | null>(null);
   const [loadedManagedExtIds, setLoadedManagedExtIds] = useState<string[]>([]);
   const [managedExtStatuses, setManagedExtStatuses] = useState<Record<string, ManagedExtensionStatus>>({});
   const managedExtErrors = useMemo(() => Object.fromEntries(Object.entries(managedExtStatuses)
@@ -190,14 +192,15 @@ export function useManagedExtensions(
     }
   }
 
-  async function installManagedExtensionFromUrl(url: string, branch?: string): Promise<boolean> {
+  async function installManagedExtensionFromUrl(url: string, branch?: string, catalogCommit?: string): Promise<boolean> {
     const app = appRef.current;
     if (!app) {
       setStatusMsg('在线安装托管扩展失败: 酒馆侧栏尚未连接');
       return false;
     }
     const cleanUrl = url.trim();
-    if (!cleanUrl) return false;
+    if (!cleanUrl || installingCatalogUrl) return false;
+    if (catalogCommit) setInstallingCatalogUrl(cleanUrl);
     try {
       setStatusMsg(`正在下载托管扩展: ${cleanUrl} ...`);
       const res = await callAppTool(
@@ -206,6 +209,7 @@ export function useManagedExtensions(
         {
           action: 'installUrl',
           url: cleanUrl,
+          ...(catalogCommit ? { catalogCommit } : {}),
           ...(branch?.trim() ? { branch: branch.trim() } : {}),
         },
         { timeout: 120_000 },
@@ -246,6 +250,8 @@ export function useManagedExtensions(
     } catch (err) {
       setStatusMsg(`在线安装托管扩展失败: ${err instanceof Error ? err.message : String(err)}`);
       return false;
+    } finally {
+      if (catalogCommit) setInstallingCatalogUrl(null);
     }
   }
 
@@ -411,7 +417,7 @@ export function useManagedExtensions(
   return {
     activation,
     loadedManagedExtIds, managedExtStatuses, managedExtErrors, managedExtUpdateChecks,
-    importManagedExtensions, installManagedExtensionFromUrl, checkManagedExtensionUpdates,
+    importManagedExtensions, installManagedExtensionFromUrl, installingCatalogUrl, checkManagedExtensionUpdates,
     updateManagedExtension, updateAllManagedExtensions, deleteManagedExtension,
   };
 }
