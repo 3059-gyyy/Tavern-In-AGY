@@ -9,6 +9,9 @@ import { captureTableFloorSnapshot } from '../src/core/table-db-engine.js';
 import { loadActiveTableDbLorebook, loadOrCreateStoryTableDb } from '../src/agy/table-db-runner.js';
 import { TavernStorage } from '../src/core/storage.js';
 import { StoryLogStore } from '../src/core/story-log.js';
+import { parseLorebookJson } from '../src/core/lorebook-engine.js';
+import { assemblePreInvocation, assembleSessionStart } from '../src/core/prompt-assembler.js';
+import { buildTurnDelta } from '../src/agy/turn-delta.js';
 import { handlePreInvocation } from '../src/agy/hook-pre-invocation.js';
 import { handleSessionStart } from '../src/agy/hook-session-start.js';
 import { handlePreToolUse } from '../src/agy/hook-pre-tool-use.js';
@@ -62,6 +65,37 @@ describe('turn and save integrity across the host hooks', () => {
     await server?.close();
     vi.unstubAllEnvs();
     fs.rmSync(dataDir, {recursive: true, force: true});
+  });
+
+  it('delivers complete embedded and external matches to search, fresh and reused writers', async () => {
+    const first = '潮'.repeat(5600) + '水道';
+    const second = '船'.repeat(2100) + '泊位';
+    const embeddedLorebook = parseLorebookJson({
+      entries: [{ uid: 1, key: ['港口'], content: first, order: 100 }],
+    }, 'Map', 'map');
+    const external = parseLorebookJson({
+      token_budget: 50, entries: [{ uid: 2, key: ['水道'], content: second, order: 10 }],
+    }, 'Chart', 'chart');
+    const card = { ...storage.getCard('hero')!, embeddedLorebook };
+    storage.saveCard(card);
+    storage.saveLorebook(external);
+    storage.saveConfig({ activeLorebookIds: [external.id] });
+    const session = storage.getSession('default');
+    session.lastIssuedCommitId = 'turn';
+    session.lastUserInputForCommit = '港口';
+    storage.saveSession(session);
+    const params = { config: storage.getConfig(), card, session, preset: null, lorebooks: [external] };
+    const texts = [
+      assembleSessionStart({ ...params, recentTurnTexts: ['港口'] }).systemMessage,
+      assemblePreInvocation({ ...params, recentMessages: ['港口'] }).systemMessage,
+      buildTurnDelta({ storage, storyKey: 'hero' })?.triggeredLoreText,
+    ];
+    for (const text of texts) {
+      expect(text?.includes(first)).toBe(true);
+      expect(text?.includes(second)).toBe(true);
+    }
+    const { hits } = await call('story_search_lorebook', { query: '港口' });
+    expect(hits.map((hit: { content: string }) => hit.content)).toEqual([first, second]);
   });
 
   it('keeps the selected UI theme across bootstrap and independent reading changes', async () => {
