@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { shiftDirectorStateOnRollback } from '../../core/story-director.js';
 import { storyTurnText } from '../../core/story-log.js';
+import { splitMvuNarrative } from '../../core/mvu-engine.js';
 import { clearTurnHandoff } from '../../core/story-turn-handoff.js';
 import type { TableReplySnapshot, TavernConfig } from '../../core/types.js';
 import { DEFAULT_SESSION_ID, getActiveStoryKey, type ActionContext } from './context.js';
@@ -31,24 +32,51 @@ export function registerHistoryActions(deps: Dependencies) {
         turnId: z.string(),
         narrative: z.string().optional(),
         userMessage: z.string().optional(),
+        expected: z.object({
+          cardId: z.string().min(1), chatSlot: z.string().min(1), revision: z.string().min(1),
+          index: z.number().int().positive(), previous: z.string(),
+        }).optional(),
       },
       _meta: APP_ONLY_META,
     },
-    async ({ turnId, narrative, userMessage }) => {
+    async ({ turnId, narrative, userMessage, expected }) => {
       const config = storage.getConfig();
       const storyKey = getActiveStoryKey(config);
       if (narrative === undefined && userMessage === undefined) {
         throw new Error('narrative 与 userMessage 至少需要提供一个');
       }
+      // REST 只持有局部历史。旧侧栏即使还显示原候选，也不能把它写进已切换的存档。
+      // 原有编辑器和助手没有 expected，仍使用原来的正文解析和用户消息清理逻辑。
+      if (expected) {
+        const stale = () => ({ content: [], structuredContent: { saved: false, conflict: true } });
+        if (config.activeCardId !== expected.cardId ||
+            (config.activeChatSlots?.[expected.cardId] || 'default') !== expected.chatSlot ||
+            storyLog.getFileRevision(storyKey)?.revision !== expected.revision ||
+            getHeavySubsystems().imDispatcher.isDirectorBusy(storage)) return stale();
+        const matches = storyLog.readTurns(storyKey, true).filter(t => t.turnId === turnId);
+        if (matches.length !== 1) return stale();
+        const [turn] = matches;
+        if (!turn || turn.index !== expected.index ||
+            (narrative !== undefined ? turn.narrative : turn.userMessage) !== expected.previous) return stale();
+        // REST 行没有隐藏的 MVU 显示块，不能用纯正文抹掉它，也不能悄悄解析掉新标签。
+        const unsupported = { content: [], structuredContent: { saved: false, unsupported: true } };
+        if (narrative !== undefined) {
+          const text = storyTurnText(narrative);
+          if (userMessage !== undefined || turn.userOnly || turn.displayNarrative !== undefined ||
+              splitMvuNarrative(narrative).displayText !== undefined || text.narrative !== narrative ||
+              text.memorySummary !== undefined) return unsupported;
+        } else if (!userMessage || userMessage.trim() !== userMessage) return unsupported;
+        if (storyLog.getFileRevision(storyKey)?.revision !== expected.revision) return stale();
+      }
       if (narrative !== undefined) {
-        storyLog.editTurn(storyKey, turnId, narrative);
+        storyLog.editTurn(storyKey, turnId, narrative, expected?.revision);
       }
       if (userMessage !== undefined) {
-        storyLog.editTurnUserMessage(storyKey, turnId, userMessage);
+        storyLog.editTurnUserMessage(storyKey, turnId, userMessage, expected?.revision);
       }
       return {
         content: [{ type: 'text', text: 'turn edited' }],
-        structuredContent: buildBootstrapPayload(),
+        structuredContent: expected ? { ...buildBootstrapPayload(), saved: true } : buildBootstrapPayload(),
       };
     },
   );
@@ -201,6 +229,7 @@ export function registerHistoryActions(deps: Dependencies) {
           cardId: z.string(),
           chatSlot: z.string(),
           lastTurnId: z.string(),
+          revision: z.string().optional(),
           userMessage: z.string(),
         }).optional(),
       },
@@ -216,12 +245,13 @@ export function registerHistoryActions(deps: Dependencies) {
         const activeChatSlot = config.activeCardId ? (config.activeChatSlots?.[config.activeCardId] || 'default') : 'default';
         if (activeCardId !== expected.cardId ||
             activeChatSlot !== expected.chatSlot ||
-            !target || target.userMessage !== expected.userMessage ||
+            (expected.revision !== undefined && storyLog.getFileRevision(storyKey)?.revision !== expected.revision) ||
+            !target || (target.userMessage ?? '') !== expected.userMessage ||
             beforeRollback.at(-1)?.turnId !== expected.lastTurnId ||
             Boolean(storyLog.pendingSwipe(storyKey, beforeRollback)) ||
             !storyLog.checkLatestSnapshot(storyKey, expected.lastTurnId) ||
             getHeavySubsystems().imDispatcher.isDirectorBusy(storage)) {
-          throw new Error('存档已变化或正在生成，请刷新后再修改发言。');
+          throw new Error('存档已变化或正在生成，请刷新后再操作。');
         }
       }
       storyLog.rollbackToTurn(storyKey, turnId, inclusive);

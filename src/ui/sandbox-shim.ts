@@ -7,6 +7,7 @@ import { IFRAME_EVENT_TYPES, ST_EVENT_TYPES } from './st-context';
 import { createChatApiFetch } from './sandbox-api-proxy';
 import { buildSandboxExportBridgeScript } from './export-bridge';
 import { sandboxJQueryScript } from './compat/panel-bridge';
+import { legacyLorebookScript } from './compat/legacy-lorebook';
 import type { SandboxShimOptions } from './compat/sandbox-protocol';
 import { buildInlineHelperTags, safeJsonForInlineScript, type InlineHelperScript } from './compat/helper-scripts';
 
@@ -547,7 +548,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         }
         const val = Reflect.get(target, prop, target);
         if (typeof val === 'function') {
-          if (!canOverrideProxyGet(target, prop)) return val;
+          // 助手会用严格相等判断自己的拦截器是否安装成功。再包一层会让它重复安装，
+          // 其它扩展接管 fetch 后，旧拦截器仍会处理同一请求。
+          if (recordedParentWrites.get(prop)?.assignedFunction === val || !canOverrideProxyGet(target, prop)) return val;
           let wrapped = parentWinFnCache.get(val);
           if (!wrapped) {
             const isJq = prop === '$' || prop === 'jQuery';
@@ -595,7 +598,10 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
             recordedParentWrites.set(prop, { exists, originalValue });
           }
         }
-        return Reflect.set(target, prop, value, target);
+        const written = Reflect.set(target, prop, value, target);
+        const record = recordedParentWrites.get(prop);
+        if (written && record) record.assignedFunction = typeof value === 'function' ? value : undefined;
+        return written;
       },
       deleteProperty(target, prop) {
         if (shouldTrackParentWrite(prop) && !window.__tavernPagehideDispatched && !recordedParentWrites.has(prop)) {
@@ -800,6 +806,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     if (chatId !== nextId && ${Boolean(opts.helperRuntime)}) {
       pendingHelperSend?.finish(false);
       clearVirtualComposerInput();
+      if (CHAT.some(row => row?.__pendingUser)) window.__tavernGenerationBridge?.cancel();
     }
     chatId = nextId;
   }
@@ -1274,7 +1281,15 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         filter: typeof item.filter === 'function' ? item.filter : null,
       });
     }
-    return { uninject: () => uninjectPrompts(ids) };
+    const handle = { uninject: () => uninjectPrompts(ids) };
+    // 插件停用时只撤销自己的注入。后来的助手可能已用同一 id 更新了提示词。
+    const owned = ids.map(id => [id, INJECTED_PROMPTS.get(id)]);
+    Object.defineProperty(handle, 'releaseManaged', { value: () => {
+      for (const [id, prompt] of owned) {
+        if (INJECTED_PROMPTS.get(id) === prompt) INJECTED_PROMPTS.delete(id);
+      }
+    } });
+    return handle;
   }
   function uninjectPrompts(ids){
     if (!Array.isArray(ids)) return;
@@ -1401,6 +1416,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         widgetId: WID,
         type: 'tavern:updateScopedVars',
         scope: scope,
+        target: scope === 'chat' ? statWriteScope() : undefined,
         scriptId: scriptId,
         data: cloneDeep(data || {}),
       }, '*');
@@ -2516,6 +2532,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       strategy: Object.assign({ type: constant ? 'constant' : 'selective', keys: keys, keys_secondary: { logic: 'and_any', keys: secondaryKeys } }, obj.strategy || {}),
     });
   }
+  ${legacyLorebookScript}
   function getWorldbookNames(){
     return WORLDBOOK_NAMES.slice();
   }
@@ -2850,24 +2867,15 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     }
     return count > 0;
   }
-  async function saveChat(){
-    const hostSave = parentContext()?.saveChat;
-    if (typeof hostSave === 'function') {
-      await hostSave();
-      return true;
-    }
-    await requestHelperControl('saveChat', {}).catch(() => {});
-    return true;
+  async function saveThroughHost(conditional){
+    const ctx = parentContext();
+    const hostSave = (conditional && ctx?.saveChatConditional) || ctx?.saveChat;
+    if (typeof hostSave === 'function') return (await hostSave()) !== false;
+    const receipt = await requestHelperControl('saveChat', {});
+    return receipt.saved === true;
   }
-  async function saveChatConditional(){
-    const hostSave = parentContext()?.saveChatConditional || parentContext()?.saveChat;
-    if (typeof hostSave === 'function') {
-      await hostSave();
-      return true;
-    }
-    await requestHelperControl('saveChat', {}).catch(() => {});
-    return true;
-  }
+  function saveChat(){ return saveThroughHost(false); }
+  function saveChatConditional(){ return saveThroughHost(true); }
   async function deleteLastMessage(){
     const lastId = getLastMessageId();
     if (typeof lastId === 'number' && lastId > 0) {
@@ -3307,9 +3315,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     deletePreset,
     renamePreset,
     getLorebookEntries: getWorldbook,
-    setLorebookEntries: replaceWorldbook,
-    createLorebookEntries: createWorldbookEntries,
-    deleteLorebookEntries: deleteWorldbookEntries,
+    setLorebookEntries,
+    createLorebookEntries,
+    deleteLorebookEntries,
     registerVariableSchema: registerVariableSchemaUiOnly,
     registerMvuSchema: registerVariableSchemaUiOnly,
     getScriptId,
@@ -4627,9 +4635,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   window.deletePreset = deletePreset;
   window.renamePreset = renamePreset;
   window.getLorebookEntries = getWorldbook;
-  window.setLorebookEntries = replaceWorldbook;
-  window.createLorebookEntries = createWorldbookEntries;
-  window.deleteLorebookEntries = deleteWorldbookEntries;
+  window.setLorebookEntries = setLorebookEntries;
+  window.createLorebookEntries = createLorebookEntries;
+  window.deleteLorebookEntries = deleteLorebookEntries;
   window.getScriptId = getScriptId;
   window.getScriptName = getScriptName;
   Object.assign(window, { getScriptInfo, replaceScriptInfo, getButtonEvent, getScriptButtons, replaceScriptButtons, appendInexistentScriptButtons, updateScriptButtonsWith, getRequestHeaders });
@@ -4674,6 +4682,33 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   } catch { /* Opaque floor frames use their own worldbook bridge. */ }
 
   let activeGenAbort = null;
+  function clearPendingGenerationUser(){
+    for (let i = CHAT.length - 1; i >= 0; i--){
+      if (CHAT[i] && CHAT[i].__pendingUser) CHAT.splice(i, 1);
+    }
+    LAST_MESSAGE_ID = CHAT.length > 0 ? (Number(CHAT[CHAT.length - 1].message_id) || 0) : 0;
+  }
+  function beginGenerationUser(userText){
+    clearPendingGenerationUser();
+    const nextId = CHAT.length > 0 ? LAST_MESSAGE_ID + 1 : 0;
+    CHAT.push({
+      message_id: nextId, name: USER, role: 'user', is_user: true, is_system: false,
+      is_hidden: false, mes: userText, message: userText, __pendingUser: true,
+    });
+    LAST_MESSAGE_ID = nextId;
+    return getLastMessageId();
+  }
+  // On a mixed turn the host owns dispatch. Only call local listeners here, never
+  // emitPairAndWait, which would also run every extension listener a second time.
+  if (IS_HELPER_RUNTIME) window.__tavernGenerationBridge = {
+    begin: beginGenerationUser,
+    emit: (event, ...args) => emitLocalAsync(event, args),
+    prompts: resolveActiveInjectedPrompts,
+    cancel(){
+      if (activeGenAbort) activeGenAbort.abort();
+      clearPendingGenerationUser();
+    }
+  };
   function isHostMessageSource(src) {
     return src === originalParent || src === window.parent || src === window;
   }
@@ -4737,24 +4772,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         activeGenAbort = controller;
         (async function(){
           try {
-            // Strip any stale pending user placeholder from an earlier cancelled send
-            for (let i = CHAT.length - 1; i >= 0; i--){
-              if (CHAT[i] && CHAT[i].__pendingUser) CHAT.splice(i, 1);
-            }
-            const nextId = CHAT.length > 0 ? (Number(CHAT[CHAT.length - 1].message_id) || 0) + 1 : 0;
-            CHAT.push({
-              message_id: nextId,
-              name: USER,
-              role: 'user',
-              is_user: true,
-              is_system: false,
-              is_hidden: false,
-              mes: userText,
-              message: userText,
-              __pendingUser: true,
-            });
-            LAST_MESSAGE_ID = nextId;
-            const userChatIndex = getLastMessageId();
+            const userChatIndex = beginGenerationUser(userText);
             const options = {
               automatic_trigger: false,
               quiet_prompt: false,
@@ -4842,7 +4860,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     }
     if (msg.type === 'tavern:chatChanged') {
       localExtras.clear();
-      SCOPED_VARS.chat = {};
+      SCOPED_VARS.chat = msg.variables && typeof msg.variables === 'object' ? cloneDeep(msg.variables) : {};
       switchHelperChat(msg.chatId || 'default');
       emitLocal(tavern_events.CHAT_CHANGED, [chatId]);
       return;
@@ -4878,12 +4896,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       if (typeof msg.activeGreetingIndex === 'number') writeGreetingIndex = msg.activeGreetingIndex;
       // P1-1: Sync latest turn into mutable CHAT & LAST_MESSAGE_ID before firing turn events
       const hadPendingUser = CHAT.some(function(m){ return Boolean(m && m.__pendingUser); });
-      if (hadPendingUser && (msg.turnCountChanged || msg.latestTurn)) {
-        for (let i = CHAT.length - 1; i >= 0; i--){
-          if (CHAT[i] && CHAT[i].__pendingUser) CHAT.splice(i, 1);
-        }
-        LAST_MESSAGE_ID = CHAT.length > 0 ? (Number(CHAT[CHAT.length - 1].message_id) || 0) : 0;
-      }
+      if (hadPendingUser && (msg.turnCountChanged || msg.latestTurn)) clearPendingGenerationUser();
       const prevLastId = LAST_MESSAGE_ID;
       let rolledBack = false;
       if (msg.latestTurn && typeof msg.latestTurn === 'object' && typeof msg.latestTurn.index === 'number') {

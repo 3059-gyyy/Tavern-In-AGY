@@ -12,9 +12,68 @@ interface Props {
     publicTunnel?: boolean;
   }) => Promise<void>;
   onRotateSecret: () => Promise<void>;
+  onCopyFallback?: (text: string) => Promise<boolean>;
 }
 
-export function CompanionWebSettings({ config, status, relayAuthorized, onSave, onRotateSecret }: Props) {
+/**
+ * Three-tier clipboard copy:
+ * 1. `navigator.clipboard.writeText` (may reject with NotAllowedError inside sandboxed iframes)
+ * 2. Legacy `textarea + document.execCommand('copy')` (only succeeds when return value is true)
+ * 3. Optional host-side MCP clipboard fallback (`story_app_copy_clipboard`)
+ */
+export async function copyTextWithFallback(
+  text: string,
+  fallback?: (text: string) => Promise<boolean>,
+): Promise<boolean> {
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // A restricted iframe can deny access to the getter itself or reject writeText.
+  }
+
+  if (typeof document !== 'undefined' && typeof document.execCommand === 'function') {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '0';
+    ta.style.left = '0';
+    ta.style.opacity = '0';
+    ta.style.pointerEvents = 'none';
+    document.body.appendChild(ta);
+    try {
+      ta.focus();
+      ta.select();
+      if (typeof ta.setSelectionRange === 'function') {
+        ta.setSelectionRange(0, text.length);
+      }
+      if (document.execCommand('copy')) {
+        return true;
+      }
+    } catch {
+      // Fall through to host clipboard fallback.
+    } finally {
+      ta.remove();
+    }
+  }
+
+  if (fallback) {
+    try {
+      return Boolean(await fallback(text));
+    } catch {
+      return false;
+    }
+  }
+
+  return false;
+}
+
+export function CompanionWebSettings({
+  config, status, relayAuthorized, onSave, onRotateSecret, onCopyFallback,
+}: Props) {
   const enabled = Boolean(config?.enabled);
   const bindMode: CompanionBindMode = config?.bindMode === 'loopback' ? 'loopback' : 'lan';
   const currentPort = config?.port ?? 18765;
@@ -22,7 +81,7 @@ export function CompanionWebSettings({ config, status, relayAuthorized, onSave, 
 
   const [portDraft, setPortDraft] = useState<string>(String(currentPort));
   const [busy, setBusy] = useState(false);
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [copyFeedback, setCopyFeedback] = useState<{ key: string; ok: boolean } | null>(null);
 
   useEffect(() => {
     setPortDraft(String(currentPort));
@@ -39,24 +98,17 @@ export function CompanionWebSettings({ config, status, relayAuthorized, onSave, 
   };
 
   const copyText = async (key: string, text: string) => {
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(text);
-      } else {
-        const ta = document.createElement('textarea');
-        ta.value = text;
-        ta.style.position = 'fixed';
-        ta.style.opacity = '0';
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand('copy');
-        document.body.removeChild(ta);
-      }
-      setCopiedKey(key);
-      window.setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 1800);
-    } catch {
-      // Clipboard may be unavailable inside restricted sandbox
-    }
+    const ok = await copyTextWithFallback(text, onCopyFallback);
+    setCopyFeedback({ key, ok });
+    window.setTimeout(
+      () => setCopyFeedback((cur) => (cur?.key === key ? null : cur)),
+      1800,
+    );
+  };
+
+  const copyLabel = (key: string) => {
+    if (copyFeedback?.key !== key) return '复制';
+    return copyFeedback.ok ? '已复制' : '复制失败';
   };
 
   const commitPort = () => {
@@ -245,7 +297,7 @@ export function CompanionWebSettings({ config, status, relayAuthorized, onSave, 
                       disabled={busy}
                       onClick={() => void copyText('code', status.pairCode!)}
                     >
-                      {copiedKey === 'code' ? '已复制' : '复制'}
+                      {copyLabel('code')}
                     </button>
                   </div>
                 )}
@@ -261,7 +313,7 @@ export function CompanionWebSettings({ config, status, relayAuthorized, onSave, 
                       className="btn btn-xs"
                       onClick={() => void copyText('pair', status.pairUrl!)}
                     >
-                      {copiedKey === 'pair' ? '已复制' : '复制'}
+                      {copyLabel('pair')}
                     </button>
                   </div>
                   {status.tunnelUrl && status.lanUrls[0] && (
@@ -273,7 +325,7 @@ export function CompanionWebSettings({ config, status, relayAuthorized, onSave, 
                         className="btn btn-xs"
                         onClick={() => void copyText('lan0', status.lanUrls[0])}
                       >
-                        {copiedKey === 'lan0' ? '已复制' : '复制'}
+                        {copyLabel('lan0')}
                       </button>
                     </div>
                   )}
@@ -286,7 +338,7 @@ export function CompanionWebSettings({ config, status, relayAuthorized, onSave, 
                         className="btn btn-xs"
                         onClick={() => void copyText(`alt-${idx}`, u)}
                       >
-                        {copiedKey === `alt-${idx}` ? '已复制' : '复制'}
+                        {copyLabel(`alt-${idx}`)}
                       </button>
                     </div>
                   ))}
@@ -300,7 +352,7 @@ export function CompanionWebSettings({ config, status, relayAuthorized, onSave, 
                         void copyText('ts', `tailscale serve --bg http://127.0.0.1:${status.port}`)
                       }
                     >
-                      {copiedKey === 'ts' ? '已复制' : '复制'}
+                      {copyLabel('ts')}
                     </button>
                   </div>
                 </div>

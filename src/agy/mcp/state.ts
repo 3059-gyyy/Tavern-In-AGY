@@ -22,22 +22,58 @@ export function registerVariableActions(deps: Dependencies) {
       description: 'Replace the active chat metadata variables if the previous value still matches.',
       inputSchema: {
         cardId: z.string(), chatSlot: z.string(), previous: z.record(z.unknown()), variables: z.record(z.unknown()),
+        revision: z.string().min(1).optional(),
+        messages: z.array(z.object({
+          key: z.string().min(1).max(300), previous: z.record(z.unknown()).nullable(), value: z.record(z.unknown()).nullable(),
+        })).optional(),
+        metadata: z.object({ previous: z.record(z.unknown()), value: z.record(z.unknown()) }).optional(),
       },
       _meta: APP_ONLY_META,
     },
-    async ({ cardId, chatSlot, previous, variables }) => {
+    async ({ cardId, chatSlot, previous, variables, revision, metadata, messages }) => {
       const config = storage.getConfig();
       if (cardId !== config.activeCardId || chatSlot !== (config.activeChatSlots?.[cardId] || 'default')) {
         throw new Error('聊天存档已切换');
       }
       const key = getActiveStoryKey(config);
+      if (revision && (storyLog.getFileRevision(key)?.revision !== revision ||
+          JSON.stringify(variables).length > MAX_SCOPED_VARS_JSON_CHARS)) {
+        return { content: [], structuredContent: { saved: false } };
+      }
       const session = storage.getSession(DEFAULT_SESSION_ID);
       const current = session.scopedVariables?.chatByStoryKey?.[key] ?? {};
-      if (!isDeepStrictEqual(current, variables)) {
-        if (!isDeepStrictEqual(current, previous)) throw new Error('聊天变量已变更，请刷新后重试');
-        session.scopedVariables ??= {};
-        session.scopedVariables.chatByStoryKey ??= {};
-        session.scopedVariables.chatByStoryKey[key] = variables;
+      const oldMeta = session.scopedVariables?.metadataByStoryKey?.[key] ?? {};
+      const writeVars = !isDeepStrictEqual(current, variables);
+      const writeMeta = metadata && !isDeepStrictEqual(oldMeta, metadata.value);
+      if (writeVars && !isDeepStrictEqual(current, previous)) throw new Error('聊天变量已变更，请刷新后重试');
+      if (writeMeta && !isDeepStrictEqual(oldMeta, metadata.previous)) throw new Error('聊天元数据已变更，请刷新后重试');
+      if (metadata && ('variables' in metadata.value || JSON.stringify(metadata.value).length > MAX_SCOPED_VARS_JSON_CHARS ||
+          JSON.stringify(variables).length > MAX_SCOPED_VARS_JSON_CHARS)) throw new Error('聊天元数据格式或大小超限');
+      // 转换为独立副本，所有消息的旧值都核对成功后才连同元数据一次落盘。
+      let nextMessages: Record<string, Record<string, unknown>> | undefined;
+      if (messages?.length) {
+        const rows = new Map(Object.entries(session.scopedVariables?.messageFieldsByStoryKey?.[key] ?? {}));
+        for (const change of messages) {
+          const target = JSON.parse(change.key);
+          if (!Array.isArray(target) || target.length !== 2 ||
+              !(target[0] === 'greeting' ? Number.isSafeInteger(target[1]) && target[1] >= 0 :
+                (target[0] === 'user' || target[0] === 'assistant') && typeof target[1] === 'string' && target[1])) {
+            throw new Error('聊天消息标识无效');
+          }
+          const before = rows.get(change.key) ?? null;
+          if (isDeepStrictEqual(before, change.value)) continue;
+          if (!isDeepStrictEqual(before, change.previous)) throw new Error('聊天消息附加数据已变更，请刷新后重试');
+          if (change.value) rows.set(change.key, change.value);
+          else rows.delete(change.key);
+        }
+        nextMessages = Object.fromEntries(rows);
+        if (JSON.stringify(nextMessages).length > MAX_SCOPED_VARS_JSON_CHARS) throw new Error('聊天消息附加数据大小超限');
+      }
+      if (writeVars || writeMeta || nextMessages) {
+        const buckets = session.scopedVariables ??= {};
+        if (nextMessages) (buckets.messageFieldsByStoryKey ??= {})[key] = nextMessages;
+        if (writeVars) (buckets.chatByStoryKey ??= {})[key] = variables;
+        if (writeMeta) (buckets.metadataByStoryKey ??= {})[key] = metadata.value;
         storage.saveSession(session);
       }
       return { content: [], structuredContent: { saved: true } };

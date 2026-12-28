@@ -1,10 +1,38 @@
-import { useCallback, useEffect, useRef, type RefObject } from 'react';
+import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
+import { createExtensionSettingsWriter } from './compat/extension-settings-writer';
+import { parseRegexImportJson } from '../core/regex-parser';
+import type { RegexScript } from '../core/types';
 import { callAppTool } from './app-rpc';
 import type { AppClient, BootstrapData } from './app-model';
+import { ST_EVENT_TYPES, type createContextEventSource } from './st-context';
+
+async function readStoredSettings(app: AppClient): Promise<Record<string, unknown>> {
+  const parts: string[] = [];
+  let offset = 0;
+  for (;;) {
+    const res = await callAppTool(app, 'story_app_get_extension_settings', { offset });
+    const sc = res?.structuredContent;
+    if (res?.isError || !sc || sc.ok === false) throw new Error('未能读取扩展设置');
+    if (sc.settings && typeof sc.settings === 'object' && !Array.isArray(sc.settings)) {
+      return sc.settings as Record<string, unknown>;
+    }
+    if (typeof sc.chunk !== 'string') throw new Error('扩展设置分片缺失');
+    parts.push(sc.chunk);
+    offset += sc.chunk.length;
+    if (sc.next == null) {
+      if (typeof sc.totalLength === 'number' && sc.totalLength !== offset) throw new Error('扩展设置读取不完整');
+      const loaded = JSON.parse(parts.join(''));
+      if (!loaded || typeof loaded !== 'object' || Array.isArray(loaded)) throw new Error('无效的扩展设置');
+      return loaded;
+    }
+    if (!sc.chunk || sc.next !== offset) throw new Error('扩展设置分片不连续');
+  }
+}
 
 // ST 扩展会长期保留 extension_settings 的引用。加载完成时在原对象上合并，保留早到的用户修改。
 export function useExtensionSettings(
   appRef: RefObject<AppClient | null>, data: BootstrapData | null, companionMode: boolean,
+  eventSource: ReturnType<typeof createContextEventSource>,
 ) {
   const extensionSettingsRef = useRef<Record<string, unknown>>({
     regex: [],
@@ -20,49 +48,55 @@ export function useExtensionSettings(
       ejs_enabled: true,
     },
   });
+  const [displayRules, setDisplayRules] = useState<RegexScript[]>([]);
+  const syncDisplayRules = useCallback(() => {
+    const raw = extensionSettingsRef.current.regex;
+    if (!Array.isArray(raw)) return;
+    const rules = raw.flatMap(item => {
+      try { return parseRegexImportJson(item).filter(rule => rule.markdownOnly && !rule.disabled); }
+      catch { return []; }
+    });
+    setDisplayRules(previous => JSON.stringify(previous) === JSON.stringify(rules) ? previous : rules);
+  }, []);
   const extSettingsHydratedRef = useRef<boolean>(false);
+  const [settingsState, setSettingsState] = useState<'loading' | 'ready' | 'failed'>('loading');
   const extSettingsReadyRef = useRef<boolean>(false);
   const extSettingsDirtyBeforeReadyRef = useRef<boolean>(false);
   const extSettingsSaveTimerRef = useRef<number | null>(null);
-  const persistExtensionSettingsNow = useCallback(async () => {
-    if (companionMode) return;
+  const [writeSettings] = useState(() => createExtensionSettingsWriter(extensionSettingsRef.current));
+  const saveExtensionSettings = useCallback(async (patch: Record<string, unknown>) => {
     const app = appRef.current;
-    if (!app) return;
+    if (!app || companionMode || !extSettingsReadyRef.current) throw new Error('扩展设置尚不可写');
+    await writeSettings(app, patch);
+    syncDisplayRules();
+  }, [companionMode, writeSettings, syncDisplayRules]);
+  const persistExtensionSettingsNow = useCallback(async () => {
+    const app = appRef.current;
+    if (!app || companionMode) return false;
     if (!extSettingsReadyRef.current) {
       extSettingsDirtyBeforeReadyRef.current = true;
-      return;
+      return false;
     }
-    try {
-      const jsonText = JSON.stringify(extensionSettingsRef.current);
-      if (jsonText.length <= 240_000) {
-        await callAppTool(app, 'story_app_save_extension_settings', { jsonText, replace: true });
-      } else {
-        const chunkSize = 220_000;
-        const totalChunks = Math.ceil(jsonText.length / chunkSize);
-        const uploadId = `extset-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-        for (let i = 0; i < totalChunks; i += 1) {
-          await callAppTool(app, 'story_app_upload_chunk', {
-            uploadId,
-            chunkIndex: i,
-            totalChunks,
-            data: jsonText.slice(i * chunkSize, (i + 1) * chunkSize),
-          });
-        }
-        await callAppTool(app, 'story_app_save_extension_settings', { uploadId, replace: true });
-      }
-    } catch {
-      // ignore transient save error
-    }
-  }, [companionMode]);
+    syncDisplayRules();
+    await writeSettings(app);
+    return true;
+  }, [companionMode, writeSettings, syncDisplayRules]);
+  const saveSettings = useCallback(async () => {
+    const app = appRef.current;
+    if (!await persistExtensionSettingsNow()) return false;
+    // ST 仅在 saveSettings 成功后通知插件。聊天存盘和 REST 局部写入不能确认仍在防抖的设置。
+    if (appRef.current === app) await eventSource.emit(ST_EVENT_TYPES.SETTINGS_UPDATED);
+    return true;
+  }, [persistExtensionSettingsNow, eventSource]);
   const saveSettingsDebounced = useCallback(() => {
     if (extSettingsSaveTimerRef.current !== null) {
       window.clearTimeout(extSettingsSaveTimerRef.current);
     }
     extSettingsSaveTimerRef.current = window.setTimeout(() => {
       extSettingsSaveTimerRef.current = null;
-      void persistExtensionSettingsNow();
-    }, 450);
-  }, [persistExtensionSettingsNow]);
+      void saveSettings().catch(error => console.warn('扩展设置未保存', error));
+    }, 1000); // 与 ST 的 DEFAULT_SAVE_EDIT_TIMEOUT 一致，防止插件把过早的确认当作旧请求而反复补写。
+  }, [saveSettings]);
   useEffect(() => {
     if (!data || extSettingsHydratedRef.current) return;
     const app = appRef.current;
@@ -70,32 +104,15 @@ export function useExtensionSettings(
     extSettingsHydratedRef.current = true;
     void (async () => {
       try {
-        let offset: number | undefined = 0;
-        const parts: string[] = [];
-        let loaded: Record<string, unknown> | null = null;
-        let failed = false;
-        while (offset !== undefined) {
-          const res = await callAppTool(app, 'story_app_get_extension_settings', { offset });
-          if (res?.isError) {
-            failed = true;
-            break;
-          }
-          const sc = (res?.structuredContent ?? {}) as { settings?: Record<string, unknown>; chunk?: string; next?: number | null };
-          if (sc.settings && typeof sc.settings === 'object') {
-            loaded = sc.settings;
-            break;
-          }
-          if (typeof sc.chunk === 'string') parts.push(sc.chunk);
-          offset = typeof sc.next === 'number' ? sc.next : undefined;
-        }
-        if (failed) {
-          extSettingsHydratedRef.current = false;
-          return;
-        }
-        if (!loaded && parts.length > 0) {
-          loaded = JSON.parse(parts.join('')) as Record<string, unknown>;
-        }
-        if (loaded && typeof loaded === 'object') {
+        // 插件在激活时会写入默认值。读取失败时从头重试，不能让默认值覆盖尚未读到的用户配置。
+        const loaded = await readStoredSettings(app).catch(async error => {
+          if (companionMode || appRef.current !== app) throw error;
+          await new Promise(resolve => setTimeout(resolve, 300));
+          if (appRef.current !== app) throw error;
+          return readStoredSettings(app);
+        });
+        if (appRef.current !== app) return;
+        {
           const target = extensionSettingsRef.current;
           for (const [k, v] of Object.entries(loaded)) {
             if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
@@ -117,6 +134,7 @@ export function useExtensionSettings(
             }
           }
         }
+        extensionSettingsRef.current.sd ??= { prompts: {}, character_prompts: {}, character_negative_prompts: {} };
         if (!Array.isArray(extensionSettingsRef.current.regex)) {
           extensionSettingsRef.current.regex = [];
         }
@@ -135,14 +153,17 @@ export function useExtensionSettings(
           };
         }
         extSettingsReadyRef.current = true;
+        syncDisplayRules();
+        setSettingsState('ready');
         if (extSettingsDirtyBeforeReadyRef.current) {
           extSettingsDirtyBeforeReadyRef.current = false;
-          void persistExtensionSettingsNow();
+          void saveSettings().catch(error => console.warn('扩展设置未保存', error));
         }
       } catch {
         extSettingsHydratedRef.current = false;
+        setSettingsState('failed');
       }
     })();
-  }, [data, persistExtensionSettingsNow]);
-  return { extensionSettingsRef, saveSettingsDebounced, persistExtensionSettingsNow };
+  }, [data, saveSettings, syncDisplayRules]);
+  return { displayRules, extensionSettingsRef, settingsState, saveSettings, saveSettingsDebounced, persistExtensionSettingsNow, saveExtensionSettings };
 }

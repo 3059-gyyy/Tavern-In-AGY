@@ -29,7 +29,8 @@ export function OpeningFloor({
   if (!showOpeningChrome && !panelScope) return null;
   const turnCount = renderer.storyTurns?.length ?? 0;
   const currentOpeningText = allOpeningGreetings[openingGreetingIdx] || activeCard?.firstMessage || '';
-  const displayOpeningText = activeCard?.renderedOpening ?? currentOpeningText;
+  const openingBlock = view.blocks?.get(0);
+  const displayOpeningText = openingBlock?.text ?? activeCard?.renderedOpening ?? currentOpeningText;
   const hidePlaceholderOpening =
     compatMesTextHasExternalUi &&
     openingGreetingIdx === 0 &&
@@ -37,11 +38,12 @@ export function OpeningFloor({
       (currentOpeningText.length < 300 && /占位|酒馆助手/.test(currentOpeningText)));
   return (
     <div
-      className={
+      {...(view.extensionRows && { mesid: "0", is_user: "false", is_system: "false", ch_name: activeCard?.name })}
+      className={(view.extensionRows ? "mes " : "") + (
         showOpeningChrome
           ? 'story-paper'
           : `st-compat-opening-shell${compatMesTextHasExternalUi ? ' has-external-ui' : ''}`
-      }
+      )}
       style={visible ? undefined : { display: 'none' }}
     >
       {showOpeningChrome && activeCard && (
@@ -94,12 +96,12 @@ export function OpeningFloor({
         </div>
       )}
 
-      <div className="st-opening-body">
+      <div className={view.extensionRows ? "st-opening-body mes_block" : "st-opening-body"}>
         {panelScope && (
-          <div key={panelScope} id="chat" className="st-compat-chat-host">
+          <div key={panelScope} id={view.extensionRows ? undefined : "chat"} className="st-compat-chat-host">
             <div
-              className="mes"
-              {...{ mesid: '0', is_user: 'false', is_system: 'false', ch_name: activeCard?.name ?? '' }}
+              className={view.extensionRows ? undefined : "mes"}
+              {...(!view.extensionRows && { mesid: '0', is_user: 'false', is_system: 'false', ch_name: activeCard?.name ?? '' })}
             >
               <div className="mes_block">
                 <div ref={compatMesTextRef} className="mes_text" />
@@ -120,7 +122,8 @@ export function OpeningFloor({
             <button className="btn btn-xs" onClick={() => setShowSavedOpening(true)}>展开开场白</button>
           ) : hidePlaceholderOpening ? null : (
             <FloorRenderer
-              key={`opening-${activeCard.id}-${openingGreetingIdx}`}
+              extensionMessage={Boolean(view.extensionRows && !panelScope)}
+              key={`opening-${activeCard.id}-${openingGreetingIdx}-${openingBlock?.revision ?? 0}`}
               {...renderer}
               narrative={displayOpeningText
                 .replace(/\{\{char\}\}|<char>/gi, activeCard.name)

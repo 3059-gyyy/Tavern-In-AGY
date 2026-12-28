@@ -144,7 +144,8 @@ describe('startup performance: lazy floor iframes & non-blocking panel open guar
     expect(floorSrc).toMatch(/mounted\s+\?\s+buildProseBeautifierSrcDoc\(/);
     // Initial chat load / tab switch uses instant scroll so smooth scroll doesn't sweep off-screen lazy iframes,
     // and hostMountEnabled waits until !data.panelPreview so #extensionsMenu DOM is actually mounted first.
-    expect(appSrc).toContain("chatEndRef.current?.scrollIntoView({ behavior: 'auto' })");
+    const readerScroll = fs.readFileSync(path.join(root, 'src/ui/reader/useReaderScroll.ts'), 'utf8');
+    expect(readerScroll).toContain("chatEndRef.current?.scrollIntoView({ behavior: 'auto' })");
     expect(appSrc).toContain('!data!.panelPreview && data!.config.allowHostDomHelperMount !== false');
   });
 

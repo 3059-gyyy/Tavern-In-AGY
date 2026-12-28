@@ -3,8 +3,10 @@
 // 扩展脚本改写和模块加载分别看 compat/extension-rewrite.ts 和 compat/extension-graph.ts。
 
 import type { NativeWorldInfo } from './world-info';
+import { ST_COMPAT_VERSION } from '../core/types';
 import { callAppTool, type AppRpcClient } from './app-rpc';
 import { base64ToUint8Array, blobToBase64 } from './compat/binary';
+import { createStChatRoutes, saveStSettings, type StSaveDeps } from './compat/st-rest-save';
 
 export {
   disposeManagedExtensionGraph, linkManagedExtensionModuleGraph, executeManagedExtensionModuleGraph,
@@ -12,8 +14,7 @@ export {
 } from './compat/extension-graph';
 export { rewriteManagedExtensionModuleJs, rewriteStInternalModuleScript } from './compat/extension-rewrite';
 
-export interface StApiProxyDeps {
-  getApp: () => AppRpcClient | null;
+export interface StApiProxyDeps extends StSaveDeps {
   readWorldInfo: (name: string) => Promise<NativeWorldInfo | null>;
   saveWorldInfo: (name: string, data: NativeWorldInfo) => Promise<string | void>;
   deleteWorldInfo?: (name: string) => Promise<boolean | void>;
@@ -30,8 +31,6 @@ export interface StApiProxyDeps {
     tags?: string[];
   } | null;
   getChatSlots: () => Array<{ slotId: string; title?: string; turnCount: number; updatedAt?: string }>;
-  getChatBuffer: () => Array<Record<string, unknown>>;
-  onAfterSaveChat?: () => void;
 }
 
 export function resolveEffectiveHostBaseUrl(baseUri?: string, winOrigin?: string): string {
@@ -89,7 +88,7 @@ async function waitWithAbort(ms: number, signal?: AbortSignal | null): Promise<v
 
 export function createResilientPublicReadFetch(
   nativeFetch: typeof fetch,
-  opts?: { maxRetries?: number; delaysMs?: readonly number[] },
+  opts?: { maxRetries?: number; delaysMs?: readonly number[]; readLibrary?: (url: string) => string | undefined },
 ): typeof fetch {
   const maxRetries = Math.max(0, Math.trunc(opts?.maxRetries ?? 2));
   const delays = opts?.delaysMs ?? [400, 1000];
@@ -115,6 +114,13 @@ export function createResilientPublicReadFetch(
     }
 
     const rawUrl = input instanceof URL ? input.href : (requestObj ? requestObj.url : String(input));
+    const library = opts?.readLibrary?.(rawUrl);
+    if (library !== undefined && !init?.integrity && !requestObj?.integrity) {
+      (init?.signal ?? requestObj?.signal)?.throwIfAborted();
+      return new Response(method === 'GET' ? library : null, {
+        headers: { 'Content-Type': 'text/javascript; charset=utf-8' },
+      });
+    }
     let parsedUrl: URL | null = null;
     try {
       parsedUrl = input instanceof URL ? input : new URL(rawUrl);
@@ -202,6 +208,33 @@ function matchUserMediaRoute(pathname: string): { kind: 'files' | 'images'; rawT
     }
   }
   return null;
+}
+
+function validImageFolder(name: string) {
+  return !!name && name.length <= 140 && !/[<>:"/\\|?*\x00-\x1f]|[. ]$/.test(name);
+}
+
+function parseMediaName(tail: string, images: boolean) {
+  const parts = tail.split('/');
+  try {
+    const filename = decodeURIComponent(parts.pop()!).trim();
+    if (!filename || filename === '.' || filename === '..' || /[/\\\x00-\x1f]/.test(filename)) return;
+    if (!parts.length) return { filename };
+    if (!images || parts.length !== 1) return;
+    const folder = decodeURIComponent(parts[0]);
+    if (validImageFolder(folder)) return { filename, folder };
+  } catch { /* malformed percent encoding */ }
+}
+
+export function isUserImageRequest(raw: string, baseUrl: string) {
+  const pathname = extractRawSameOriginPath(raw, baseUrl);
+  if (pathname?.startsWith('/characters/')) return true;
+  const media = pathname && matchUserMediaRoute(pathname);
+  if (!media) return false;
+  if (media.kind === 'images') return true;
+  // 缩略图也可通过 files 上传。避免为非图片附件发起读盘请求。
+  const file = parseMediaName(media.rawTail, false);
+  return !!file && /\.(?:png|jpe?g|webp|gif|svg)$/i.test(file.filename);
 }
 
 function extractRawSameOriginPath(raw: string, baseUrl: string): string | null {
@@ -310,7 +343,7 @@ function extractManagedExtensionStaticCandidatePath(raw: string, baseUrl: string
   return null;
 }
 
-function matchManagedExtensionStaticRoute(
+export function matchManagedExtensionStaticRoute(
   raw: string,
   baseUrl: string,
 ): ManagedExtensionStaticRouteMatch | null {
@@ -437,6 +470,7 @@ export function createStApiFetch(
   deps: StApiProxyDeps,
   baseUrl: string,
 ): typeof fetch {
+  const chats = createStChatRoutes(deps);
   return async (input, init) => {
     const request = typeof input === 'object' && 'url' in input ? input : undefined;
     const raw = request?.url ?? String(input);
@@ -506,8 +540,13 @@ export function createStApiFetch(
       return Response.json({ error: '非法文件路径' }, { status: 400 });
     }
     const pathname = extractPathname(raw, baseUrl);
+    // 本地兼容路由没有 ST 服务端会话。只为同源的旧客户端提供请求头占位值。
+    if (pathname === '/csrf-token' && (init?.method ?? request?.method ?? 'GET').toUpperCase() === 'GET') {
+      return Response.json({ token: 'tavern-local' });
+    }
     const mediaRoute = pathname ? matchUserMediaRoute(pathname) : null;
-    if (!pathname || (!pathname.startsWith('/api/') && pathname !== '/version' && !mediaRoute)) {
+    const avatarRoute = pathname?.startsWith('/characters/');
+    if (!pathname || (!pathname.startsWith('/api/') && pathname !== '/version' && !mediaRoute && !avatarRoute)) {
       return original(input, init);
     }
     // Leave external model backend endpoints to createChatApiFetch downstream.
@@ -523,9 +562,14 @@ export function createStApiFetch(
     const signal = init?.signal ?? request?.signal;
     signal?.throwIfAborted();
 
+    // 本地没有 ST 的向量索引服务。返回明确的 HTTP 状态，让扩展能选择本地索引，
+    // 同时避免把聊天片段误发到承载页面的服务器。
+    if (method === 'POST' && /^\/api\/vector\/(?:list|insert|delete|query|query-multi|purge|purge-all)$/.test(pathname)) {
+      return Response.json({ error: '未提供酒馆向量索引服务' }, { status: 501 });
+    }
     if (pathname === '/version' && (method === 'GET' || method === 'POST')) {
       return Response.json({
-        pkgVersion: '1.13.5',
+        pkgVersion: ST_COMPAT_VERSION,
         gitBranch: 'release',
         commitHash: 'tavern-in-agy',
       });
@@ -578,6 +622,24 @@ export function createStApiFetch(
     }
 
     // 2. Character metadata / chats / attribute merge
+    if (avatarRoute && (method === 'GET' || method === 'HEAD')) {
+      // ST 的头像文件名只用于匹配当前卡。始终用宿主卡 ID 读取缩略图，切卡后丢弃旧响应。
+      const card = deps.getActiveCard();
+      const file = parseMediaName(pathname.slice('/characters/'.length), false);
+      if (!card || !file || file.filename !== (card.avatar || card.name + '.png')) return new Response(null, { status: 404 });
+      const app = deps.getApp();
+      if (!app) return Response.json({ error: '侧栏未连接' }, { status: 503 });
+      const res = await callAppTool(app, 'story_app_card_avatars', { ids: [card.id] });
+      signal?.throwIfAborted();
+      const sc = res?.structuredContent as { avatars?: Array<{ id: string; dataUrl: string }> } | undefined;
+      const data = sc?.avatars?.find(item => item.id === card.id)?.dataUrl;
+      const match = data?.match(/^data:(image\/(?:jpeg|png|webp|gif));base64,/i);
+      if (!data || !match || deps.getActiveCard()?.id !== card.id) return new Response(null, { status: 404 });
+      const bytes = base64ToUint8Array(data.slice(match[0].length));
+      return new Response(method === 'HEAD' ? null : bytes, {
+        headers: { 'Content-Type': match[1], 'Content-Length': String(bytes.byteLength) },
+      });
+    }
     if (pathname === '/api/characters/get' && method === 'POST') {
       const card = deps.getActiveCard();
       if (!card) return Response.json({ error: '当前未选择角色卡' }, { status: 404 });
@@ -621,22 +683,20 @@ export function createStApiFetch(
     }
 
     // 3. Chats get / save
-    if (pathname === '/api/chats/get' && method === 'POST') {
-      const card = deps.getActiveCard();
-      const header = {
-        user_name: 'User',
-        character_name: card?.name ?? 'Character',
-        create_date: new Date().toISOString(),
-        chat_metadata: {},
-      };
-      return Response.json([header, ...deps.getChatBuffer()]);
-    }
-    if (pathname === '/api/chats/save' && method === 'POST') {
-      deps.onAfterSaveChat?.();
-      return Response.json({ result: 'ok' });
+    if (method === 'POST' && (pathname === '/api/chats/get' || pathname === '/api/chats/save')) {
+      const body = await readJsonBody(input, init);
+      signal?.throwIfAborted();
+      return pathname === '/api/chats/get' ? chats.get(body) : chats.save(body);
     }
 
     // 4. Local user files / images list, read, upload & delete
+    if (pathname === '/api/images/folders' && method === 'POST') {
+      const app = deps.getApp();
+      if (!app) return Response.json({ error: '侧栏未连接' }, { status: 503 });
+      const res = await callAppTool(app, 'story_app_st_media', { action: 'folders', kind: 'images' });
+      const sc = res?.structuredContent as { folders?: string[] } | undefined;
+      return Array.isArray(sc?.folders) ? Response.json(sc.folders) : Response.json({ error: '读取图片目录失败' }, { status: 500 });
+    }
     if (
       (pathname === '/api/files' ||
         pathname === '/api/files/list' ||
@@ -647,8 +707,12 @@ export function createStApiFetch(
       const app = deps.getApp();
       if (!app) return Response.json({ error: '侧栏未连接' }, { status: 503 });
       const kind = pathname.startsWith('/api/images') ? 'images' : 'files';
+      const body = pathname === '/api/images/list' && method === 'POST' ? await readJsonBody(input, init) : {};
+      const folder = typeof body.folder === 'string' ? body.folder : undefined;
+      if (folder && !validImageFolder(folder)) return Response.json({ error: '无效的图片目录' }, { status: 400 });
       const res = await callAppTool(app, 'story_app_st_media', {
         action: 'list',
+        ...(folder ? { folder } : {}),
         kind,
       });
       const sc = (res?.structuredContent ?? {}) as {
@@ -657,6 +721,14 @@ export function createStApiFetch(
       };
       if (res?.isError || sc.ok === false) {
         return Response.json({ error: '读取文件列表失败' }, { status: 500 });
+      }
+      // 酒馆的图库按角色目录请求文件名。旧版不带目录的调用仍返回完整文件信息。
+      if (folder) {
+        const files = (sc.files ?? []).filter(f => /\.(png|jpe?g|webp|gif|svg)$/i.test(f.name));
+        files.sort((a, b) => body.sortField === 'name'
+          ? a.name.localeCompare(b.name) : a.updatedAt.localeCompare(b.updatedAt));
+        if (body.sortOrder === 'desc') files.reverse();
+        return Response.json(files.map(f => f.name));
       }
       return Response.json(
         (sc.files ?? []).map((f) => ({
@@ -670,26 +742,12 @@ export function createStApiFetch(
     if (mediaRoute && (method === 'GET' || method === 'HEAD')) {
       const app = deps.getApp();
       if (!app) return Response.json({ error: '侧栏未连接' }, { status: 503 });
-      let filename = '';
-      try {
-        filename = decodeURIComponent(mediaRoute.rawTail).trim();
-      } catch {
-        return Response.json({ error: '无效的文件名编码' }, { status: 400 });
-      }
-      if (
-        !filename ||
-        filename === '.' ||
-        filename === '..' ||
-        filename.includes('/') ||
-        filename.includes('\\') ||
-        /[\x00-\x1f]/.test(filename)
-      ) {
-        return Response.json({ error: '非法文件名' }, { status: 400 });
-      }
+      const file = parseMediaName(mediaRoute.rawTail, mediaRoute.kind === 'images');
+      if (!file) return Response.json({ error: '非法文件名' }, { status: 400 });
       const res = await callAppTool(app, 'story_app_st_media', {
         action: 'read',
         kind: mediaRoute.kind,
-        filename,
+        ...file,
       });
       const sc = (res?.structuredContent ?? {}) as {
         ok?: boolean;
@@ -730,6 +788,11 @@ export function createStApiFetch(
         }
         dataBase64 = await blobToBase64(body.file);
       }
+      const folder = kind === 'images' && typeof body.ch_name === 'string' ? body.ch_name : undefined;
+      if (folder && !validImageFolder(folder)) return Response.json({ error: '无效的图片目录' }, { status: 400 });
+      if (kind === 'images' && filename && typeof body.format === 'string' && /^\.?(png|jpe?g|webp|gif)$/i.test(body.format)) {
+        filename = filename.replace(/\.[^./\\]+$/, '') + '.' + body.format.replace(/^\./, '');
+      }
       if (!filename) {
         const format = typeof body.format === 'string' ? body.format.replace(/^\./, '') : (kind === 'images' ? 'png' : 'bin');
         filename = `upload-${Date.now()}.${format}`;
@@ -737,6 +800,7 @@ export function createStApiFetch(
       const res = await callAppTool(app, 'story_app_st_media', {
         action: 'upload',
         kind,
+        ...(folder ? { folder } : {}),
         filename,
         dataBase64,
       });
@@ -753,10 +817,13 @@ export function createStApiFetch(
       const body = await readJsonBody(input, init);
       const rawPath = String(body.path ?? body.filename ?? body.name ?? '').trim();
       if (!rawPath) return Response.json({ ok: true, deleted: false });
+      const imagePath = kind === 'images' && /^\/?user\/(?:media\/)?images\/(.*)$/.exec(rawPath);
+      const file = imagePath ? parseMediaName(imagePath[1], true) : { filename: rawPath };
+      if (!file) return Response.json({ error: '非法图片路径' }, { status: 400 });
       const res = await callAppTool(app, 'story_app_st_media', {
         action: 'delete',
         kind,
-        filename: rawPath,
+        ...file,
       });
       const sc = (res?.structuredContent ?? {}) as { ok?: boolean; deleted?: boolean };
       return Response.json({ ok: Boolean(sc.ok), deleted: Boolean(sc.deleted) });
@@ -772,10 +839,9 @@ export function createStApiFetch(
       });
     }
     if (pathname === '/api/settings/get' && method === 'POST') {
-      const extSettings =
-        typeof window !== 'undefined'
-          ? ((window as unknown as { extension_settings?: Record<string, unknown> }).extension_settings ?? {})
-          : {};
+      const extSettings = deps.getExtensionSettings?.() ?? (typeof window !== 'undefined'
+        ? ((window as unknown as { extension_settings?: Record<string, unknown> }).extension_settings ?? {})
+        : {});
       return Response.json({
         settings: JSON.stringify({ extension_settings: extSettings }),
         world_names: deps.getWorldbookNames ? deps.getWorldbookNames() : [],
@@ -784,8 +850,9 @@ export function createStApiFetch(
       });
     }
     if (pathname === '/api/settings/save' && method === 'POST') {
-      deps.onAfterSaveChat?.();
-      return Response.json({ result: 'ok' });
+      const body = await readJsonBody(input, init);
+      signal?.throwIfAborted();
+      return saveStSettings(deps, body);
     }
     if (pathname === '/api/extensions/update' || pathname.startsWith('/api/plugins/') || pathname === '/api/characters/import' || pathname === '/api/characters/delete') {
       return Response.json({
@@ -834,7 +901,12 @@ export function createAutoCardUpdaterBridge(deps: AutoCardUpdaterBridgeDeps) {
 
   function buildSyncSnapshot(): Record<string, unknown> {
     const sheets = deps.getCachedTables();
-    if (!sheets || sheets.length === 0) return cachedExportJson;
+    // null 表示宿主尚未提供快照，空数组则明确表示当前档没有表，不能沿用上一档。
+    if (!sheets) return cachedExportJson;
+    if (sheets.length === 0) {
+      cachedExportJson = {};
+      return cachedExportJson;
+    }
     const out: Record<string, unknown> = {};
     for (const s of sheets) {
       out[s.uid] = {

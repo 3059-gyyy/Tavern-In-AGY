@@ -1,6 +1,7 @@
 /// <reference types="vite/client" />
 import jquerySource from 'jquery/dist/jquery.min.js?raw';
 import jqueryLicense from 'jquery/LICENSE.txt?raw';
+import { hasExtensionCapture, trackExtensionEffect } from './extension-effects';
 
 // 共享面板和每个 iframe 的生命周期不同。卸载卡片只清理自己的挂载，保留宿主 jQuery 和其他卡片的监听。
 
@@ -214,8 +215,15 @@ export function ensureHostJQuery(): void {
   }
 }
 
+// 扩展可以在启动时绑定世界书方法。每次新调用只使用当前窗口的缓存，已开始的操作仍留在原窗口。
+// 只转发同卡、明确指定书名的条目操作，不能把旧聊天的消息、变量或默认书写入新档。
+const bookEntryMethods = new Set([
+  'getWorldbook', 'replaceWorldbook', 'updateWorldbookWith', 'createWorldbookEntries', 'deleteWorldbookEntries',
+  'getLorebookEntries', 'setLorebookEntries', 'createLorebookEntries', 'deleteLorebookEntries',
+]);
+
 /** Only installed for a trusted helper stage. Never replace a host-owned library. */
-export function installPanelBridge(frame: HTMLIFrameElement) {
+export function installPanelBridge(frame: HTMLIFrameElement, currentFrame?: () => HTMLIFrameElement | null) {
   const host = window as unknown as Record<string, unknown>;
   const cleanup: (() => void)[] = [];
   cleanup.push(attachHostRuntimeHelpers(host));
@@ -304,8 +312,58 @@ export function installPanelBridge(frame: HTMLIFrameElement) {
       });
     }
   }
+  // 宿主扩展可以借用当前助手的 injectPrompts。切卡后不能让清理句柄继续持有旧 iframe。
+  const promptReleases = new Set<() => void>();
+  cleanup.push(() => { for (const release of promptReleases) release(); promptReleases.clear(); });
+  function trackedInject(inject: Function) {
+    return function (this: unknown, ...args: unknown[]) {
+      const handle = inject.apply(this, args);
+      if (typeof handle?.releaseManaged === 'function' && !disposed && hasExtensionCapture()) {
+        const release = trackExtensionEffect(() => {
+          promptReleases.delete(release);
+          handle.releaseManaged();
+        });
+        promptReleases.add(release);
+      }
+      return handle;
+    };
+  }
+  // 扩展也可能在初始化回调结束后才保存 API。每个助手对象只创建一个视图，
+  // 同一方法重复读取时保持引用不变。卡片自己的 iframe 仍使用原始 API。
+  const helperViews = new WeakMap<object, object>();
+  function helperView(api: object) {
+    const previous = helperViews.get(api);
+    if (previous) return previous;
+    const methods = new Map<string, { original: Function; invoke: Function }>();
+    const view = new Proxy(api, {
+      get(target, key, receiver) {
+        const member = Reflect.get(target, key, receiver);
+        if (typeof member !== 'function') return member;
+        if (key === 'injectPrompts' && hasExtensionCapture()) return trackedInject(member);
+        if (!currentFrame || typeof key !== 'string' || !bookEntryMethods.has(key)) return member;
+        const cached = methods.get(key);
+        if (cached && cached.original === member) return cached.invoke;
+        const invoke = (...args: unknown[]) => {
+          const active = currentFrame();
+          if (active === frame) return member.apply(target, args);
+          if (!active || typeof args[0] !== 'string' || !args[0].trim()) {
+            return Promise.reject(new Error('世界书操作的原窗口已关闭'));
+          }
+          const child = active.contentWindow as (Window & { TavernHelper?: Record<string, unknown> }) | null;
+          const call = child?.TavernHelper?.[key];
+          if (typeof call !== 'function') return Promise.reject(new Error('当前世界书接口尚未就绪'));
+          return call.apply(child?.TavernHelper, args);
+        };
+        methods.set(key, { original: member, invoke });
+        return invoke;
+      },
+    });
+    helperViews.set(api, view);
+    return view;
+  }
+  // EjsTemplate 由 App 持有。切档重建 iframe 时抢先安装只读 getter 会阻止宿主更新。
   for (const name of [
-    'Mvu', 'EjsTemplate', 'z', '_', 'YAML',
+    'Mvu', 'z', '_', 'YAML',
     'TavernHelper', 'registerMvuSchema', 'registerVariableSchema', 'initializeGlobal', 'waitGlobalInitialized',
     'errorCatched', 'tavern_events', 'iframe_events', 'regex_placement', 'toastr',
     'triggerSlash', 'getVariables', 'getAllVariables', 'getVariable', 'replaceVariables',
@@ -331,7 +389,12 @@ export function installPanelBridge(frame: HTMLIFrameElement) {
     if (name in host) continue;
     const get = () => {
       const child = frame.contentWindow as unknown as Record<string, unknown> | null;
-      return child?.[name] ?? (child?.TavernHelper as Record<string, unknown> | undefined)?.[name];
+      const value = child?.[name] ?? (child?.TavernHelper as Record<string, unknown> | undefined)?.[name];
+      if (name === 'injectPrompts' && typeof value === 'function' && hasExtensionCapture()) return trackedInject(value);
+      if (name === 'TavernHelper' && value && typeof value === 'object' && (currentFrame || hasExtensionCapture())) {
+        return helperView(value);
+      }
+      return value;
     };
     Object.defineProperty(host, name, { configurable: true, get });
     cleanup.push(() => {

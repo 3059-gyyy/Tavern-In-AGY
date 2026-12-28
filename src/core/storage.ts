@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { githubRepository } from './extension-source.js';
 import { readUserPersonas } from './user-personas.js';
 import {
   addCardMediaOrigins,
@@ -698,7 +699,7 @@ export class TavernStorage {
         delete scoped.characterByCardId[cardId];
         dirty = true;
       }
-      for (const bucket of [scoped.chatByStoryKey, scoped.scriptByStoryKey]) {
+      for (const bucket of [scoped.chatByStoryKey, scoped.metadataByStoryKey, scoped.messageFieldsByStoryKey, scoped.scriptByStoryKey]) {
         if (!bucket) continue;
         for (const key of Object.keys(bucket)) {
           if (this.matchesCardStoryKey(key, cardId)) {
@@ -1090,7 +1091,25 @@ export class TavernStorage {
   }
 
   // --- Sandboxed User Media Storage (`user-media/<subdir>/<file>`) for ST /api/files & /api/images ---
-  private resolveMediaPath(subdir: string, filename: string, ensure = true): string {
+  listImageFolders(): string[] {
+    const dir = this.subPath('user-media', 'images');
+    if (!fs.existsSync(dir)) return [];
+    return fs.readdirSync(dir, { withFileTypes: true }).filter(e => e.isDirectory()).map(e => e.name).sort();
+  }
+
+  private mediaDirectory(safeSub: string, folder?: string) {
+    const root = this.subPath('user-media', safeSub);
+    if (!folder) return root;
+    // ST 图片按角色分一层目录。禁止路径片段和已有的目录链接，文件名仍走原来的校验。
+    if (safeSub !== 'images' || folder.length > 140 || /[<>:"/\\|?*\x00-\x1f]|[. ]$/.test(folder)) {
+      throw new Error('无效的图片目录');
+    }
+    const dir = path.join(root, folder);
+    if (fs.existsSync(dir) && !fs.lstatSync(dir).isDirectory()) throw new Error('无效的图片目录');
+    return dir;
+  }
+
+  private resolveMediaPath(subdir: string, filename: string, ensure = true, folder?: string): string {
     const safeSub = String(subdir || '').replace(/[^a-zA-Z0-9_\-]/g, '_') || 'files';
     const baseName = path
       .basename(String(filename || '').replace(/\\/g, '/'))
@@ -1099,36 +1118,36 @@ export class TavernStorage {
     if (!baseName || baseName === '.' || baseName === '..') {
       throw new Error('无效的文件名');
     }
-    const dir = this.subPath('user-media', safeSub);
+    const dir = this.mediaDirectory(safeSub, folder);
     if (ensure) {
       ensureDir(dir);
     }
     return path.join(dir, baseName.slice(0, 140));
   }
 
-  saveUserMedia(subdir: string, filename: string, content: Buffer): { relativePath: string; fullPath: string; bytes: number } {
-    const fullPath = this.resolveMediaPath(subdir, filename, true);
+  saveUserMedia(subdir: string, filename: string, content: Buffer, folder?: string): { relativePath: string; fullPath: string; bytes: number } {
+    const fullPath = this.resolveMediaPath(subdir, filename, true, folder);
     const tmpPath = `${fullPath}.${process.pid}.${Date.now()}.tmp`;
     fs.writeFileSync(tmpPath, content);
     renameWithRetry(tmpPath, fullPath);
     const safeSub = String(subdir || '').replace(/[^a-zA-Z0-9_\-]/g, '_') || 'files';
     return {
-      relativePath: `user/media/${safeSub}/${path.basename(fullPath)}`,
+      relativePath: folder ? `user/images/${encodeURIComponent(folder)}/${encodeURIComponent(path.basename(fullPath))}` : `user/media/${safeSub}/${path.basename(fullPath)}`,
       fullPath,
       bytes: content.byteLength,
     };
   }
 
-  deleteUserMedia(subdir: string, filename: string): boolean {
-    const fullPath = this.resolveMediaPath(subdir, filename, false);
+  deleteUserMedia(subdir: string, filename: string, folder?: string): boolean {
+    const fullPath = this.resolveMediaPath(subdir, filename, false, folder);
     if (!fs.existsSync(fullPath)) return false;
     fs.unlinkSync(fullPath);
     return true;
   }
 
-  listUserMedia(subdir: string): Array<{ name: string; relativePath: string; sizeBytes: number; updatedAt: string }> {
+  listUserMedia(subdir: string, folder?: string): Array<{ name: string; relativePath: string; sizeBytes: number; updatedAt: string }> {
     const safeSub = String(subdir || '').replace(/[^a-zA-Z0-9_\-]/g, '_') || 'files';
-    const dir = this.subPath('user-media', safeSub);
+    const dir = this.mediaDirectory(safeSub, folder);
     if (!fs.existsSync(dir)) return [];
     let entries: string[];
     try {
@@ -1142,7 +1161,7 @@ export class TavernStorage {
       if (!entry || entry === '.' || entry === '..' || entry.endsWith('.tmp')) continue;
       let fullPath: string;
       try {
-        fullPath = this.resolveMediaPath(safeSub, entry, false);
+        fullPath = this.resolveMediaPath(safeSub, entry, false, folder);
       } catch {
         continue;
       }
@@ -1153,7 +1172,7 @@ export class TavernStorage {
         if (!st.isFile()) continue;
         out.push({
           name: entry,
-          relativePath: `user/media/${safeSub}/${entry}`,
+          relativePath: folder ? `user/images/${encodeURIComponent(folder)}/${encodeURIComponent(entry)}` : `user/media/${safeSub}/${entry}`,
           sizeBytes: st.size,
           updatedAt: st.mtime.toISOString(),
         });
@@ -1164,7 +1183,7 @@ export class TavernStorage {
     return out;
   }
 
-  readUserMedia(subdir: string, filename: string): { buffer: Buffer; filename: string } | null {
+  readUserMedia(subdir: string, filename: string, folder?: string): { buffer: Buffer; filename: string } | null {
     const raw = String(filename ?? '').trim();
     if (
       !raw ||
@@ -1177,8 +1196,8 @@ export class TavernStorage {
       throw new Error('无效的文件名');
     }
     const safeSub = String(subdir || '').replace(/[^a-zA-Z0-9_\-]/g, '_') || 'files';
-    const resolvedDir = path.resolve(this.subPath('user-media', safeSub));
-    const fullPath = this.resolveMediaPath(safeSub, raw, false);
+    const resolvedDir = path.resolve(this.mediaDirectory(safeSub, folder));
+    const fullPath = this.resolveMediaPath(safeSub, raw, false, folder);
     if (!path.resolve(fullPath).startsWith(resolvedDir + path.sep)) {
       throw new Error('无效的文件名');
     }
@@ -1395,6 +1414,16 @@ export class TavernStorage {
     return readJsonSafe<ManagedExtensionSourceMeta>(path.join(extDir, MANAGED_EXT_SOURCE_FILE));
   }
 
+  private readManagedExtensionEntry(dir: string) {
+    const manifest = readJsonSafe<Record<string, unknown>>(path.join(dir, 'manifest.json'));
+    if (!manifest || typeof manifest.js !== 'string') return;
+    const jsClean = manifest.js.split('?')[0].replace(/\\/g, '/').replace(/^(?:\.\/|\/)+/, '');
+    if (!jsClean) return;
+    const jsPath = path.resolve(dir, jsClean);
+    if (!TavernStorage.isRealPathInsideDir(dir, jsPath) || !fs.existsSync(jsPath) || !fs.statSync(jsPath).isFile()) return;
+    return { manifest, jsClean, jsPath };
+  }
+
   listManagedExtensions(): ManagedExtensionInfo[] {
     const baseDir = this.subPath('managed-extensions');
     if (!fs.existsSync(baseDir)) return [];
@@ -1411,14 +1440,9 @@ export class TavernStorage {
         continue;
       }
       if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) continue;
-      const manifest = readJsonSafe<Record<string, unknown>>(path.join(dir, 'manifest.json'));
-      if (!manifest || typeof manifest.js !== 'string') continue;
-      const jsClean = manifest.js.split('?')[0].replace(/\\/g, '/').replace(/^(?:\.\/|\/)+/, '');
-      if (!jsClean) continue;
-      const jsPath = path.resolve(dir, jsClean);
-      if (!TavernStorage.isRealPathInsideDir(dir, jsPath) || !fs.existsSync(jsPath) || !fs.statSync(jsPath).isFile()) {
-        continue;
-      }
+      const bundle = this.readManagedExtensionEntry(dir);
+      if (!bundle) continue;
+      const { manifest, jsClean, jsPath } = bundle;
       const cssClean =
         typeof manifest.css === 'string'
           ? manifest.css.split('?')[0].replace(/\\/g, '/').replace(/^(?:\.\/|\/)+/, '')
@@ -1447,9 +1471,26 @@ export class TavernStorage {
       const sourceMeta = this.readManagedExtensionSourceMeta(dir);
       const isDirectUrlSource =
         sourceMeta?.sourceType === 'zip-url' || sourceMeta?.sourceType === 'js-url';
-      const homeRepo = isDirectUrlSource ? null : extractGitRepoFromHomePage(homePage);
+      // 已有仓库来源时，未指定分支表示跟踪该仓库默认分支，不能从插件主页借用分支。
+      const homeRepo = isDirectUrlSource || sourceMeta?.repoUrl ? null : extractGitRepoFromHomePage(homePage);
       const repoUrl = sourceMeta?.repoUrl || homeRepo?.repoUrl;
       const branch = sourceMeta?.branch || homeRepo?.branch;
+      const loadingOrder = Number.parseInt(String(manifest.loading_order), 10);
+      const names = (raw: unknown) => Array.isArray(raw)
+        ? raw.filter((value): value is string => typeof value === 'string').map(value => value.trim()).filter(Boolean)
+        : [];
+      const dependencies = names(manifest.dependencies);
+      const requires = names(manifest.requires);
+      const minimumClientVersion = typeof manifest.minimum_client_version === 'string'
+        ? manifest.minimum_client_version.trim() : '';
+      const interceptor = manifest.generate_interceptor ?? manifest.generation_interceptor;
+      const hooks: NonNullable<ManagedExtensionInfo['hooks']> = {};
+      if (manifest.hooks && typeof manifest.hooks === 'object') {
+        for (const name of ['activate', 'enable', 'disable', 'delete', 'clean', 'update', 'install'] as const) {
+          const fn = (manifest.hooks as Record<string, unknown>)[name];
+          if (typeof fn === 'string' && fn.trim()) hooks[name] = fn.trim();
+        }
+      }
       out.push({
         id: entry,
         displayName: String(manifest.display_name || entry),
@@ -1459,6 +1500,12 @@ export class TavernStorage {
         ...(homePage ? { homePage } : {}),
         jsFile: jsClean,
         cssFile: validCss,
+        ...(Number.isFinite(loadingOrder) ? { loadingOrder } : {}),
+        ...(dependencies.length ? { dependencies } : {}),
+        ...(requires.length ? { requires } : {}),
+        ...(minimumClientVersion ? { minimumClientVersion } : {}),
+        ...(typeof interceptor === 'string' && interceptor.trim() ? { generateInterceptor: interceptor.trim() } : {}),
+        ...(Object.keys(hooks).length ? { hooks } : {}),
         enabled: Boolean(cfgMap[entry]?.enabled),
         sizeBytes,
         moduleCount: Math.max(1, moduleFiles.length),
@@ -1752,6 +1799,7 @@ export class TavernStorage {
     const payload = await downloadExtensionPayloadFromUrl(url, opts);
     return this.writeManagedExtensionBundle(payload.files, payload.fallbackName, {
       sourceMeta: payload.sourceMeta,
+      newInstallOnly: opts?.catalogCommit !== undefined,
     });
   }
 
@@ -1802,6 +1850,7 @@ export class TavernStorage {
 
     const payload = await downloadExtensionPayloadFromUrl(sourceUrl, {
       ...opts,
+      catalogCommit: undefined,
       branch: opts?.branch ?? existing.branch,
     });
     const now = new Date().toISOString();
@@ -1824,6 +1873,7 @@ export class TavernStorage {
     opts?: {
       targetExtId?: string;
       preserveEnabled?: boolean;
+      newInstallOnly?: boolean;
       sourceMeta?: ManagedExtensionSourceMeta;
     },
   ): { info: ManagedExtensionInfo; warning?: string } {
@@ -1876,7 +1926,6 @@ export class TavernStorage {
     }
 
     const prevCfgMap = this.getConfig().managedExtensions ?? {};
-    const prevEnabled = Boolean(prevCfgMap[extId]?.enabled);
 
     const baseDir = this.subPath('managed-extensions');
     fs.mkdirSync(baseDir, { recursive: true });
@@ -1884,6 +1933,20 @@ export class TavernStorage {
     if (!TavernStorage.isPathInsideDir(baseDir, targetDir)) {
       throw new Error('非法的扩展 ID');
     }
+    // 下载期间另一个面板也可能安装。目录安装不能覆盖本地修改或同名的其他扩展。
+    if (opts?.newInstallOnly) {
+      const repo = githubRepository(opts.sourceMeta?.repoUrl);
+      const existing = this.listManagedExtensions().find(item =>
+        item.id.toLowerCase() === extId.toLowerCase() ||
+        (repo && githubRepository(item.repoUrl || item.downloadUrl || item.homePage) === repo),
+      );
+      if (existing || fs.existsSync(targetDir)) {
+        throw new Error(`扩展已安装或目录已被占用：${existing?.displayName ?? extId}。请在已安装列表中管理。`);
+      }
+    }
+    // 只继承有效旧包的开关，防止已删除或损坏的目录留下启用记录。
+    const prevEnabled = !opts?.newInstallOnly && Boolean(prevCfgMap[extId]?.enabled)
+      && fs.existsSync(targetDir) && fs.lstatSync(targetDir).isDirectory() && !!this.readManagedExtensionEntry(targetDir);
     const prevSourceMeta = fs.existsSync(targetDir)
       ? this.readManagedExtensionSourceMeta(targetDir)
       : null;
@@ -1893,6 +1956,7 @@ export class TavernStorage {
     const backupDir = path.resolve(baseDir, `.bak-${extId}-${swapNonce}`);
     fs.mkdirSync(stagingDir, { recursive: true });
     let movedExistingToBackup = false;
+    let installed = false;
     try {
       for (const f of files) {
         const dest = path.resolve(stagingDir, f.relPath);
@@ -1918,10 +1982,22 @@ export class TavernStorage {
         );
       }
       if (fs.existsSync(targetDir)) {
+        if (opts?.newInstallOnly) throw new Error(`扩展已安装：${extId}`);
         renameWithRetry(targetDir, backupDir);
         movedExistingToBackup = true;
       }
       renameWithRetry(stagingDir, targetDir);
+      installed = true;
+
+      // 先从最终目录重读清单并确认配置写入。提前删除备份会让最后一步失败的更新无法恢复。
+      this.managedExtScanCache.delete(extId);
+      const info = this.listManagedExtensions().find((item) => item.id === extId);
+      if (!info) throw new Error('扩展写入完成但校验失败');
+      const cfgMap = this.getConfig().managedExtensions ?? {};
+      if (opts?.newInstallOnly || opts?.preserveEnabled || !(extId in cfgMap) || info.enabled !== prevEnabled) {
+        this.saveConfig({ managedExtensions: { ...cfgMap, [extId]: { enabled: prevEnabled } } });
+        info.enabled = prevEnabled;
+      }
       if (movedExistingToBackup) {
         try {
           fs.rmSync(backupDir, { recursive: true, force: true });
@@ -1929,30 +2005,16 @@ export class TavernStorage {
           // ignore best-effort backup cleanup
         }
       }
+      return { info };
     } catch (err) {
-      if (movedExistingToBackup && !fs.existsSync(targetDir) && fs.existsSync(backupDir)) {
-        try {
-          renameWithRetry(backupDir, targetDir);
-        } catch {
-          // ignore rollback failure
-        }
+      this.managedExtScanCache.delete(extId);
+      if (installed) renameWithRetry(targetDir, stagingDir);
+      if (movedExistingToBackup) {
+        renameWithRetry(backupDir, targetDir);
       }
       try { fs.rmSync(stagingDir, { recursive: true, force: true }); } catch { /* ignore */ }
       throw err;
     }
-
-    const cfgMap = this.getConfig().managedExtensions ?? {};
-    if (opts?.preserveEnabled) {
-      this.saveConfig({ managedExtensions: { ...cfgMap, [extId]: { enabled: prevEnabled } } });
-    } else if (!(extId in cfgMap)) {
-      this.saveConfig({ managedExtensions: { ...cfgMap, [extId]: { enabled: false } } });
-    }
-
-    this.managedExtScanCache.delete(extId);
-    const info = this.listManagedExtensions().find((item) => item.id === extId);
-    if (!info) throw new Error('扩展写入完成但校验失败');
-
-    return { info };
   }
 
   deleteManagedExtension(id: string): boolean {

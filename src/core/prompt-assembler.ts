@@ -16,6 +16,7 @@ import {
   type PositionedPromptBlock,
 } from './preset-parser.js';
 import { scanLorebooks } from './lorebook-engine.js';
+import { layoutExtensionPrompts } from './extension-prompt-layout.js';
 import {
   applyMvuUpdates,
   extractInitVarFromLorebooks,
@@ -152,7 +153,7 @@ export function assembleSessionStart(params: {
   preset: Preset | null;
   lorebooks: Lorebook[];
   session: SessionRuntime;
-  resumedStoryBlock?: string;
+  resumedStoryBlock?: string | ((prompts: { depth: number; text: string }[]) => string);
   recentTurnTexts?: string[];
   /** Current turn user input (Director Mode); placed strictly BEFORE Depth=0 blocks and Post-History Instructions */
   currentUserInput?: string;
@@ -245,8 +246,10 @@ export function assembleSessionStart(params: {
 
   const renderText = (raw: string): string => evaluateMacros(ejsRender(raw), ctx);
 
+  const extension = layoutExtensionPrompts(scriptInjectedPrompts);
   const scan = scanLorebooks(allBooks, {
     recentMessages: recentTurnTexts ?? [],
+    injectedText: extension.scanText,
     currentTurn: Math.max(1, session.turnCount + 1),
     cooldownTurns: config.cooldownTurns,
     injectedLorebookTurns: {},
@@ -334,7 +337,7 @@ export function assembleSessionStart(params: {
 
   // Merge runtime script-injected prompts (e.g. Tavern Helper `injectPrompts` from pre-generation scripts)
   for (const [idx, prompt] of (scriptInjectedPrompts ?? []).entries()) {
-    if (!prompt || prompt.position === 'none') continue;
+    if (!prompt || prompt.native || prompt.position === 'none') continue;
     const text = typeof prompt.content === 'string' ? prompt.content.trim() : '';
     if (!text) continue;
     if (prompt.position === 'before_char') {
@@ -352,6 +355,9 @@ export function assembleSessionStart(params: {
     }
   }
 
+  parts.unshift(...extension.before);
+  parts.push(...extension.after);
+
   // Split unified In-Chat depth blocks around [Current Turn User Input] per official SillyTavern spec:
   // - Depth >= 1: injected BEFORE the latest user message (depth desc -> user/assistant/system -> order asc)
   // - Depth = 0:  injected AFTER the latest user message (user/assistant/system -> order asc)
@@ -363,6 +369,10 @@ export function assembleSessionStart(params: {
     .sort(compareInChatDepthBlocks);
 
   // 1. Opening Scene (#0) + Prior Story History (turns up to second-to-last message)
+  const firstDepth = greetingDepth ?? Infinity;
+  for (const prompt of extension.preUser) {
+    if (prompt.depth > firstDepth) parts.push(prompt.text);
+  }
   if (selectedGreeting) {
     const renderedGreeting = renderText(selectedGreeting);
     const cleanedGreetingBase = stripMemorySummaryTags(
@@ -390,8 +400,12 @@ export function assembleSessionStart(params: {
     }
   }
 
-  if (resumedStoryBlock && resumedStoryBlock.trim()) {
-    parts.push(resumedStoryBlock.trim());
+  const resumed = typeof resumedStoryBlock === 'function'
+    ? resumedStoryBlock(extension.preUser.filter(p => p.depth > 1 && p.depth <= firstDepth))
+    : resumedStoryBlock;
+  if (resumed?.trim()) parts.push(resumed.trim());
+  for (const prompt of extension.preUser) {
+    if (prompt.depth <= firstDepth && (prompt.depth === 1 || typeof resumedStoryBlock !== 'function')) parts.push(prompt.text);
   }
 
   // 2. Depth >= 1 In-Chat injections (World Info @D>=1 + Preset @D>=1), live state, and Author's Note
@@ -426,6 +440,7 @@ export function assembleSessionStart(params: {
   if (postUserDepthBlocks.length > 0) {
     parts.push(postUserDepthBlocks.map((b) => b.text).join('\n'));
   }
+  parts.push(...extension.postUser);
 
   // 5. Relative blocks below `chatHistory` (Post-History Instructions / JB / Assistant Prefill) — true tail anchor
   if (deferredTrailingPostHistory) {
@@ -563,9 +578,12 @@ export function assemblePreInvocation(params: {
 
   const parts: string[] = [];
 
+  const extension = layoutExtensionPrompts(scriptInjectedPrompts);
+  parts.push(...extension.before);
   // L2: Dynamic World Info with cooldown deduplication
   const scan = scanLorebooks(allBooks, {
     recentMessages,
+    injectedText: extension.scanText,
     currentTurn: nextTurn,
     cooldownTurns: config.cooldownTurns,
     injectedLorebookTurns: session.injectedLorebookTurns,
@@ -619,12 +637,14 @@ export function assemblePreInvocation(params: {
   }
 
   // L3d: Runtime helper-script injected prompts (e.g. `injectPrompts` from pre-generation scripts)
+  parts.push(...extension.after, ...extension.preUser.map(p => p.text));
   for (const prompt of scriptInjectedPrompts ?? []) {
-    if (!prompt || prompt.position === 'none') continue;
+    if (!prompt || prompt.native || prompt.position === 'none') continue;
     const text = typeof prompt.content === 'string' ? prompt.content.trim() : '';
     if (text) parts.push(text);
   }
 
+  parts.push(...extension.postUser);
   const rawPreMessage = parts.filter(Boolean).join('\n\n');
   const filteredPre = filterSensitiveWordsToBopomofo(rawPreMessage, config.sensitiveWordFilter);
   const preBopomofoHint =

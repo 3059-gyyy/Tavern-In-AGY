@@ -41,7 +41,9 @@ export async function callAppTool(
   params?: Record<string, unknown>,
   options?: AppCallOptions,
 ): Promise<AppToolResult> {
-  const normalizedParams = params ?? {};
+  // 有的侧栏中转把显式 undefined 变成 null，导致可选参数校验失败。
+  // 与 JSON 分片路径一致，省略未提供的字段，保留调用方明确传入的 null。
+  const normalizedParams = Object.fromEntries(Object.entries(params ?? {}).filter(([, value]) => value !== undefined));
   let wireParams: Record<string, unknown> = normalizedParams;
 
   if (

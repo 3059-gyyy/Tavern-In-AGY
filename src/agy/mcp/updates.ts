@@ -37,11 +37,26 @@ export function readUpdateLockState(dataDir: string): { lock: UpdateLockRecord |
       const startedAt = Number(raw?.startedAt);
       const nonce = typeof raw?.nonce === 'string' ? raw.nonce : '';
       const phase = raw?.phase === 'launching' || raw?.phase === 'running' ? raw.phase : undefined;
+      const jobId = typeof raw?.jobId === 'string' && raw.jobId ? raw.jobId : undefined;
+      const stage = typeof raw?.stage === 'string' && raw.stage ? raw.stage : undefined;
+      const heartbeatAt =
+        typeof raw?.heartbeatAt === 'number' && Number.isFinite(raw.heartbeatAt) ? raw.heartbeatAt : undefined;
       if (!Number.isInteger(pid) || pid <= 0 || !nonce || !Number.isFinite(startedAt)) {
         const st = fs.lstatSync(lockPath, { throwIfNoEntry: false });
         return { lock: null, unreadableFresh: isUnreadableLockFresh(st?.mtimeMs) };
       }
-      return { lock: { pid, nonce, startedAt, ...(phase ? { phase } : {}) }, unreadableFresh: false };
+      return {
+        lock: {
+          pid,
+          nonce,
+          startedAt,
+          ...(phase ? { phase } : {}),
+          ...(jobId ? { jobId } : {}),
+          ...(stage ? { stage } : {}),
+          ...(heartbeatAt !== undefined ? { heartbeatAt } : {}),
+        },
+        unreadableFresh: false,
+      };
     } catch (error) {
       const code = (error as NodeJS.ErrnoException)?.code;
       if (code === 'ENOENT') return { lock: null, unreadableFresh: false };
@@ -117,7 +132,23 @@ export function registerUpdateActions(deps: Dependencies) {
     }
     try {
       const current = readUpdateLock(storage.rootDir);
-      if (current?.nonce === lock.nonce) fs.unlinkSync(path.join(storage.rootDir, 'update.lock'));
+      if (current?.nonce === lock.nonce) {
+        fs.unlinkSync(path.join(storage.rootDir, 'update.lock'));
+        if (
+          lock.jobId &&
+          lock.jobId.length < 120 &&
+          !/[\\/:*?"<>|\x00-\x1f]/.test(lock.jobId) &&
+          !/^\.+$/.test(lock.jobId)
+        ) {
+          const jobsRoot = path.resolve(storage.rootDir, 'jobs');
+          const jobDir = path.resolve(jobsRoot, lock.jobId);
+          const rel = path.relative(jobsRoot, jobDir);
+          if (rel && !rel.startsWith('..') && !path.isAbsolute(rel) && !rel.includes(path.sep) &&
+            fs.lstatSync(jobsRoot, { throwIfNoEntry: false })?.isDirectory() && fs.existsSync(jobDir)) {
+            fs.rmSync(jobDir, { recursive: true, force: true });
+          }
+        }
+      }
     } catch {
       // ignore lock cleanup failure
     }
@@ -309,11 +340,13 @@ export function registerUpdateActions(deps: Dependencies) {
         const message = error instanceof Error ? error.message : String(error);
         if (message.includes('更新正在进行')) {
           const busyItems = [...activity.items];
-          if (isUpdateLockLongRunning(readUpdateLock(storage.rootDir))) {
+          const currentLock = readUpdateLock(storage.rootDir);
+          if (isUpdateLockLongRunning(currentLock)) {
+            const stageInfo = currentLock?.stage ? `（当前阶段：${currentLock.stage}）` : '';
             busyItems.push({
               id: 'process:update-worker-long',
               level: 'warn',
-              label: '已有更新进程运行超过 15 分钟；若确认它已卡死，可结束 update-worker 进程后重试',
+              label: `已有更新进程运行超过 15 分钟${stageInfo}；若确认它已卡死，可结束 update-worker 进程后重试`,
               source: 'process',
             });
           }
@@ -365,9 +398,38 @@ export function registerUpdateActions(deps: Dependencies) {
       } catch {
         // fail-open: recovery is best-effort
       }
+      let manifestVersion: string | undefined;
+      let installedAtMs: number | undefined;
+      try {
+        const pluginRoot = resolvePluginRoot(serverDir);
+        const manifestPath = path.join(pluginRoot, 'plugin.json');
+        if (fs.existsSync(manifestPath)) {
+          const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8').replace(/^\uFEFF/, '')) as Record<
+            string,
+            unknown
+          >;
+          if (typeof manifest?.version === 'string' && manifest.version) manifestVersion = manifest.version;
+        }
+        const receiptPath = path.join(pluginRoot, '.tavern-install.json');
+        if (fs.existsSync(receiptPath)) {
+          const receipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8').replace(/^\uFEFF/, '')) as Record<
+            string,
+            unknown
+          >;
+          const parsed = typeof receipt?.installedAt === 'string' ? Date.parse(receipt.installedAt) : NaN;
+          if (Number.isFinite(parsed)) installedAtMs = parsed;
+        }
+      } catch {
+        // best-effort disk metadata read
+      }
       let result: UpdateStatusPayload;
       try {
-        result = await updateStatus(storage.rootDir, { currentVersion: runtimeVersion, now: Date.now() });
+        result = await updateStatus(storage.rootDir, {
+          currentVersion: runtimeVersion,
+          ...(manifestVersion ? { manifestVersion } : {}),
+          ...(installedAtMs !== undefined ? { installedAtMs } : {}),
+          now: Date.now(),
+        });
       } catch {
         result = { status: 'idle' };
       }

@@ -62,6 +62,8 @@ export type CommitStoryTurnResult =
       ok: true;
       turn: StoryTurn;
       slimCommittedTurn: Omit<StoryTurn, 'statData'>;
+      storyScope: { cardId: string; chatSlot: string; previousRevision?: string };
+      storyRevision?: string;
       sessionState: LiveCharacterState;
       statData: Record<string, unknown>;
       latestOptions: Array<{ label: string; category: string; text: string }>;
@@ -187,6 +189,13 @@ export async function commitStoryTurn(
     }
   }
   const text = storyTurnText(finalCleanedText, finalDisplayText);
+  // 侧栏会在 MESSAGE_RECEIVED 中立即编辑新楼层。版本号必须和这次追加一起取，
+  // 不能等后台任务完成后再读取届时的活动卡片或另一条候选的版本号。
+  const cardId = config.activeCardId || 'default';
+  const storyScope = {
+    cardId, chatSlot: config.activeChatSlots?.[cardId] || 'default',
+    previousRevision: storyLog.getFileRevision(storyKey)?.revision,
+  };
   const turn = storyLog.appendTurn(storyKey, {
     userMessage: resolvedUserMessage,
     userName,
@@ -199,6 +208,7 @@ export async function commitStoryTurn(
     options: normalizedOptions.length > 0 ? normalizedOptions : undefined,
   });
 
+  const storyRevision = storyLog.getFileRevision(storyKey)?.revision;
   // Consume the pending input and its persona only once the floor is on disk.
   clearTurnHandoff(session);
   // The shared turn counter mirrors the story log: it counts committed floors, so the next turn
@@ -295,6 +305,8 @@ export async function commitStoryTurn(
     ok: true,
     turn,
     slimCommittedTurn,
+    storyScope,
+    storyRevision,
     sessionState: session.state,
     statData: readableMvuData(session.statData ?? {}),
     latestOptions: session.latestOptions,

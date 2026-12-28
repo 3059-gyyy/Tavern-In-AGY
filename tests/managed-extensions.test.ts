@@ -12,6 +12,8 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { registerExtensionActions } from '../src/agy/mcp/extensions.js';
+import { createAppActionRegistry } from '../src/agy/mcp/registry.js';
 import {
   assertSafeRemoteExtensionUrl,
   checkRemoteExtensionUpdate,
@@ -43,6 +45,30 @@ import {
   linkManagedExtensionModuleGraph,
 } from '../src/ui/st-api-proxy.js';
 import { routeAppToolCalls } from './helpers/mcp-client.js';
+import { classifyManagedExtSpecifier } from '../src/ui/compat/extension-sources.js';
+
+it('keeps host modules, sibling extensions and remote lookalikes separate', () => {
+  const resolve = (spec: string) => classifyManagedExtSpecifier('sample', 'index.js', spec, { 'lib.js': '' }).kind;
+  expect(resolve('../../../extensions.js')).toBe('st-host');
+  expect(resolve('https://tavern.local/scripts/extensions.js')).toBe('st-host');
+  expect(resolve('/scripts/extensions/third-party/sample/lib.js')).toBe('internal');
+  expect(resolve('https://example.org/scripts/extensions/third-party/sample/lib.js')).toBe('external');
+  expect(resolve('../other/lib.js')).toBe('external');
+  expect(resolve('/scripts/extensions/third-party/other/lib.js')).toBe('external');
+  expect(resolve('/script.json')).toBe('external');
+});
+
+it('resolves escaped module paths consistently for static and dynamic imports', async () => {
+  const entry = await executeManagedExtensionModuleGraph({ id: 'sample', jsFile: 'index.js' }, {
+    'index.js': 'import { value } from "./l\\u0069b.js"; export const read = async () => value + (await import("./l\\u0069b.js")).value;',
+    'lib.js': 'export const value = 3;',
+  });
+  try {
+    expect(await (entry.namespace.read as () => Promise<number>)()).toBe(6);
+  } finally {
+    entry.dispose();
+  }
+});
 
 const tempDirs: string[] = [];
 
@@ -443,6 +469,107 @@ describe('managed ST extensions: URL parser & SSRF security boundaries', () => {
 });
 
 describe('managed ST extensions: installUrl, homePage backfill, checkUpdate & in-place update', () => {
+  it('does not enable a deleted extension from a stale panel or reuse a stale switch for a fresh install', async () => {
+    const storage = new TavernStorage(makeTempDir('tavern-stale-toggle-'));
+    const registry = createAppActionRegistry();
+    registerExtensionActions({ storage, registerAppAction: registry.registerAppAction }, () => { throw Error('no upload'); });
+    const action = registry.appActions.get('story_app_managed_extension')!;
+    const toggle = action.getSchema().parse({ action: 'toggle', id: 'tools', enabled: true });
+    await expect(action.handler(toggle, { signal: new AbortController().signal })).rejects.toThrow(/扩展/);
+    expect(storage.getConfig().managedExtensions?.tools).toBeUndefined();
+    storage.saveConfig({ managedExtensions: { tools: { enabled: true } } });
+    const files = [{ name: 'index.js', content: 'export default 1;' }];
+    expect(storage.installManagedExtensionFiles(files, 'tools').info.enabled).toBe(false);
+    await action.handler(toggle, { signal: new AbortController().signal });
+    expect(storage.installManagedExtensionFiles(files, 'tools').info.enabled).toBe(true);
+  });
+
+  it('installs the catalog revision disabled and checks the upstream default branch for subsequent updates', async () => {
+    const storage = new TavernStorage(makeTempDir('tavern-catalog-'));
+    const repo = 'https://github.com/Example/story-tools';
+    const catalogCommit = 'a'.repeat(40);
+    const head = 'b'.repeat(40);
+    const archive = (id: string, version: string) => buildTestZipBuffer([
+      { name: 'package/manifest.json', content: JSON.stringify({ id, version, js: 'app.js', homepage: 'https://github.com/Example/other/tree/preview' }) },
+      { name: 'package/app.js', content: `export default "${version}";` },
+    ]);
+    const requests: string[] = [];
+    const httpsRequestOnce: SingleHopHttpsRequestFn = async url => {
+      requests.push(url.href);
+      let body: Buffer;
+      if (url.pathname.endsWith('/zip/' + catalogCommit)) body = archive('tools', '1.0');
+      else if (url.pathname.endsWith('/zip/stable')) body = archive('renamed', '2.0');
+      else body = Buffer.from(JSON.stringify({ default_branch: 'stable', sha: head, version: '2.0' }));
+      return { statusCode: 200, headers: {}, body };
+    };
+    const gitExec = vi.fn<GitExecFn>(async () => { throw Error('git unavailable'); });
+    const options = { dnsLookup: publicDnsLookup, httpsRequestOnce, gitExec };
+    storage.saveConfig({ managedExtensions: { tools: { enabled: true } } });
+    // Pass the pin through the same input schema and handler used by the sidebar.
+    const install = storage.installManagedExtensionFromUrl.bind(storage);
+    vi.spyOn(storage, 'installManagedExtensionFromUrl').mockImplementation((url, opts) => install(url, { ...options, ...opts }));
+    const registry = createAppActionRegistry();
+    registerExtensionActions({ storage, registerAppAction: registry.registerAppAction }, () => { throw Error('no upload'); });
+    const action = registry.appActions.get('story_app_managed_extension')!;
+    const args = action.getSchema().parse({ action: 'installUrl', url: repo, catalogCommit });
+    const result = await action.handler(args, { signal: new AbortController().signal });
+    const info = storage.listManagedExtensions()[0];
+    expect(result.structuredContent).toMatchObject({ ok: true, installed: info, extensions: [info] });
+    expect(info).toMatchObject({ id: 'tools', sourceType: 'git', repoUrl: repo, commitSha: catalogCommit, enabled: false });
+    expect(info.branch).toBeUndefined();
+    expect(storage.listManagedExtensions()[0].enabled).toBe(false);
+    expect(requests).toEqual(['https://codeload.github.com/Example/story-tools/zip/' + catalogCommit]);
+    expect(gitExec).not.toHaveBeenCalled();
+
+    storage.saveConfig({ managedExtensions: { tools: { enabled: true } } });
+    const [check] = await storage.checkManagedExtensionUpdates('tools', options);
+    expect(check).toMatchObject({ hasUpdate: true, currentCommitSha: catalogCommit, remoteCommitSha: head });
+    const updated = await storage.updateManagedExtension('tools', options);
+    expect(updated).toMatchObject({ id: 'tools', version: '2.0', branch: 'stable', commitSha: head, enabled: true });
+    expect(requests).toContain('https://codeload.github.com/Example/story-tools/zip/stable');
+  });
+
+  it('does not replace an installed extension by repository or ID when a catalog download finishes', async () => {
+    const storage = new TavernStorage(makeTempDir('tavern-installed-'));
+    const repo = 'https://github.com/Example/story-tools';
+    const local = storage.installManagedExtensionFiles([
+      { name: 'manifest.json', content: JSON.stringify({ homePage: repo, js: 'app.js' }) },
+      { name: 'app.js', content: 'local edits' },
+    ], 'local');
+    const body = buildTestZipBuffer([
+      { name: 'package/manifest.json', content: JSON.stringify({ js: 'app.js' }) },
+      { name: 'package/app.js', content: 'upstream' },
+    ]);
+    const options = {
+      dnsLookup: publicDnsLookup, catalogCommit: 'c'.repeat(40),
+      httpsRequestOnce: async () => ({ statusCode: 200, body, headers: {} }),
+    };
+    await expect(storage.installManagedExtensionFromUrl(repo.toLowerCase(), options)).rejects.toThrow(/已安装/);
+    await expect(storage.installManagedExtensionFromUrl('https://github.com/Other/local', options)).rejects.toThrow(/已安装/);
+    expect(storage.listManagedExtensions()).toEqual([local.info]);
+    expect(storage.getManagedExtensionAssets(local.info.id)?.js).toBe('local edits');
+    await storage.installManagedExtensionFromUrl('https://github.com/Example/other-tools/archive/main.zip', {
+      dnsLookup: publicDnsLookup, httpsRequestOnce: options.httpsRequestOnce,
+    });
+    await expect(storage.installManagedExtensionFromUrl('https://github.com/Example/other-tools', options)).rejects.toThrow(/已安装/);
+  });
+
+  it('fails closed on invalid or unavailable catalog revisions without fetching HEAD', async () => {
+    const gitExec = vi.fn<GitExecFn>();
+    const httpsRequestOnce = vi.fn<SingleHopHttpsRequestFn>(async () => ({
+      statusCode: 404, headers: {}, body: Buffer.alloc(0),
+    }));
+    const options = { dnsLookup: publicDnsLookup, catalogCommit: 'd'.repeat(40), gitExec, httpsRequestOnce };
+    const repo = 'https://github.com/Example/story-tools';
+    await expect(downloadExtensionPayloadFromUrl(repo, { ...options, catalogCommit: 'main' })).rejects.toThrow(/SHA/);
+    await expect(downloadExtensionPayloadFromUrl(repo + '/tree/main', options)).rejects.toThrow(/SHA/);
+    await expect(downloadExtensionPayloadFromUrl('https://example.org/a.zip', options)).rejects.toThrow(/SHA/);
+    expect(httpsRequestOnce).not.toHaveBeenCalled();
+    await expect(downloadExtensionPayloadFromUrl(repo, options)).rejects.toThrow(/404/);
+    expect(httpsRequestOnce).toHaveBeenCalledTimes(1);
+    expect(gitExec).not.toHaveBeenCalled();
+  });
+
   it('installs via git clone (and falls back to GitHub codeload ZIP), detects updates, and preserves id + enabled state on update', async () => {
     const dir = makeTempDir('tavern-managed-ext-lifecycle-');
     const storage = new TavernStorage(dir);
@@ -1296,6 +1423,24 @@ describe('managed ST extensions: MCP readModules/readFile & createStApiFetch sta
       await client.close();
       await serverModule.server.close();
     }
+  });
+
+  it('selects a deployable manifest tree before inflating an oversize source archive', () => {
+    const files = [
+      { name: 'repo/manifest.json', content: '{"js":"./dist/main.js","css":"theme/style.css"}' },
+      { name: 'repo/dist/main.js', content: "import './chunk.js'" },
+      { name: 'repo/dist/chunk.js', content: 'export default 1' },
+      { name: 'repo/theme/style.css', content: 'body{}' },
+      { name: 'repo/assets/icon.svg', content: '<svg/>' },
+      { name: 'repo/tests/large.ts', content: 'x'.repeat(8192), deflate: true },
+    ];
+    const zip = buildTestZipBuffer(files);
+    expect(extractZipBufferSafe(zip)).toHaveLength(6);
+    const deployment = extractZipBufferSafe(zip, { maxFiles: 5, maxTotalBytes: 256 });
+    expect(deployment.map(f => f.relPath)).toEqual(files.slice(0, 5).map(f => f.name));
+    expect(() => extractZipBufferSafe(zip, { maxFiles: 4 })).toThrow(/数量/);
+    expect(() => extractZipBufferSafe(zip, { maxTotalBytes: 60 })).toThrow(/上限/);
+    expect(() => extractZipBufferSafe(buildTestZipBuffer(files.slice(1)), { maxFiles: 4 })).toThrow(/数量/);
   });
 
   it('rejects ZIP64 sentinel fields and out-of-bounds local header data offsets in extractZipBufferSafe', () => {

@@ -1,6 +1,7 @@
 import { isDirectMain } from './is-direct-main.js';
 import { activePersonaSignature } from '../core/user-personas.js';
-import { beginTurnHandoff, clearPlotHandoff, clearTurnHandoff, formatTurnHandoff, formatWriterDispatch } from '../core/story-turn-handoff.js';
+import { beginTurnHandoff, clearPlotHandoff, clearStagedSubmission, clearTurnHandoff, formatTurnHandoff, formatWriterDispatch } from '../core/story-turn-handoff.js';
+import { matchesPromptSnapshot } from './submission-scope.js';
 import {
   clearRpRelayLease,
   issueRpRelayLease,
@@ -187,13 +188,7 @@ export function handlePreInvocation(
         sharedOnBind.stagedScriptPrompts ||
         sharedOnBind.stagedScriptPromptsAt
       ) {
-        sharedOnBind.stagedSidePaneInput = undefined;
-        sharedOnBind.stagedSidePaneInputAt = undefined;
-        sharedOnBind.stagedSubmissionId = undefined;
-        sharedOnBind.stagedPaneId = undefined;
-        sharedOnBind.stagedCompanionId = undefined;
-        sharedOnBind.stagedScriptPrompts = undefined;
-        sharedOnBind.stagedScriptPromptsAt = undefined;
+        clearStagedSubmission(sharedOnBind);
         dirtyShared = true;
       }
       if (dirtyShared) {
@@ -361,13 +356,7 @@ export function handlePreInvocation(
         shared.stagedScriptPromptsAt)
     ) {
       rejectUnboundRelayPane(shared, shared.stagedPaneId, shared.stagedCompanionId);
-      shared.stagedSidePaneInput = undefined;
-      shared.stagedSidePaneInputAt = undefined;
-      shared.stagedSubmissionId = undefined;
-      shared.stagedPaneId = undefined;
-      shared.stagedCompanionId = undefined;
-      shared.stagedScriptPrompts = undefined;
-      shared.stagedScriptPromptsAt = undefined;
+      clearStagedSubmission(shared);
       storage.saveSession(shared);
     }
     return {};
@@ -377,6 +366,14 @@ export function handlePreInvocation(
   // so sending the same short message (e.g. "继续") across consecutive turns never drops pendingDirectorInput.
   const placeholder = SIDE_PANE_PLACEHOLDER_RE.exec(lastUserInput);
   const submissionId = placeholder?.[1];
+  const promptScope = shared.stagedScriptPromptScope;
+  if (config.directorMode && placeholder && promptScope && submissionId === shared.stagedSubmissionId &&
+      (promptScope.submissionId !== submissionId || promptScope.text !== shared.stagedSidePaneInput ||
+       !matchesPromptSnapshot(config, new StoryLogStore(storage.rootDir), promptScope))) {
+    clearStagedSubmission(shared);
+    storage.saveSession(shared);
+    return {};
+  }
   const hasFreshStagedInput = Boolean(placeholder && shared.stagedSidePaneInput &&
     shared.stagedSubmissionId === submissionId && Date.now() - (shared.stagedSidePaneInputAt ?? 0) <= 300_000);
   // A late or canceled sidebar wakeup must never pick up a newer staged message.
@@ -545,6 +542,7 @@ export function handlePreInvocation(
         shared.stagedScriptPrompts.length > 0 &&
         Date.now() - (shared.stagedScriptPromptsAt ?? 0) <= 300_000;
       shared.pendingDirectorScriptPrompts = hasFreshScriptPrompts ? shared.stagedScriptPrompts : undefined;
+      shared.pendingDirectorPromptScope = hasFreshScriptPrompts ? promptScope : undefined;
       verifyRelayPaneFromRpTurn(shared, shared.stagedPaneId);
       shared.stagedPaneId = undefined;
       shared.stagedCompanionId = undefined;
@@ -561,17 +559,12 @@ export function handlePreInvocation(
         shared.stagedScriptPrompts ||
         shared.stagedScriptPromptsAt
       ) {
-        shared.stagedSidePaneInput = undefined;
-        shared.stagedSidePaneInputAt = undefined;
-        shared.stagedSubmissionId = undefined;
-        shared.stagedPaneId = undefined;
-        shared.stagedCompanionId = undefined;
-        shared.stagedScriptPrompts = undefined;
-        shared.stagedScriptPromptsAt = undefined;
+        clearStagedSubmission(shared);
       }
       shared.pendingDirectorInput = lastUserInput;
       shared.pendingDirectorInputAt = Date.now();
       shared.pendingDirectorScriptPrompts = undefined;
+      shared.pendingDirectorPromptScope = undefined;
       shared.lastTurnSource = 'chat';
       shared.lastTurnImTarget = undefined;
     }
@@ -940,6 +933,12 @@ export function handlePreInvocation(
     ? [...transcript.slice(-10).map(m => m.assistant ? cleanAssistantHistory(m.text) : m.text).filter(Boolean), promptInput]
     : nextRecent;
 
+  const hasFreshNonDirectorScriptPrompts =
+    Array.isArray(shared.stagedScriptPrompts) &&
+    shared.stagedScriptPrompts.length > 0 &&
+    Date.now() - (shared.stagedScriptPromptsAt ?? 0) <= 300_000 &&
+    (!promptScope || (promptScope.text === lastUserInput && matchesPromptSnapshot(config, storyLog, promptScope)));
+  const scriptInjectedPrompts = hasFreshNonDirectorScriptPrompts ? shared.stagedScriptPrompts : undefined;
   let sessionStartPrefix = '';
   if (needsStart && context) {
     const activeRegexScripts = resolveRegexScripts(storage.getGlobalRegexScripts(), preset, card);
@@ -948,11 +947,11 @@ export function handlePreInvocation(
       if (pendingFork.statData) session.statData = { ...pendingFork.statData };
     }
     const greetingDepth = countHistoryMessages(context.history) + 1;
-    const resumedStoryBlock = storyLog.formatForForkResume(
+    const resumedStoryBlock = (depthPrompts: { depth: number; text: string }[]) => storyLog.formatForForkResume(
       context.history,
       card.name,
       config.legacyUserName || config.userName || 'User',
-      { maxContextTokens: 150_000, memoryPlugin: config.memoryPlugin, depthOffset: 1 },
+      { maxContextTokens: 150_000, memoryPlugin: config.memoryPlugin, depthOffset: 1, depthPrompts },
       activeRegexScripts,
     );
 
@@ -966,6 +965,7 @@ export function handlePreInvocation(
       // Scan with the same buffer PreInvocation is about to use, so this fallback bundle honors
       // keyword-triggered entries and their SillyTavern slots instead of injecting constants only.
       recentTurnTexts: scanMessages,
+      scriptInjectedPrompts: scriptInjectedPrompts?.filter(p => p.native),
       regexScripts: activeRegexScripts,
       greetingDepth,
     });
@@ -985,12 +985,6 @@ export function handlePreInvocation(
     sessionStartPrefix = startBundle.systemMessage;
   }
 
-  const hasFreshNonDirectorScriptPrompts =
-    Array.isArray(shared.stagedScriptPrompts) &&
-    shared.stagedScriptPrompts.length > 0 &&
-    Date.now() - (shared.stagedScriptPromptsAt ?? 0) <= 300_000;
-  const scriptInjectedPrompts = hasFreshNonDirectorScriptPrompts ? shared.stagedScriptPrompts : undefined;
-
   const bundle = assemblePreInvocation({
     config,
     card: effectiveCard,
@@ -998,7 +992,7 @@ export function handlePreInvocation(
     lorebooks: effectivePreLorebooks,
     session,
     recentMessages: scanMessages,
-    scriptInjectedPrompts,
+    scriptInjectedPrompts: sessionStartPrefix ? scriptInjectedPrompts?.filter(p => !p.native) : scriptInjectedPrompts,
   });
 
   session.sessionStartStoryKey = storyKey;
@@ -1021,8 +1015,10 @@ export function handlePreInvocation(
   storage.saveSession(session);
   const sharedForCommit = storage.getSession('default');
   const turnId = beginTurnHandoff(sharedForCommit, config, storyKey, lastUserInput);
-  sharedForCommit.activeSubmissionId = undefined;
-  if (sharedForCommit.stagedScriptPrompts || sharedForCommit.stagedScriptPromptsAt) {
+  sharedForCommit.activeSubmissionId = hasFreshNonDirectorScriptPrompts ? promptScope?.submissionId : undefined;
+  if (promptScope && sharedForCommit.stagedScriptPromptScope?.submissionId === promptScope.submissionId) {
+    clearStagedSubmission(sharedForCommit);
+  } else if (!sharedForCommit.stagedScriptPromptScope) {
     sharedForCommit.stagedScriptPrompts = undefined;
     sharedForCommit.stagedScriptPromptsAt = undefined;
   }

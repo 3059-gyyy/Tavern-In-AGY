@@ -4,6 +4,7 @@ import { BlockList, isIP, type Socket } from 'node:net';
 import { lookup } from 'node:dns/promises';
 import { aborted } from 'node:util';
 import { load as parseYaml } from 'js-yaml';
+import { parseChatEventStream } from './chat-event-stream.js';
 
 const blockedAddresses = new BlockList();
 blockedAddresses.addAddress('0.0.0.0');
@@ -201,6 +202,13 @@ export async function proxyChatApi(
     const body = Object.fromEntries(completionFields.filter((key) => key in payload).map((key) => [key, payload[key]]));
     if (!googleOpenAi && payload.router_unicode_input !== undefined) body.router_unicode_input = payload.router_unicode_input;
     const response = await fetchProxyTarget(base, { ...init, method: 'POST', body: JSON.stringify({ ...body, ...extras, stream: false }) });
+    if (response.ok && /^text\/event-stream\b/i.test(response.headers.get('content-type') ?? '')) {
+      const text = await response.text();
+      // 也有网关只设置流式响应头，正文仍然是完整的 JSON。
+      const result = text.trimStart().startsWith('{') ? JSON.parse(text) : parseChatEventStream(text);
+      if (!result) return proxyResult(502, { error: { message: '上游返回的流式回复出错或未完整结束，请重试' } });
+      return proxyResult(response.status, result, response.headers.get('Retry-After'));
+    }
     return proxyResult(response.status, await readBody(response), response.headers.get('Retry-After'));
   } catch {
     return signal.aborted

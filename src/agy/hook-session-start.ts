@@ -1,6 +1,8 @@
 import { isDirectMain } from './is-direct-main.js';
 import { activePersonaSignature, readTurnPersona } from '../core/user-personas.js';
-import { formatTurnHandoff, formatWriterDispatch } from '../core/story-turn-handoff.js';
+import { clearStagedSubmission, formatTurnHandoff, formatWriterDispatch } from '../core/story-turn-handoff.js';
+import { matchesPromptSnapshot } from './submission-scope.js';
+import { layoutExtensionPrompts } from '../core/extension-prompt-layout.js';
 import { TavernStorage } from '../core/storage.js';
 import { assembleSessionStart, splitIntoInjectChunks } from '../core/prompt-assembler.js';
 import { hasEjsInAssets, initEjsSandbox } from '../core/ejs-engine.js';
@@ -188,8 +190,11 @@ export function handleSessionStart(
     }
   }
 
+  const storyLog = new StoryLogStore(storage.rootDir);
   if (config.directorMode) {
-    if (!hasFreshDirectorInput) {
+    const scope = shared.pendingDirectorPromptScope;
+    if (!hasFreshDirectorInput || (scope && (scope.submissionId !== shared.activeSubmissionId ||
+        scope.text !== shared.pendingDirectorInput || !matchesPromptSnapshot(config, storyLog, scope)))) {
       if (shared.pendingDirectorInput || shared.pendingDirectorScriptPrompts) {
         if (shared.pendingDirectorInput && shared.pendingDirectorInput === shared.lastUserInputForCommit) {
           shared.lastUserInputForCommit = undefined;
@@ -198,6 +203,8 @@ export function handleSessionStart(
         shared.pendingDirectorInput = undefined;
         shared.pendingDirectorInputAt = undefined;
         shared.pendingDirectorScriptPrompts = undefined;
+        shared.pendingDirectorPromptScope = undefined;
+        if (scope && scope.submissionId === shared.stagedSubmissionId) clearStagedSubmission(shared);
         storage.saveSession(shared);
       }
       // If the user just clicked "Fork Branch" into a new conversation, bind this window to RP mode
@@ -244,14 +251,9 @@ export function handleSessionStart(
     scriptInjectedPrompts = shared.pendingDirectorScriptPrompts;
     shared.pendingDirectorInput = undefined;
     shared.pendingDirectorInputAt = undefined;
-    shared.stagedSidePaneInput = undefined;
-    shared.stagedSidePaneInputAt = undefined;
-    shared.stagedSubmissionId = undefined;
-    shared.stagedPaneId = undefined;
-    shared.stagedCompanionId = undefined;
+    if (shared.activeSubmissionId === shared.stagedSubmissionId) clearStagedSubmission(shared);
     shared.pendingDirectorScriptPrompts = undefined;
-    shared.stagedScriptPrompts = undefined;
-    shared.stagedScriptPromptsAt = undefined;
+    shared.pendingDirectorPromptScope = undefined;
     storage.saveSession(shared);
     session.isWriterSubagent = true;
   } else {
@@ -259,14 +261,16 @@ export function handleSessionStart(
       Array.isArray(shared.stagedScriptPrompts) &&
       shared.stagedScriptPrompts.length > 0 &&
       Date.now() - (shared.stagedScriptPromptsAt ?? 0) <= 300_000;
-    if (config.statelessPerTurn && hasFreshStagedPrompts) {
+    // SessionStart 可能在无关窗口先到，且没有本轮原始输入。带提交标识的注入由 PreInvocation 核验并消费。
+    const consumeStateless = config.statelessPerTurn && !shared.stagedScriptPromptScope;
+    if (consumeStateless && hasFreshStagedPrompts) {
       scriptInjectedPrompts = shared.stagedScriptPrompts;
     }
     if (
       shared.pendingDirectorInput ||
       shared.stagedSidePaneInput ||
       shared.pendingDirectorScriptPrompts ||
-      (config.statelessPerTurn && (shared.stagedScriptPrompts || shared.stagedScriptPromptsAt))
+      (consumeStateless && (shared.stagedScriptPrompts || shared.stagedScriptPromptsAt))
     ) {
       shared.pendingDirectorInput = undefined;
       shared.pendingDirectorInputAt = undefined;
@@ -276,7 +280,8 @@ export function handleSessionStart(
       shared.stagedPaneId = undefined;
       shared.stagedCompanionId = undefined;
       shared.pendingDirectorScriptPrompts = undefined;
-      if (config.statelessPerTurn) {
+      shared.pendingDirectorPromptScope = undefined;
+      if (consumeStateless) {
         shared.stagedScriptPrompts = undefined;
         shared.stagedScriptPromptsAt = undefined;
       }
@@ -304,7 +309,6 @@ export function handleSessionStart(
     : null;
 
   // Always auto-resume existing story turns for the active card (or pending fork if staged)
-  const storyLog = new StoryLogStore(storage.rootDir);
   const activeRegexScripts = resolveRegexScripts(storage.getGlobalRegexScripts(), preset, card);
   const resumeDepthOffset = pendingDirectorInput ? 1 : 0;
   // Peek before consuming: a fork staged for a DIFFERENT card must stay on disk so switching back
@@ -324,11 +328,11 @@ export function handleSessionStart(
   const { userInput, history, scanMessages: recentTurnTexts } = buildStoryInput(
     turns, pendingDirectorInput || '', config, card, storyKeyForAnalysis,
   );
-  const resumedStoryBlock = storyLog.formatForForkResume(
+  const resumedStoryBlock = (depthPrompts: { depth: number; text: string }[]) => storyLog.formatForForkResume(
     history,
     card.name,
     config.legacyUserName || config.userName || 'User',
-    { maxContextTokens: 150_000, memoryPlugin: config.memoryPlugin, depthOffset: resumeDepthOffset },
+    { maxContextTokens: 150_000, memoryPlugin: config.memoryPlugin, depthOffset: resumeDepthOffset, depthPrompts },
     activeRegexScripts,
   );
 
@@ -351,6 +355,7 @@ export function handleSessionStart(
           lorebooks: mergedBooks.lorebooks,
           promoted: pendingPlotPlan.promotedLore,
           scanMessages: recentTurnTexts,
+          injectedText: layoutExtensionPrompts(scriptInjectedPrompts).scanText,
         })
       : null;
   const effectiveLorebooks = [tableDbLorebook, promotedLorebook].reduce<Lorebook[]>(

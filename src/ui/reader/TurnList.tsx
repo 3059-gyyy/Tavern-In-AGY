@@ -6,11 +6,13 @@ import type { StoryTurnItem } from '../app-model';
 import { FloorRenderer } from '../FloorRenderer';
 import { ReaderMenu } from '../ReaderMenu';
 import { StoryFloor } from '../StoryFloor';
+import { DeleteHistoryButton } from './DeleteHistoryButton';
 import { EditIcon } from './EditIcon';
 import type { FloorView } from './floor-view';
 import type { ReaderControls } from './reader-controls';
 
 export interface TurnListProps {
+  latestReplyRef: React.Ref<HTMLDivElement>;
   entries: FloorWindowSplit<StoryTurnItem>['fullEntries'];
   recentCount: number;
   companionMode: boolean;
@@ -39,8 +41,12 @@ export function TurnList({ view, turns }: { view: FloorView; turns: TurnListProp
     const editingPlayer = playerEdit?.turnId === t.turnId;
     const later = arr.length - idx - 1;
     const depth = later;
+    const assistantId = view.extensionRows?.get('assistant:' + t.turnId);
+    const userId = view.extensionRows?.get('user:' + t.turnId);
     const userDisplayName = t.userName || data.config.legacyUserName || data.config.userName || 'User';
-    const userText = t.userMessage ?? '';
+    const userBlock = userId != null ? view.blocks?.get(userId) : undefined;
+    const replyBlock = assistantId != null ? view.blocks?.get(assistantId) : undefined;
+    const userText = userBlock?.text ?? t.userMessage ?? '';
     const userRegexHit =
       includeUserFull &&
       renderer.enableRegex &&
@@ -57,6 +63,23 @@ export function TurnList({ view, turns }: { view: FloorView; turns: TurnListProp
           statData: floorStatMap.get(t.turnId) ?? data.statData ?? {},
         },
       }) !== userText;
+    const removeFloor = (
+      <DeleteHistoryButton key={data.storyRevision ?? data.storyTurns.at(-1)?.turnId}
+        label={later ? '删除本楼及之后' : '删除本楼'}
+        detail={later ? `将删除第 #${t.index} 楼及后续 ${later} 楼。` : `将删除第 #${t.index} 楼。`}
+        disabled={controls.blockSlots || Boolean(data.pendingSwipe) || Boolean(editingNarrativeId)}
+        onConfirm={async () => {
+          const ok = await callTool('story_app_rollback_turn', {
+            turnId: t.turnId, inclusive: false,
+            expected: {
+              cardId: data.config.activeCardId, chatSlot: data.activeChatSlot || 'default',
+              lastTurnId: data.storyTurns.at(-1)?.turnId, userMessage: t.userMessage ?? '', revision: data.storyRevision,
+            },
+          });
+          if (ok) setStatusMsg(`已删除第 #${t.index} 楼${later ? '及后续楼层' : ''}`);
+        }}
+      />
+    );
     return (
       <React.Fragment key={t.turnId}>
         {includeUserFull && (editingPlayer && playerEdit ? (
@@ -88,21 +111,25 @@ export function TurnList({ view, turns }: { view: FloorView; turns: TurnListProp
             </div>
           </div>
         ) : (
-          <div className={canMessage ? 'user-bubble editable-player-message' : 'user-bubble'}>
+          <div className={(canMessage ? 'user-bubble editable-player-message' : 'user-bubble') + (userId != null ? ' mes' : '')}
+            {...(userId != null && { mesid: String(userId), is_user: 'true', is_system: 'false', ch_name: userDisplayName })}>
             {canMessage && (
               <button className="pencil-btn" title="编辑我的发言" aria-label="编辑我的发言"
                 disabled={controls.blockPlayerEdit}
                 onClick={() => setPlayerEdit({
-                  turnId: t.turnId, original: userText, text: userText,
+                  turnId: t.turnId, original: t.userMessage ?? '', text: t.userMessage ?? '',
                   lastTurnId: data.storyTurns.at(-1)?.turnId ?? t.turnId, confirm: false,
                 })}>
                 <EditIcon />
               </button>
             )}
+            {t.userOnly && removeFloor}
             <span className="muted">{userDisplayName}：</span>
             {userRegexHit ? (
               <FloorRenderer
                 {...renderer}
+                key={userBlock?.revision}
+                extensionMessage={userId != null}
                 narrative={userText}
                 placement={1}
                 messageId={t.index}
@@ -116,11 +143,13 @@ export function TurnList({ view, turns }: { view: FloorView; turns: TurnListProp
                 onSetInput={(txt) => onFill(txt, 'user')}
               />
             ) : (
-              t.userMessage
+              userId == null ? t.userMessage : <span className="mes_block"><span key={userBlock?.revision} className="mes_text">{userText}</span></span>
             )}
           </div>
         ))}
-        {!t.userOnly && <div className="story-paper">
+        {!t.userOnly && <div className={assistantId != null ? 'story-paper mes' : 'story-paper'}
+          ref={depth === 0 ? turns.latestReplyRef : undefined}
+          {...(assistantId != null && { mesid: String(assistantId), is_user: 'false', is_system: 'false', ch_name: activeCard?.name })}>
           <div className="row">
             <span className="muted">
               #{t.index} · {activeCard?.name ?? '角色'}
@@ -192,6 +221,7 @@ export function TurnList({ view, turns }: { view: FloorView; turns: TurnListProp
                 >
                   重Roll
                 </button>
+                {removeFloor}
               </ReaderMenu>
             </div>
           </div>
@@ -205,10 +235,12 @@ export function TurnList({ view, turns }: { view: FloorView; turns: TurnListProp
           ) : (
             <StoryFloor
               {...renderer}
+              key={replyBlock?.revision}
+              extensionMessage={assistantId != null}
               turnId={t.turnId}
               loadSnapshot={loadFloorSnapshot}
-              narrative={t.narrative}
-              displayNarrative={t.displayNarrative}
+              narrative={replyBlock?.text ?? t.narrative}
+              displayNarrative={replyBlock ? undefined : t.displayNarrative}
               messageId={t.index}
               depth={depth}
               proseBeautifierScripts={view.proseBeautifierScripts}

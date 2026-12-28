@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { chatSlotSummary } from './chat-slots.js';
 import type { ChatSlotSummary, MemoryPluginConfig, RegexScript, StoryTurn, TableReplySnapshot, TavernConfig } from './types.js';
 import { applyRegexScripts, stripPromptOptionBlocks } from './regex-engine.js';
 import { renameWithRetry } from './storage.js';
@@ -83,6 +84,8 @@ export interface ResumeBudgetOptions {
    * receives `depth = 1` and `minDepth: 1` promptOnly cleanup regexes match as in SillyTavern.
    */
   depthOffset?: number;
+  /** IN_CHAT extensions are interleaved with full messages only while formatting the prompt. */
+  depthPrompts?: readonly { depth: number; text: string }[];
 }
 
 /**
@@ -198,7 +201,6 @@ export class StoryLogStore {
     }
 
     const items: ChatSlotSummary[] = [];
-    let extraIndex = 2;
     const orderedIds = Array.from(slotIds).sort((a, b) => {
       if (a === 'default') return -1;
       if (b === 'default') return 1;
@@ -208,20 +210,11 @@ export class StoryLogStore {
     for (const slotId of orderedIds) {
       const storyKey = resolveStoryKey(cardId, slotId);
       const p = this.filePath(storyKey);
+      const revision = this.getFileRevision(storyKey)?.revision;
       const turns = this.readTurns(storyKey);
       const stat = fs.existsSync(p) ? fs.statSync(p) : null;
       const updatedAt = turns[turns.length - 1]?.createdAt ?? stat?.mtime.toISOString() ?? '';
-      const label =
-        slotId === 'default'
-          ? `存档 1 · ${turns.length}轮`
-          : `存档 ${extraIndex++} · ${turns.length}轮`;
-      items.push({
-        slotId,
-        storyKey,
-        label,
-        turnCount: turns.length,
-        updatedAt,
-      });
+      items.push(chatSlotSummary(items.length + 1, slotId, storyKey, turns.length, updatedAt, revision));
     }
 
     return items;
@@ -250,7 +243,7 @@ export class StoryLogStore {
     }
   }
 
-  readTurns(storyKey: string): StoryTurn[] {
+  readTurns(storyKey: string, strict = false): StoryTurn[] {
     const stamp = this.getFileRevision(storyKey);
     if (!stamp || !stamp.exists) {
       this.invalidateStoryCache(storyKey);
@@ -258,7 +251,8 @@ export class StoryLogStore {
     }
 
     const cached = this.turnsCache.get(storyKey);
-    if (cached && cached.revision === stamp.revision) {
+    // 普通阅读会跳过损坏行。外部编辑前必须重查原文件，不能把容错读取的缓存整个写回。
+    if (!strict && cached && cached.revision === stamp.revision) {
       // Promote to MRU and return a shallow array copy so caller mutations do not pollute cache.
       this.turnsCache.delete(storyKey);
       this.turnsCache.set(storyKey, cached);
@@ -280,8 +274,11 @@ export class StoryLogStore {
     const turns: StoryTurn[] = [];
     for (const line of lines) {
       try {
-        turns.push(JSON.parse(line) as StoryTurn);
+        const turn = JSON.parse(line) as StoryTurn;
+        if (strict && (!turn?.turnId || !Number.isInteger(turn.index))) throw new Error('invalid turn');
+        turns.push(turn);
       } catch {
+        if (strict) throw new Error('存档存在无法识别的记录，已取消保存');
         // Skip corrupted line defensively
       }
     }
@@ -336,6 +333,17 @@ export class StoryLogStore {
     } catch {
       // An unreadable sidecar must never prevent opening the story.
     }
+  }
+
+  // 选中项可能已经编辑过，候选文件只在切走时更新。导出要以当前正文为准。
+  exportReplyChoices(storyKey: string, turns: StoryTurn[]): StoryTurn[] | undefined {
+    const bank = this.readSwipes(storyKey);
+    if (!bank || bank.pending || bank.choices.length < 2) return;
+    const index = bank.choices[0].index - 1;
+    const current = turns[index];
+    if (!current || bank.parent !== (turns[index - 1]?.turnId ?? null) ||
+        !bank.choices.some(choice => choice.turnId === current.turnId)) return;
+    return bank.choices.map(choice => choice.turnId === current.turnId ? current : choice);
   }
 
   private saveSwipes(storyKey: string, swipes: ReplySwipes) {
@@ -486,9 +494,10 @@ export class StoryLogStore {
     return true;
   }
 
-  editTurn(storyKey: string, turnId: string, narrative: string): StoryTurn[] {
+  editTurn(storyKey: string, turnId: string, narrative: string, expectedRevision?: string): StoryTurn[] {
     const turns = this.readTurns(storyKey);
     const idx = turns.findIndex((t) => t.turnId === turnId);
+    if (expectedRevision && idx === -1) throw new Error('目标回复已不存在');
     if (idx !== -1) {
       const { cleanedText, displayText } = splitMvuNarrative(narrative);
       const text = storyTurnText(displayText === undefined ? narrative : cleanedText, displayText);
@@ -499,14 +508,15 @@ export class StoryLogStore {
       };
       if (text.memorySummary) target.memorySummary = text.memorySummary;
       turns[idx] = target;
-      this.rewrite(storyKey, turns);
+      this.rewrite(storyKey, turns, expectedRevision);
     }
     return turns;
   }
 
-  editTurnUserMessage(storyKey: string, turnId: string, userMessage: string): StoryTurn[] {
+  editTurnUserMessage(storyKey: string, turnId: string, userMessage: string, expectedRevision?: string): StoryTurn[] {
     const turns = this.readTurns(storyKey);
     const idx = turns.findIndex((t) => t.turnId === turnId);
+    if (expectedRevision && idx === -1) throw new Error('目标回复已不存在');
     if (idx !== -1) {
       const target: StoryTurn = { ...turns[idx] };
       const cleaned = userMessage.trim();
@@ -516,7 +526,7 @@ export class StoryLogStore {
         delete target.userMessage;
       }
       turns[idx] = target;
-      this.rewrite(storyKey, turns);
+      this.rewrite(storyKey, turns, expectedRevision);
       if (idx === turns.length - 1) {
         const saved = this.readSwipes(storyKey);
         const parent = turns.at(-2)?.turnId ?? null;
@@ -602,11 +612,20 @@ export class StoryLogStore {
     budgetOrMaxTurns: number | ResumeBudgetOptions = {},
     regexScripts: RegexScript[] = [],
   ): string {
-    if (turns.length === 0) return '';
     const opts: ResumeBudgetOptions =
       typeof budgetOrMaxTurns === 'number'
         ? { maxTurns: budgetOrMaxTurns }
         : budgetOrMaxTurns;
+    // A depth of two goes before the previous reply. If that reply was condensed or
+    // omitted by the budget, keep its prompt at the boundary of the retained messages.
+    const byDepth = new Map<number, string>();
+    for (const { depth, text } of opts.depthPrompts ?? []) {
+      byDepth.set(depth, (byDepth.get(depth) ?? '') + '\n' + text + '\n');
+    }
+    let deepestIncluded = 0;
+    const remaining = () => (opts.depthPrompts ?? [])
+      .filter(p => p.depth > deepestIncluded).map(p => p.text).join('\n');
+    if (turns.length === 0) return remaining();
     const maxContextTokens = opts.maxContextTokens ?? 150_000;
     const maxContextBytes = opts.maxContextBytes ?? 480_000;
     const candidateTurns =
@@ -647,11 +666,11 @@ export class StoryLogStore {
                   macroCtx: resumeMacroCtx(t),
                 })
               : t.userMessage;
-          parts.push(`\n### Turn ${t.index} (${t.userName || userName})\n${userText}`);
+          parts.push((byDepth.get(userDepth + 1) ?? '') + `\n### Turn ${t.index} (${t.userName || userName})\n${userText}`);
         }
         if (!t.userOnly) {
           const aiText = sanitizeAiTurnForPrompt(t.narrative, regexScripts, aiDepth, resumeMacroCtx(t));
-          parts.push(`\n### Turn ${t.index} (${charName})\n${aiText}`);
+          parts.push((byDepth.get(aiDepth + 1) ?? '') + `\n### Turn ${t.index} (${charName})\n${aiText}`);
         }
 
         const block = parts.join('\n');
@@ -665,6 +684,7 @@ export class StoryLogStore {
           break;
         }
         fullBlocks.push(block);
+        deepestIncluded = msgDepth;
         usedTokens += blockTokens;
         usedBytes += blockBytes;
       }
@@ -718,6 +738,8 @@ export class StoryLogStore {
             : '[Earlier Story Memory · Boundary User Input]';
         sections.push([header, ...summaryLines].join('\n'));
       }
+      const boundaryPrompts = remaining();
+      if (boundaryPrompts) sections.push(boundaryPrompts);
       if (fullBlocks.length > 0) {
         sections.push(
           [
@@ -752,11 +774,11 @@ export class StoryLogStore {
                 macroCtx: resumeMacroCtx(t),
               })
             : t.userMessage;
-        parts.push(`\n### Turn ${t.index} (${t.userName || userName})\n${userText}`);
+        parts.push((byDepth.get(userDepth + 1) ?? '') + `\n### Turn ${t.index} (${t.userName || userName})\n${userText}`);
       }
       if (!t.userOnly) {
         const aiText = sanitizeAiTurnForPrompt(t.narrative, regexScripts, aiDepth, resumeMacroCtx(t));
-        parts.push(`\n### Turn ${t.index} (${charName})\n${aiText}`);
+        parts.push((byDepth.get(aiDepth + 1) ?? '') + `\n### Turn ${t.index} (${charName})\n${aiText}`);
       }
 
       const block = parts.join('\n');
@@ -770,39 +792,52 @@ export class StoryLogStore {
         break;
       }
       selectedBlocks.push(block);
+      deepestIncluded = msgDepth;
       usedTokens += blockTokens;
       usedBytes += blockBytes;
     }
 
-    if (selectedBlocks.length === 0) return '';
+    if (selectedBlocks.length === 0) return remaining();
     selectedBlocks.reverse();
     const header = [
       `[Resumed Story Branch · Last ${selectedBlocks.length} Turns]`,
       'Continue seamlessly from the exact edited/rolled-back story state below:',
     ];
+    const boundaryPrompts = remaining();
+    if (boundaryPrompts) header.push(boundaryPrompts);
     return [...header, ...selectedBlocks].join('\n');
   }
 
-  replaceTurns(storyKey: string, turns: StoryTurn[]): StoryTurn[] {
+  replaceTurns(storyKey: string, turns: StoryTurn[], choices?: StoryTurn[]): StoryTurn[] {
     const normalized = turns.map((t, i) => ({ ...t, index: i + 1 }));
     this.rewrite(storyKey, normalized);
     this.clearSwipes(storyKey);
+    if (choices && choices.length > 1) {
+      this.saveSwipes(storyKey, { parent: normalized[choices[0].index - 2]?.turnId ?? null, choices });
+    }
     return normalized;
   }
 
-  private rewrite(storyKey: string, turns: StoryTurn[]): void {
+  private rewrite(storyKey: string, turns: StoryTurn[], expectedRevision?: string): void {
     const body = turns.map((t) => JSON.stringify(t)).join('\n') + (turns.length ? '\n' : '');
     try {
-      this.replaceLogFile(this.filePath(storyKey), body);
+      this.replaceLogFile(this.filePath(storyKey), body, expectedRevision
+        ? () => this.getFileRevision(storyKey)?.revision === expectedRevision
+        : undefined);
     } finally {
       this.invalidateStoryCache(storyKey);
     }
   }
 
-  private replaceLogFile(p: string, body: string | Buffer): void {
+  private replaceLogFile(p: string, body: string | Buffer, stillCurrent?: () => boolean): void {
     const nonce = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 7)}`;
     const tmp = `${p}.${nonce}.tmp`;
     fs.writeFileSync(tmp, body);
+    // 大存档序列化和写临时文件期间，其他窗口可能刚刚追加了一楼。
+    if (stillCurrent && !stillCurrent()) {
+      fs.unlinkSync(tmp);
+      throw new Error('存档已变更，已取消保存');
+    }
     renameWithRetry(tmp, p);
   }
 }

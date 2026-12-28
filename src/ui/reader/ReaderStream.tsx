@@ -28,9 +28,10 @@ export function ReaderStream({
   visible, view, opening, history, turns, pendingSend, hasSubmission, restorePendingInput, chatEndRef, setTab,
 }: ReaderStreamProps) {
   const { data, activeCard } = view;
+  const keepMessages = visible || Boolean(view.extensionRows);
   const { hiddenFloors, visibleFloorLimit, loadingEarlier, loadEarlierFloors } = history;
   return (
-    <div className="chat-stream" style={visible ? undefined : { display: 'none' }}>
+    <div id={view.extensionRows ? "chat" : undefined} className="chat-stream" style={visible ? undefined : { display: 'none' }}>
       {visible && !activeCard && (
         <div className="story-paper">
           <div className="story-prose">
@@ -61,11 +62,11 @@ export function ReaderStream({
         view={view}
         {...opening}
         visible={visible}
-        showOpeningChrome={visible && hiddenFloors === 0 && opening.hasOpening}
+        showOpeningChrome={keepMessages && hiddenFloors === 0 && opening.hasOpening}
       />
+      {keepMessages && <TurnList view={view} turns={turns} />}
       {visible && (
         <>
-          <TurnList view={view} turns={turns} />
           {pendingSend && (
             <>
               <div className="user-bubble">

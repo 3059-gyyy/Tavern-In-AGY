@@ -6,20 +6,26 @@ import type { SettingsActions } from './useSettingsDrafts';
 
 type ExtensionSettingsProps = Omit<React.ComponentProps<typeof ManagedExtensionsSettings>, 'onToggle'> & {
   actions: SettingsActions;
-  clearManagedExtAttempted: (id: string) => void;
-  removeManagedExtStyleTags: (id: string) => void;
-  setManagedExtErrors: React.Dispatch<React.SetStateAction<Record<string, string>>>;
 };
 
-export function ExtensionSettings({
-  actions, clearManagedExtAttempted, removeManagedExtStyleTags, setManagedExtErrors, ...manager
-}: ExtensionSettingsProps) {
+// 扩展在正文冷启动时就会查询这两个节点，并把控件和监听器绑定在节点上。
+// 外层仅控制可见性，槽内的 DOM 由扩展及其卸载回调管理。切页不能重建这两个 div。
+export function ExtensionSettingsSlots({ visible }: { visible: boolean }) {
+  return (
+    <section className="extension-settings-slots" aria-label="插件设置" hidden={!visible}>
+      <div id="extensions_settings" />
+      <div id="extensions_settings2" />
+    </section>
+  );
+}
+
+export function ExtensionSettings({ actions, ...manager }: ExtensionSettingsProps) {
   const { appRef, setData, callTool, setStatusMsg } = actions;
   const { hostMountEnabled } = manager;
   return (
     <>
       <div className="card-box">
-        <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+        <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>
           <strong>🧩 扩展与宿主挂载总开关</strong>
           <div className="row" style={{ gap: 8, alignItems: 'center' }}>
             <span className="muted" style={{ fontSize: 12 }}>
@@ -28,6 +34,8 @@ export function ExtensionSettings({
             <label className="st-switch" title="扩展与宿主挂载总开关">
               <input
                 type="checkbox"
+                aria-label="扩展与宿主挂载总开关"
+                disabled={manager.busy}
                 checked={hostMountEnabled}
                 onChange={e => void callTool('story_app_update_config', { allowHostDomHelperMount: e.currentTarget.checked })}
               />
@@ -36,10 +44,7 @@ export function ExtensionSettings({
           </div>
         </div>
         <div className="muted" style={{ marginTop: 6, lineHeight: 1.55 }}>
-          功能说明：一键控制原生 SillyTavern 前端扩展与角色卡助手脚本的宿主挂载能力（正文下方交互面板、扩展菜单与扩展设置槽）；关闭后将完全停用第三方扩展加载与宿主模块改写。
-        </div>
-        <div className="muted" style={{ marginTop: 4, lineHeight: 1.55 }}>
-          性能提示：开启本开关本身几乎无额外开销；实际内存与帧率占用取决于你启用的扩展数量及扩展自身的复杂度，不需要时可随时一键关闭。
+          同时控制酒馆扩展、正文下方的助手交互面板和扩展菜单。关闭后会停止加载扩展，部分已运行的脚本需要关闭并重新打开侧栏才能完全停用。
         </div>
       </div>
 
@@ -47,38 +52,28 @@ export function ExtensionSettings({
         {...manager}
         onToggle={async (id, enabled) => {
           const app = appRef.current;
-          if (!app) return;
-          clearManagedExtAttempted(id);
-          if (!enabled) {
-            removeManagedExtStyleTags(id);
-            setManagedExtErrors((prev) => {
-              if (!(id in prev)) return prev;
-              const next = { ...prev };
-              delete next[id];
-              return next;
-            });
+          if (!app) {
+            setStatusMsg('切换托管扩展失败，侧栏尚未连接');
+            return;
           }
-          const res = await callAppTool(app, 'story_app_managed_extension', {
-            action: 'toggle',
-            id,
-            enabled,
-          });
-          const sc = res?.structuredContent as { extensions?: ManagedExtensionInfo[] } | undefined;
-          if (!res?.isError && sc?.extensions) {
+          try {
+            const res = await callAppTool(app, 'story_app_managed_extension', {
+              action: 'toggle', id, enabled,
+            });
+            const sc = res?.structuredContent as { ok?: boolean; extensions?: ManagedExtensionInfo[] } | undefined;
+            if (res?.isError || sc?.ok === false || !sc?.extensions) {
+              const errText = res?.content?.find((c) => c.type === 'text' && 'text' in c)?.text;
+              setStatusMsg(errText ? `切换托管扩展失败，${errText}` : '切换托管扩展失败');
+              return;
+            }
+            // 只在持久化确认后交给 useManagedExtensions 处理启停，避免失败时先移除运行中的样式。
             setData((prev) => (prev ? { ...prev, managedExtensions: sc.extensions } : prev));
-            setStatusMsg(enabled ? `已启用托管扩展 ${id}` : `已关闭托管扩展 ${id}（刷新侧栏后完全卸载）`);
-          } else {
-            const errText = res?.content?.find((c) => c.type === 'text' && 'text' in c)?.text;
-            setStatusMsg(errText ? `切换托管扩展失败：${errText}` : '切换托管扩展失败');
+            setStatusMsg(enabled ? `已启用托管扩展 ${id}` : `已关闭托管扩展 ${id}`);
+          } catch (error) {
+            setStatusMsg(`切换托管扩展失败，${error instanceof Error ? error.message : String(error)}`);
           }
         }}
       />
-      {hostMountEnabled && (
-        <>
-          <div id="extensions_settings" />
-          <div id="extensions_settings2" />
-        </>
-      )}
     </>
   );
 }

@@ -120,11 +120,7 @@ export function PresetsTab({ actions, editor, scripts, data, activePreset }: Pre
           scripts={data.globalHelperScripts}
           busy={regexBusy || !!data.panelPreview}
           onImport={importGlobalHelpers}
-          onToggle={({ id, index }, enabled) => void runScriptMutation(async () => {
-            if (await callTool('story_app_toggle_global_helper', { id, index, enabled })) {
-              setStatusMsg(enabled ? '已启用全局助手。' : '已停用全局助手。');
-            }
-          })}
+          onToggle={scripts.toggleGlobalHelper}
           onDelete={({ id, index }) => void runScriptMutation(async () => {
             if (await callTool('story_app_delete_global_helper', { id, index })) setStatusMsg('已移除全局助手。');
           })}

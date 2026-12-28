@@ -7,12 +7,56 @@ import { findLocalChromeBinary } from './local-chrome.js';
 
 const chrome = findLocalChromeBinary();
 
+it.skipIf(!chrome)('aligns only new replies and leaves the reader free to scroll', async () => {
+  await runBrowserFixture('tests/reader-scroll.fixture.tsx');
+}, 60_000);
+
+it.skipIf(!chrome)('fits runtime settings and ignores old update checks after starting a new install', async () => {
+  await runBrowserFixture('tests/runtime-settings.fixture.tsx');
+}, 60_000);
+
+it.skipIf(!chrome)('dispatches generation once with and without an active helper and cancels stale sends', async () => {
+  await runBrowserFixture('tests/st-extension-generation.fixture.tsx');
+}, 60_000);
+
+it.skipIf(!chrome)('starts and unloads managed extensions in the sidebar without helper scripts', async () => {
+  await runBrowserFixture('tests/st-extension-runtime.fixture.tsx');
+}, 60_000);
+
+it.skipIf(!chrome)('installs catalog extensions with a pinned revision and imports helpers separately', async () => {
+  await runBrowserFixture('tests/extension-catalog.fixture.tsx');
+}, 60_000);
+
+it.skipIf(!chrome)('preserves native extension controls and status at narrow and wide widths', async () => {
+  await runBrowserFixture('tests/extension-settings.fixture.tsx');
+}, 60_000);
+
+it.skipIf(!chrome)('keeps debounced settings and ST REST writes consistent in the mounted sidebar', async () => {
+  await runBrowserFixture('tests/st-rest-save.fixture.tsx');
+}, 60_000);
+
 it.skipIf(!chrome)('routes helper sends through the mounted host and surfaces Companion failures', async () => {
   await runBrowserFixture('tests/helper-runtime.fixture.tsx');
 }, 60_000);
 
 it.skipIf(!chrome)('scopes shortcut recording to the mounted control and honors saved settings', async () => {
   await runBrowserFixture('tests/panel-fullscreen.fixture.tsx');
+}, 60_000);
+
+it.skipIf(!chrome)('protects drafts before and during both reader replay actions', async () => {
+  await runBrowserFixture('tests/reader-replay.fixture.tsx');
+}, 60_000);
+
+it.skipIf(!chrome)('confirms destructive history actions and routes desktop and Companion JSONL transfers', async () => {
+  await runBrowserFixture('tests/history-controls.fixture.tsx');
+}, 60_000);
+
+it.skipIf(!chrome)('shows extension toast messages without blocking sidebar controls', async () => {
+  await runBrowserFixture('tests/host-toast.fixture.tsx');
+}, 60_000);
+
+it.skipIf(!chrome)('activates managed modules inside cross-origin srcdoc and blob sidebars', async () => {
+  await runBrowserFixture('tests/extension-frame.fixture.ts');
 }, 60_000);
 
 async function runBrowserFixture(entry: string) {
@@ -29,7 +73,11 @@ async function runBrowserFixture(entry: string) {
   if (!('output' in result)) throw new Error('Missing fixture bundle');
   const js = result.output[0].code;
   const html = [
-    '<!doctype html><meta charset="utf-8"><div id="root"></div>',
+    '<!doctype html><meta charset="utf-8">',
+    entry === 'tests/st-extension-runtime.fixture.tsx'
+      ? `<meta http-equiv="Content-Security-Policy" content="script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:">`
+      : '',
+    '<div id="root"></div>',
     '<script>window.onerror=m=>fetch("/result",{method:"POST",body:String(m)})</script>',
     '<script src="/app.js"></script>',
   ].join('');

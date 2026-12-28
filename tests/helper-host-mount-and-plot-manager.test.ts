@@ -1110,6 +1110,7 @@ describe('Helper host DOM mount & Plot Manager flows: real headless Chrome stric
         platform: 'browser',
         target: 'es2022',
         jsx: 'automatic',
+        loader: { '.woff2': 'dataurl' },
         plugins: [rawPlugin],
       });
       const jsOut = bundled.outputFiles.find((f) => f.path.endsWith('.js'));

@@ -1,10 +1,13 @@
 import React, { type ChangeEventHandler } from 'react';
-import type { AppToolCall, BootstrapData, StoryTurnItem } from '../app-model';
+import { callAppTool } from '../app-rpc';
+import type { AppClient, AppToolCall, BootstrapData, StoryTurnItem } from '../app-model';
 import { ReaderIcon, ReaderMenu } from '../ReaderMenu';
+import { DeleteSlotButton } from './DeleteHistoryButton';
 import type { ReaderControls } from './reader-controls';
 
 export interface ToolbarProps {
   data: Pick<BootstrapData, 'config' | 'chatSlots' | 'activeChatSlot' | 'storyTurns'>;
+  appRef: React.RefObject<AppClient | null>;
   hasCard: boolean;
   statusMsg: string;
   setStatusMsg: (message: string) => void;
@@ -13,14 +16,50 @@ export interface ToolbarProps {
   prepareReplay: (turn: StoryTurnItem | undefined) => void;
   handleSelectDirectorSubagent: (value: string) => void;
   switchingWriter: boolean;
+  extensionMenu?: boolean;
 }
 
 export function ReaderToolbar({
-  data, hasCard, statusMsg, setStatusMsg, callTool, handleImportChatHistory, prepareReplay,
-  handleSelectDirectorSubagent, switchingWriter, companionMode, controls, onRestore,
+  data, appRef, hasCard, statusMsg, setStatusMsg, callTool, handleImportChatHistory, prepareReplay,
+  handleSelectDirectorSubagent, switchingWriter, extensionMenu, companionMode, controls, onRestore,
 }: ToolbarProps & { companionMode: boolean; controls: ReaderControls; onRestore: () => void }) {
   const { canMessage, rollingBack } = controls;
-  const activeSlotLabel = data.chatSlots?.find(slot => slot.slotId === (data.activeChatSlot || 'default'))?.label || '存档';
+  const activeSlot = data.chatSlots?.find(slot => slot.slotId === (data.activeChatSlot || 'default'));
+  const activeSlotLabel = activeSlot?.label || '存档';
+  const [exporting, setExporting] = React.useState(false);
+  async function exportChat() {
+    const app = appRef.current;
+    if (!app || !activeSlot || exporting) return;
+    setExporting(true);
+    try {
+      const action = companionMode ? 'story_app_export_chat_history' : 'story_app_save_chat_history';
+      const result = await callAppTool(app, action, { storyKey: activeSlot.storyKey });
+      const file = result.structuredContent as { savedPath?: string; jsonl?: string; filename?: string } | undefined;
+      if (result.isError || !file) {
+        const error = result.content?.find(item => item.type === 'text');
+        throw new Error(error?.text || '未收到导出文件');
+      }
+      if (file.savedPath) {
+        setStatusMsg(`聊天记录已保存到 ${file.savedPath}`);
+      } else if (file.jsonl && file.filename) {
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(new Blob([file.jsonl], { type: 'application/x-ndjson' }));
+        link.download = file.filename;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        window.setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
+        setStatusMsg(`已请求下载 ${file.filename}`);
+      } else {
+        throw new Error('未收到导出文件');
+      }
+    } catch (error) {
+      setStatusMsg(`导出聊天记录失败，${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setExporting(false);
+    }
+  }
+
   const writerLabel = data.config.directorSubagentType === 'self'
     ? 'self'
     : !data.config.writerModel || data.config.writerModel === 'inherit' ? '跟随主窗' : data.config.writerModel;
@@ -45,9 +84,9 @@ export function ReaderToolbar({
                   value={data.activeChatSlot || 'default'}
                   disabled={controls.blockSlots}
                   onChange={(e) =>
-                    callTool('story_app_switch_chat_slot', { slotId: e.target.value }).then(() =>
-                      setStatusMsg('已切换至选定存档'),
-                    )
+                    callTool('story_app_switch_chat_slot', { slotId: e.target.value }).then(ok => {
+                      if (ok) setStatusMsg('已切换至选定存档');
+                    })
                   }
                   title="切换该角色卡的历史聊天存档（旧记录全部保留）"
                 >
@@ -63,8 +102,8 @@ export function ReaderToolbar({
               className="btn composer-tool-btn"
               disabled={controls.blockSlots}
               onClick={async () => {
-                await callTool('story_app_new_chat_slot', {});
-                setStatusMsg('已开启新存档（旧记录完好保留，随时可在下拉栏切回）');
+                const ok = await callTool('story_app_new_chat_slot', {});
+                if (ok) setStatusMsg('已开启新存档（旧记录完好保留，随时可在下拉栏切回）');
               }}
               title="保留旧聊天记录，新建一个干净存档并重置初始状态"
             >
@@ -77,12 +116,18 @@ export function ReaderToolbar({
               {companionMode ? '导入ST记录' : '导入 ST 记录'}
               <input
                 type="file"
-                accept=".jsonl,application/x-ndjson,text/plain"
+                accept={companionMode ? undefined : '.jsonl,.ndjson,.txt,application/x-ndjson,text/plain'}
                 disabled={controls.blockSlots}
                 style={{ display: 'none' }}
                 onChange={handleImportChatHistory}
               />
             </label>
+            <button className="btn composer-tool-btn" disabled={controls.blockSlots || exporting || !activeSlot}
+              title="导出当前存档的完整 SillyTavern 聊天记录（.jsonl）" onClick={exportChat}>
+              {exporting ? '导出中…' : '导出 ST 记录'}
+            </button>
+            {activeSlot && <DeleteSlotButton slot={activeSlot} disabled={controls.blockSlots}
+              callTool={callTool} setStatusMsg={setStatusMsg} />}
           </ReaderMenu>
         )}
         <button
@@ -94,6 +139,14 @@ export function ReaderToolbar({
           {companionMode ? '↻ ' : <ReaderIcon name="replay" />}
           {rollingBack ? '撤回中...' : '重Roll本楼'}
         </button>
+        {extensionMenu !== undefined && (
+          <button type="button" id="extensionsMenuButton" className="reader-menu-trigger composer-extensions"
+            title="扩展菜单" aria-label="扩展菜单" popoverTarget="reader-extensions" hidden={!extensionMenu}>
+            <ReaderIcon name="extensions" />
+            <span>扩展<span className="extension-menu-suffix">菜单</span></span>
+            <ReaderIcon name="down" />
+          </button>
+        )}
       </div>
 
       <div className="composer-toolbar-group">

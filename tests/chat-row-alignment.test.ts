@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { createMessageFields } from '../src/ui/compat/message-fields.js';
 import { buildChatRows, type ChatRowSourceTurn } from '../src/ui/chat-rows.js';
 
 const emptyMap = () => new Map<string, Record<string, unknown> | null>();
@@ -18,6 +19,38 @@ function baseInput(turns: ChatRowSourceTurn[], extra: Partial<Parameters<typeof 
 }
 
 describe('buildChatRows floor alignment', () => {
+  it('restores only the matching reply after a swipe and keeps a pending snapshot separate from later edits', () => {
+    const build = (id: string) => buildChatRows(baseInput([
+      { turnId: id, index: 1, userMessage: 'ask', narrative: 'answer' },
+    ]));
+    const store = createMessageFields();
+    const initial = build('a');
+    store.bind(initial);
+    initial.rows[0].custom = 'user';
+    initial.rows[1].extra = { label: 'first' };
+    initial.rows[1].mes = 'temporary';
+    const one = store.snapshot();
+    initial.rows[1].extra = { label: 'second' };
+    const two = store.snapshot();
+    const first = one();
+    expect(first.changes.map(c => c.value)).toEqual([{ custom: 'user' }, { extra: { label: 'first' } }]);
+    first.accept();
+    const second = two();
+    expect(second.changes).toEqual([{ key: JSON.stringify(['assistant', 'a']),
+      previous: { extra: { label: 'first' } }, value: { extra: { label: 'second' } } }]);
+    second.accept();
+    const other = build('b');
+    store.bind(other);
+    expect(other.rows[1].extra).toBeUndefined();
+    const restored = build('a');
+    store.bind(restored);
+    expect(restored.rows[0].custom).toBe('user');
+    expect(restored.rows[1]).toMatchObject({ mes: 'answer', extra: { label: 'second' } });
+    delete restored.rows[1].extra;
+    expect(store.snapshot()().changes).toEqual([{ key: JSON.stringify(['assistant', 'a']),
+      previous: { extra: { label: 'second' } }, value: null }]);
+  });
+
   it('keeps rows and targets index-for-index when every turn has a user message', () => {
     const { rows, targets, lastTurnIndex } = buildChatRows(baseInput([
       { turnId: 't1', index: 1, userMessage: 'ask one', narrative: 'reply one' },

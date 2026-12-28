@@ -1,6 +1,7 @@
 import type { ComponentProps } from 'react';
 import type { AppToolCall, BootstrapData, CardSummary } from '../app-model';
 import type { FloorRenderer } from '../FloorRenderer';
+import type { MessageBlock } from '../compat/useMessageBlocks';
 import type { ReaderEdits } from './useReaderEdits';
 
 // 开场白、玩家文本和正文共用脚本桥。只有开场白能切换问候语，玩家文本不运行正文美化脚本，
@@ -14,7 +15,9 @@ export type SharedFloorProps = Pick<RendererProps,
 >;
 
 export interface FloorView {
-  data: Pick<BootstrapData, 'config' | 'storyTurns' | 'statData'>;
+  blocks?: ReadonlyMap<number, MessageBlock>;
+  extensionRows?: ReadonlyMap<string, number>;
+  data: Pick<BootstrapData, 'config' | 'storyTurns' | 'statData' | 'activeChatSlot' | 'pendingSwipe' | 'storyRevision'>;
   activeCard: CardSummary | null;
   edits: ReaderEdits;
   renderer: SharedFloorProps;

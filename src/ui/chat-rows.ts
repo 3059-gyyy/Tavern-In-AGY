@@ -76,7 +76,7 @@ export function buildChatRows(input: ChatRowBuildInput): ChatRowView {
     }
     if (turn.userOnly) return;
     rows.push({
-      ...row(character, turn.narrative, false), tavernTurnIndex: turn.index, swipe_id: 0,
+      ...row(character, turn.narrative, false), tavernTurnIndex: turn.index, swipe_id: 0, swipes: [turn.narrative],
       get variables() {
         const stat = i === turns.length - 1 ? statData : savedSnapshots.has(turn.turnId)
           ? savedSnapshots.get(turn.turnId) : recentSnapshots.get(turn.turnId);

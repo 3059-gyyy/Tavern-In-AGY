@@ -30,6 +30,7 @@ import {
   createAutoCardUpdaterBridge,
   createResilientPublicReadFetch,
   createStApiFetch,
+  isUserImageRequest,
   PUBLIC_READONLY_RETRY_HOSTS,
   resolveEffectiveHostBaseUrl,
   rewriteManagedExtensionModuleJs,
@@ -422,6 +423,14 @@ describe('SillyTavern full compatibility upgrades', () => {
     expect(extUpd.status).toBe(200);
     expect((await extUpd.json()).unsupported).toBe(true);
 
+    for (const action of ['list', 'insert', 'delete', 'query', 'query-multi', 'purge', 'purge-all']) {
+      const response = await wrapped('/api/vector/' + action, { method: 'POST', body: '{}' });
+      expect(response.status).toBe(501);
+    }
+    expect(await (await wrapped('https://other.example/api/vector/list', { method: 'POST' })).text()).toBe('not-handled');
+    expect(await (await wrapped('/api/vector/list')).text()).toBe('not-handled');
+    expect(await (await wrapped('/api/vector/custom', { method: 'POST' })).text()).toBe('not-handled');
+
     const bridge = createAutoCardUpdaterBridge({
       getApp: () => null,
       getCachedTables: () => [{ uid: 'sheet_1', name: '角色表', content: [['row_id', '姓名'], ['1', '阿米娅']] }],
@@ -429,6 +438,21 @@ describe('SillyTavern full compatibility upgrades', () => {
     expect(bridge.isReady()).toBe(true);
     expect(bridge.getTableByName('角色表')).toMatchObject({ uid: 'sheet_1', name: '角色表' });
     expect(bridge.getAllTables()).toHaveLength(1);
+  });
+
+  it('clears previously exported tables when the current chat explicitly has no sheets', () => {
+    const sheets = [{ uid: 'sheet_1', name: '日程', content: [['日期'], ['周六']] }];
+    let current: typeof sheets | null = sheets;
+    const bridge = createAutoCardUpdaterBridge({ getApp: () => null, getCachedTables: () => current });
+    expect(bridge.getTableByName('日程')?.content).toEqual(sheets[0].content);
+    current = null;
+    expect(bridge.getAllTables()).toHaveLength(1);
+    current = [];
+    expect(bridge.getAllTables()).toEqual([]);
+    current = null;
+    expect(bridge.exportTableAsJson()).toEqual({});
+    current = sheets;
+    expect(bridge.getTableByName('日程')?.content).toEqual(sheets[0].content);
   });
 
   it('auto-chunks oversized MCP responses with UTF-8 fidelity and releases memory once read', async () => {
@@ -744,18 +768,50 @@ describe('SillyTavern full compatibility upgrades', () => {
     const spresetInlineModule = [
       'import { promptManager, MessageCollection, Message, sendOpenAIRequest } from "./scripts/openai.js";',
       'import { streamingProcessor, displayVersion } from "./script.js";',
+      'export const request = sendOpenAIRequest;',
       'export const check = { displayVersion, hasPrepare: typeof promptManager?.preparePrompt === "function", streamingProcessor };',
     ].join('\n');
     const patchedInline = rewriteStInternalModuleScript(spresetInlineModule);
     expect(patchedInline).not.toBeNull();
     const inlineMod = (await import(
       `data:text/javascript;base64,${Buffer.from(patchedInline!, 'utf8').toString('base64')}`
-    )) as { check: { displayVersion: string; hasPrepare: boolean; streamingProcessor: unknown } };
+    )) as { request: () => Promise<unknown>; check: { displayVersion: string; hasPrepare: boolean; streamingProcessor: unknown } };
+    await expect(inlineMod.request()).rejects.toThrow('sendOpenAIRequest');
     expect(inlineMod.check).toEqual({
       displayVersion: '1.13.5',
       hasPrepare: true,
       streamingProcessor: null,
     });
+  });
+
+  it('serves only the active character thumbnail and drops a late result after switching cards', async () => {
+    const base = 'https://tavern.local/';
+    const src = '/characters/' + encodeURIComponent('甲 乙.png') + '?v=1';
+    let card = { id: 'a', name: '甲 乙', avatar: '' };
+    const load = vi.fn(async () => ({
+      structuredContent: { avatars: [{ id: 'a', dataUrl: 'data:image/webp;base64,YQ==' }] },
+    }));
+    const stFetch = createStApiFetch(async () => new Response('external'), {
+      getApp: () => ({ callServerTool: load }),
+      getActiveCard: () => card,
+      readWorldInfo: async () => null,
+      saveWorldInfo: async () => {},
+      getChatSlots: () => [],
+      getChatBuffer: () => [],
+    }, base);
+    expect(isUserImageRequest(src, base)).toBe(true);
+    expect(isUserImageRequest('https://example.org' + src, base)).toBe(false);
+    expect(await (await stFetch('https://example.org' + src)).text()).toBe('external');
+    expect((await stFetch('/characters/other.png')).status).toBe(404);
+    expect(load).not.toHaveBeenCalled();
+    const image = await stFetch(src);
+    expect(image.headers.get('Content-Type')).toBe('image/webp');
+    expect(await image.text()).toBe('a');
+    card.avatar = 'portrait.png';
+    expect((await stFetch(src)).status).toBe(404);
+    const pending = stFetch('/characters/portrait.png');
+    card = { ...card, id: 'b' };
+    expect((await pending).status).toBe(404);
   });
 
   it('proxies /api/files list and /user/media/{files,images}/* reads while blocking path traversal and illegal filenames', async () => {
@@ -864,6 +920,30 @@ describe('SillyTavern full compatibility upgrades', () => {
       // Missing file returns 404
       const missingRes = await stFetch('https://tavern.local/user/media/files/nonexistent.json', { method: 'GET' });
       expect(missingRes.status).toBe(404);
+
+      // 角色目录允许相同文件名，返回值可在刷新后直接用于图库请求和按路径删除。
+      const imagePost = (endpoint: string, body: Record<string, unknown>) =>
+        stFetch('/api/images/' + endpoint, { method: 'POST', body: JSON.stringify(body) });
+      const gallery = async (folder: string, content: string) => {
+        const result = await imagePost('upload', {
+          ch_name: folder, filename: 'a b', format: 'png', image: Buffer.from(content).toString('base64'),
+        });
+        expect(result.status).toBe(200);
+        return (await result.json()).path as string;
+      };
+      const first = await gallery('甲 乙', 'one');
+      const second = await gallery('乙', 'two');
+      expect(first).toBe('user/images/' + encodeURIComponent('甲 乙') + '/a%20b.png');
+      expect(await (await imagePost('folders', {})).json()).toEqual(expect.arrayContaining(['甲 乙', '乙']));
+      expect(await (await imagePost('list', { folder: '甲 乙' })).json()).toEqual(['a b.png']);
+      expect(await (await stFetch('/' + first)).text()).toBe('one');
+      expect(await (await imagePost('delete', { path: first })).json()).toMatchObject({ deleted: true });
+      expect(await (await imagePost('list', { folder: '甲 乙' })).json()).toEqual([]);
+      expect(await (await stFetch(second)).text()).toBe('two');
+      expect((await imagePost('list', { folder: '../files' })).status).toBe(400);
+      expect((await stFetch('/user/images/album%2fsub/file.png')).status).toBe(400);
+      expect((await stFetch('/user/images/album/sub/file.png')).status).toBe(400);
+      expect((await imagePost('delete', { path: 'user/images/%2e%2e/any.png' })).status).toBe(400);
 
       // Path traversal & illegal filenames are strictly blocked at proxy AND backend layers
       for (const evilUrl of [

@@ -33,7 +33,7 @@ import type {
 } from '../core/types.js';
 import type { HeavySubsystems } from './mcp/context.js';
 
-export const RUNTIME_VERSION = '0.15.0';
+export const RUNTIME_VERSION = '0.16.0';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1180,6 +1180,8 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
     chatSlots,
     activeChatSlot,
     storyRevision: observedStory?.key === storyKey ? observedStory.revision : undefined,
+    messageFields: opts?.slimForPanelOpen ? undefined : session.scopedVariables?.messageFieldsByStoryKey?.[storyKey],
+    chatMetadata: opts?.slimForPanelOpen ? undefined : session.scopedVariables?.metadataByStoryKey?.[storyKey],
     chatVariables: opts?.slimForPanelOpen
       ? undefined
       : (session.scopedVariables?.chatByStoryKey?.[storyKey] ?? {}),
@@ -1416,6 +1418,8 @@ server.registerTool(
       structuredContent: {
         delta: true,
         committedTurn: committed.slimCommittedTurn,
+        storyScope: committed.storyScope,
+        storyRevision: committed.storyRevision,
         sessionState: committed.sessionState,
         statData: committed.statData,
         latestOptions: committed.latestOptions,

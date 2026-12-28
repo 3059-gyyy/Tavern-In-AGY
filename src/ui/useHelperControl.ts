@@ -195,8 +195,10 @@ export function useHelperControl({
         return { ok: true, data: sc };
       }
       if (op === 'saveChat') {
+        // 隔离 iframe 的聊天副本没有随此请求传回。刷新仍可读到显式消息操作的结果，
+        // 不能将刷新当成修改本地副本的写盘确认。
         scheduleBootstrapSync();
-        return { ok: true, data: { ok: true } };
+        return { ok: true, data: { saved: false } };
       }
       if (op === 'presetGet') {
         const reqName = String(payload.name ?? 'in_use');

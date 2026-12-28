@@ -1,65 +1,61 @@
+import iconCss from '@fortawesome/fontawesome-free/css/fontawesome.min.css?raw';
+import iconFont from '@fortawesome/fontawesome-free/webfonts/fa-solid-900.woff2?inline';
+import iconLicense from '@fortawesome/fontawesome-free/LICENSE.txt?raw';
+import localforage from 'localforage';
 import { useLayoutEffect } from 'react';
 import { rewriteStInternalModuleScript } from './st-api-proxy';
+import type { ExtensionResources } from './compat/extension-resources';
 
-// 禁用宿主挂载或关闭侧栏时恢复原生 DOM 方法。每次开启只接管此处支持的内联模块。
-export function useHostModulePatch(hostDomModulePatchEnabled: boolean) {
+export function useHostModulePatch(hostDomModulePatchEnabled: boolean, resources?: ExtensionResources) {
   useLayoutEffect(() => {
     if (!hostDomModulePatchEnabled) return;
 
-    // Opt-in only: intercept inline `<script type="module">` dynamically appended by ST community
-    // scripts (e.g. SPreset `regex_bind/inject.js` `importFromModule`) when host DOM mount is enabled.
+    const releaseResources = resources?.install();
+    const host = window as Window & { localforage?: typeof localforage };
+    const attachStorage = resources && !('localforage' in host);
+    if (attachStorage) host.localforage = localforage;
+    // ST 扩展常用空的 i 标签作为唯一按钮内容。只在托管扩展启用时挂载图标字体。
+    const icons = resources && document.createElement('style');
+    if (icons) {
+      icons.textContent = '/*' + iconLicense + '*/\n' + iconCss +
+        '@font-face{font-family:"Font Awesome 6 Free";font-weight:900;src:url("' + iconFont + '") format("woff2")}' +
+        '.fa-solid,.fas{font-weight:900}';
+      document.head.appendChild(icons);
+    }
+    // 有的模块先挂空标签，再填写源码。只保护该标签，保留脚本自己定义的属性。
+    let active = true;
+    const fields = ['textContent', 'text', 'innerHTML'] as const;
+    const guarded = new Set<WeakRef<HTMLScriptElement>>();
+    const installed = new WeakSet<object>();
     const guardDeferredScriptText = (el: HTMLScriptElement) => {
-      const marker = el as HTMLScriptElement & { __tavernModuleTextGuarded__?: boolean };
-      if (marker.__tavernModuleTextGuarded__) return;
-      Object.defineProperty(marker, '__tavernModuleTextGuarded__', { value: true, configurable: true });
-      const nodeTextDesc = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent');
-      const scriptTextDesc = Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype, 'text');
-      const elemHtmlDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML');
-      const maybeRewrite = (val: unknown): string => {
-        const str = val == null ? '' : String(val);
-        if (
-          el.dataset?.tavernManagedExtModule === '1' ||
-          el.getAttribute?.('data-tavern-managed-ext-module') === '1'
-        ) {
-          return str;
-        }
-        const typeAttr = (el.type || el.getAttribute?.('type') || '').trim().toLowerCase();
-        if (typeAttr !== 'module' || el.src || el.getAttribute?.('src')) return str;
-        return rewriteStInternalModuleScript(str) ?? str;
-      };
-      if (nodeTextDesc?.set && nodeTextDesc.get) {
-        Object.defineProperty(el, 'textContent', {
-          configurable: true,
-          get() { return nodeTextDesc.get!.call(this); },
-          set(v: unknown) { nodeTextDesc.set!.call(this, maybeRewrite(v)); },
-        });
-      }
-      if (scriptTextDesc?.set && scriptTextDesc.get) {
-        Object.defineProperty(el, 'text', {
-          configurable: true,
-          get() { return scriptTextDesc.get!.call(this); },
-          set(v: unknown) { scriptTextDesc.set!.call(this, maybeRewrite(v)); },
-        });
-      }
-      if (elemHtmlDesc?.set && elemHtmlDesc.get) {
-        Object.defineProperty(el, 'innerHTML', {
-          configurable: true,
-          get() { return elemHtmlDesc.get!.call(this); },
-          set(v: unknown) { elemHtmlDesc.set!.call(this, maybeRewrite(v)); },
-        });
+      if (!Object.isExtensible(el) || fields.every(key => Object.hasOwn(el, key))) return;
+      guarded.add(new WeakRef(el));
+      for (const key of fields) {
+        if (Object.hasOwn(el, key)) continue;
+        const proto = key === 'text' ? HTMLScriptElement.prototype : key === 'innerHTML' ? Element.prototype : Node.prototype;
+        const desc = Object.getOwnPropertyDescriptor(proto, key);
+        if (!desc?.get || !desc.set) continue;
+        const set = (value: unknown) => {
+          if (active && typeof value === 'string' && !el.hasAttribute('src') &&
+              el.type.trim().toLowerCase() === 'module' && el.dataset.tavernManagedExtModule !== '1') {
+            value = rewriteStInternalModuleScript(value) ?? value;
+          }
+          desc.set!.call(el, value);
+        };
+        installed.add(set);
+        Object.defineProperty(el, key, { configurable: true, get: desc.get, set });
       }
     };
-    const patchInlineStModuleScriptsInNode = (node: Node | null | undefined): void => {
-      if (!node) return;
+    const prepare = (parent: Node, node: Node): void => {
+      // 离线文档和暂存容器尚不会执行脚本。提前剥掉 src 会导致真正挂载时漏发 load。
+      if (!active || (parent !== document && parent.ownerDocument !== document)) return;
+      // 例外是 ShadowRoot，挂载宿主元素时 querySelectorAll 不会再走进它。
+      if (!parent.isConnected && !(parent.getRootNode() instanceof ShadowRoot)) return;
+      resources?.prepare(node);
       const patchOne = (el: HTMLScriptElement) => {
-        if (
-          el.dataset?.tavernManagedExtModule === '1' ||
-          el.getAttribute?.('data-tavern-managed-ext-module') === '1'
-        ) {
-          return;
-        }
-        if (el.src || el.getAttribute?.('src')) return;
-        const typeAttr = (el.type || el.getAttribute?.('type') || '').trim().toLowerCase();
+        if (!(el instanceof HTMLScriptElement) || el.dataset.tavernManagedExtModule === '1' || el.hasAttribute('src')) return;
+        const typeAttr = el.type.trim().toLowerCase();
+        if (typeAttr && typeAttr !== 'module') return;
         const raw = el.textContent || el.text || '';
         if (!raw) {
           guardDeferredScriptText(el);
@@ -84,35 +80,61 @@ export function useHostModulePatch(hostDomModulePatchEnabled: boolean) {
     const origInsertBefore = Node.prototype.insertBefore;
     const origElementAppend = Element.prototype.append;
     const origElementPrepend = Element.prototype.prepend;
-    Node.prototype.appendChild = function patchedAppendChild<T extends Node>(newChild: T): T {
-      patchInlineStModuleScriptsInNode(newChild);
+    const appendChild = Node.prototype.appendChild = function patchedAppendChild<T extends Node>(newChild: T): T {
+      prepare(this, newChild);
       return origAppendChild.call(this, newChild) as T;
     };
-    Node.prototype.insertBefore = function patchedInsertBefore<T extends Node>(
+    const insertBefore = Node.prototype.insertBefore = function patchedInsertBefore<T extends Node>(
       newNode: T,
       referenceNode: Node | null,
     ): T {
-      patchInlineStModuleScriptsInNode(newNode);
+      prepare(this, newNode);
       return origInsertBefore.call(this, newNode, referenceNode) as T;
     };
-    Element.prototype.append = function patchedElementAppend(...nodes: (Node | string)[]): void {
+    const append = Element.prototype.append = function patchedElementAppend(...nodes: (Node | string)[]): void {
       for (const n of nodes) {
-        if (typeof n === 'object' && n !== null) patchInlineStModuleScriptsInNode(n);
+        if (n instanceof Node) prepare(this, n);
       }
       return origElementAppend.apply(this, nodes);
     };
-    Element.prototype.prepend = function patchedElementPrepend(...nodes: (Node | string)[]): void {
+    const prepend = Element.prototype.prepend = function patchedElementPrepend(...nodes: (Node | string)[]): void {
       for (const n of nodes) {
-        if (typeof n === 'object' && n !== null) patchInlineStModuleScriptsInNode(n);
+        if (n instanceof Node) prepare(this, n);
       }
       return origElementPrepend.apply(this, nodes);
     };
 
-    return () => {
-      Node.prototype.appendChild = origAppendChild;
-      Node.prototype.insertBefore = origInsertBefore;
-      Element.prototype.append = origElementAppend;
-      Element.prototype.prepend = origElementPrepend;
+    // ShadowRoot.append 插入的经典脚本也需要同步准备。模板中的图片和样式由 observer 处理。
+    const original = ShadowRoot.prototype.append;
+    const own = Object.getOwnPropertyDescriptor(ShadowRoot.prototype, 'append');
+    const appendShadow = function (this: ShadowRoot, ...nodes: (Node | string)[]) {
+      for (const node of nodes) if (node instanceof Node) prepare(this, node);
+      original.apply(this, nodes);
     };
-  }, [hostDomModulePatchEnabled]);
+    if (resources) ShadowRoot.prototype.append = appendShadow;
+
+    return () => {
+      active = false;
+      if (ShadowRoot.prototype.append === appendShadow) {
+        if (own) Object.defineProperty(ShadowRoot.prototype, 'append', own);
+        else Reflect.deleteProperty(ShadowRoot.prototype, 'append');
+      }
+      for (const ref of guarded) {
+        const el = ref.deref();
+        if (!el) continue;
+        for (const key of fields) {
+          const setter = Object.getOwnPropertyDescriptor(el, key)?.set;
+          if (setter && installed.has(setter)) Reflect.deleteProperty(el, key);
+        }
+      }
+      guarded.clear();
+      if (attachStorage && host.localforage === localforage) delete host.localforage;
+      icons?.remove();
+      releaseResources?.();
+      if (Node.prototype.appendChild === appendChild) Node.prototype.appendChild = origAppendChild;
+      if (Node.prototype.insertBefore === insertBefore) Node.prototype.insertBefore = origInsertBefore;
+      if (Element.prototype.append === append) Element.prototype.append = origElementAppend;
+      if (Element.prototype.prepend === prepend) Element.prototype.prepend = origElementPrepend;
+    };
+  }, [hostDomModulePatchEnabled, resources]);
 }

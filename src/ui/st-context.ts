@@ -1,3 +1,5 @@
+import { captureExtensionCallback, hasExtensionCapture, trackExtensionEffect } from './compat/extension-effects';
+
 export const IFRAME_EVENT_TYPES = {
   MESSAGE_IFRAME_RENDER_STARTED: 'message_iframe_render_started',
   MESSAGE_IFRAME_RENDER_ENDED: 'message_iframe_render_ended',
@@ -11,6 +13,7 @@ export const IFRAME_EVENT_TYPES = {
 } as const;
 
 export const ST_EVENT_TYPES = {
+  APP_INITIALIZED: 'app_initialized',
   APP_READY: 'app_ready',
   EXTRAS_CONNECTED: 'extras_connected',
   MESSAGE_SWIPED: 'message_swiped',
@@ -98,60 +101,91 @@ export const ST_EVENT_TYPES = {
 type Listener = (...args: unknown[]) => unknown;
 
 export function createContextEventSource() {
-  const events: Record<string, Listener[]> = {};
-  for (const ev of Object.values(ST_EVENT_TYPES)) {
-    events[ev] = [];
-  }
-  const onceMap = new Map<string, Set<Listener>>();
+  const events: Record<string, Listener[]> = Object.create(null);
+  for (const ev of Object.values(ST_EVENT_TYPES)) events[ev] = [];
+  type Entry = { listener: Listener; invoke: (args: unknown[], signal?: AbortSignal) => unknown; once: boolean; release: () => void };
+  const subscriptions = new Map<string, Map<Listener, Entry>>();
+  // 仅启动事件有记忆。加载中追加的监听放到本轮末尾，加载完再订阅则只回放给新监听。
+  const startup = new Map<string, { args: unknown[]; pending?: Entry[] }>();
 
-  function clearOnce(event: string, listener: Listener) {
-    const set = onceMap.get(event);
-    if (!set) return;
-    set.delete(listener);
-    if (set.size === 0) onceMap.delete(event);
-  }
-
-  function add(event: string, listener: Listener, once: boolean, position: 'append' | 'first' | 'last' = 'append') {
-    if (typeof listener !== 'function') return { stop: () => {} };
-    if (once) {
-      let set = onceMap.get(event);
-      if (!set) {
-        set = new Set<Listener>();
-        onceMap.set(event, set);
-      }
-      set.add(listener);
-    } else {
-      clearOnce(event, listener);
-    }
-    const list = Array.isArray(events[event]) ? events[event] : (events[event] = []);
-    const idx = list.indexOf(listener);
-    if (position === 'first') {
-      if (idx >= 0) list.splice(idx, 1);
-      list.unshift(listener);
-    } else if (position === 'last') {
-      if (idx >= 0) list.splice(idx, 1);
-      list.push(listener);
-    } else if (idx < 0) {
-      list.push(listener);
-    }
-    return { stop: () => off(event, listener) };
-  }
   function off(event: string, listener: Listener) {
-    clearOnce(event, listener);
+    const byListener = subscriptions.get(event);
+    byListener?.get(listener)?.release();
+    byListener?.delete(listener);
+    if (!byListener?.size) subscriptions.delete(event);
     const list = events[event];
-    if (!Array.isArray(list)) return;
-    const idx = list.indexOf(listener);
+    const idx = list?.indexOf(listener) ?? -1;
     if (idx >= 0) list.splice(idx, 1);
   }
-  async function emit(event: string, ...args: unknown[]) {
-    const list = Array.isArray(events[event]) ? [...events[event]] : [];
-    await Promise.all(list.map(async (listener) => {
-      if (typeof listener !== 'function') return;
-      if (onceMap.get(event)?.has(listener)) off(event, listener);
-      return listener(...args);
-    }));
+
+  async function invoke(event: string, entry: Entry, args: unknown[], signal?: AbortSignal) {
+    // 先检查再移除，两个并发 emit 或回调中的重入不能重复触发 once。
+    if (subscriptions.get(event)?.get(entry.listener) !== entry) return;
+    if (entry.once) off(event, entry.listener);
+    try { await entry.invoke(args, signal); }
+    catch (error) { console.error('[ST] 事件监听失败', event, error); }
   }
-  return {
+
+  function add(event: string, listener: Listener, once: boolean, position: 'append' | 'first' | 'last') {
+    if (typeof event !== 'string' || typeof listener !== 'function') return { stop: () => {} };
+    const list = events[event] ??= [];
+    const byListener = subscriptions.get(event) ?? new Map<Listener, Entry>();
+    subscriptions.set(event, byListener);
+    const existing = byListener.get(listener);
+    if (existing && position !== 'append') {
+      const index = list.indexOf(listener);
+      if (index >= 0) list.splice(index, 1);
+    }
+    if (position === 'first') list.unshift(listener);
+    else if (!existing || position === 'last') list.push(listener);
+    if (existing) {
+      existing.once = once;
+      return { stop: () => off(event, listener) };
+    }
+    const ready = event === ST_EVENT_TYPES.APP_INITIALIZED || event === ST_EVENT_TYPES.APP_READY;
+    // 助手 iframe 可能恰好在扩展 await 时挂载。它在自己的 JS 环境创建回调，由 iframe 自己清理。
+    const managed = listener instanceof Function && hasExtensionCapture();
+    const callListener = (args: unknown[], signal?: AbortSignal): unknown => {
+      const result = listener.apply(source, args);
+      if (!signal || typeof (result as PromiseLike<unknown> | null)?.then !== 'function') return result;
+      // 取消必须在 captureExtensionCallback 内结束等待。否则卡住的监听会一直持有
+      // 扩展归属，之后注册的命令、提示词和控件也可能被它的卸载流程误删。
+      let abort!: () => void;
+      const stopped = new Promise<void>(resolve => {
+        abort = resolve;
+        if (signal.aborted) resolve();
+        else signal.addEventListener('abort', abort, { once: true });
+      });
+      return Promise.race([result, stopped]).finally(() => signal.removeEventListener('abort', abort));
+    };
+    const entry: Entry = {
+      listener, invoke: managed ? captureExtensionCallback(callListener, ready) : callListener, once, release: () => {},
+    };
+    byListener.set(listener, entry);
+    const stop = () => {
+      if (subscriptions.get(event)?.get(listener) === entry) off(event, listener);
+    };
+    if (managed) entry.release = trackExtensionEffect(stop);
+    const replay = startup.get(event);
+    if (replay?.pending) replay.pending.push(entry);
+    else if (replay) void invoke(event, entry, replay.args);
+    return { stop };
+  }
+
+  async function dispatch(signal: AbortSignal | undefined, event: string, ...args: unknown[]) {
+    const ready = event === ST_EVENT_TYPES.APP_INITIALIZED || event === ST_EVENT_TYPES.APP_READY;
+    if (ready && startup.has(event)) return;
+    const byListener = subscriptions.get(event);
+    const pending = (events[event] ?? []).map(fn => byListener?.get(fn)).filter((entry): entry is Entry => !!entry);
+    if (ready) startup.set(event, { args, pending });
+    for (const entry of pending) {
+      signal?.throwIfAborted();
+      await invoke(event, entry, args, signal);
+    }
+    if (ready) startup.set(event, { args });
+  }
+  const emit = (event: string, ...args: unknown[]) => dispatch(undefined, event, ...args);
+  const source = {
     events,
     on: (event: string, listener: Listener) => add(event, listener, false, 'append'),
     once: (event: string, listener: Listener) => add(event, listener, true, 'append'),
@@ -160,8 +194,10 @@ export function createContextEventSource() {
     off,
     removeListener: off,
     emit,
+    emitGeneration: dispatch,
     emitAndWait: emit,
   };
+  return source;
 }
 
 export interface FunctionToolDefinition {
@@ -199,6 +235,7 @@ export function createFunctionToolRegistry(
 ) {
   const tools: RegisteredFunctionTool[] = [];
   const ToolManager = { tools };
+  const managedTools = new WeakSet<RegisteredFunctionTool>();
 
   function registerFunctionTool(definition: FunctionToolDefinition): RegisteredFunctionTool {
     if (!definition || typeof definition.name !== 'string' || !definition.name.trim()) {
@@ -226,6 +263,13 @@ export function createFunctionToolRegistry(
       }),
     };
     tools.push(entry);
+    if (definition instanceof Object && hasExtensionCapture()) {
+      managedTools.add(entry);
+      trackExtensionEffect(() => {
+        const index = tools.indexOf(entry);
+        if (index >= 0) tools.splice(index, 1);
+      });
+    }
     return entry;
   }
 
@@ -261,5 +305,10 @@ export function createFunctionToolRegistry(
     unregisterFunctionTool,
     canPerformToolCalls,
     clear,
+    clearHelperTools() {
+      for (let i = tools.length - 1; i >= 0; i--) {
+        if (!managedTools.has(tools[i])) tools.splice(i, 1);
+      }
+    },
   };
 }

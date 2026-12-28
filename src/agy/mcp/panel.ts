@@ -68,4 +68,22 @@ export function registerPanelActions(deps: Dependencies) {
       return { content: [{ type: 'text', text: active ? 'Fullscreen' : 'Restored' }], structuredContent: { active } };
     },
   );
+
+  registerAppAction(
+    'story_app_copy_clipboard',
+    {
+      title: 'Copy text to host system clipboard',
+      description: 'Fallback clipboard write for sandboxed side-pane iframes where browser clipboard APIs are blocked.',
+      inputSchema: { text: z.string().max(65536) },
+      _meta: APP_ONLY_META,
+    },
+    async ({ text }) => {
+      const { writeSystemClipboard } = await import('../clipboard.js');
+      const ok = await writeSystemClipboard(text);
+      return {
+        content: [{ type: 'text', text: ok ? 'copied' : 'failed' }],
+        structuredContent: { ok },
+      };
+    },
+  );
 }

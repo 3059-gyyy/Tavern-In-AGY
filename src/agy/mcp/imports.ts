@@ -209,7 +209,7 @@ export function registerImportActions(deps: Dependencies, consumeUploadPayload: 
 
       storyLog.replaceTurns(storyKey, parsed.turns.map(turn => ({
         ...turn, userName: turn.userName || parsed.userName || config.userName || 'User',
-      })));
+      })), parsed.replyChoices);
       // Reset old TableDB snapshots on this replaced slot so unrelated snapshots never contaminate imported history
       storage.deleteStoryTableDatabase(storyKey);
 

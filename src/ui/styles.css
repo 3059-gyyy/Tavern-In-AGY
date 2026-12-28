@@ -29,6 +29,32 @@
   box-sizing: border-box;
 }
 
+.st-host-toast {
+  position: fixed;
+  z-index: 2147483647;
+  pointer-events: none;
+  left: 50%;
+  bottom: calc(62px + env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: min(30rem, calc(100vw - 28px));
+  padding: 6px 12px;
+  border: 1px solid var(--ink-border-strong);
+  border-radius: 8px;
+  color: var(--ink-text-bright);
+  background: var(--ink-surface);
+  box-shadow: 0 4px 16px #0005;
+  overflow-wrap: anywhere;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+}
+
+.st-host-toast[role="alert"] {
+  border-color: var(--ink-danger);
+}
+
 body {
   margin: 0;
   padding: 0;
@@ -92,6 +118,18 @@ body {
   flex-direction: column;
   gap: 10px;
   padding: 4px 2px 8px 0;
+}
+
+@media (forced-colors: none) {
+  .app-shell:not(.is-companion-web) > .chat-stream {
+    scrollbar-color: var(--ink-text-muted) transparent;
+    scrollbar-width: thin;
+  }
+
+  /* Keep the reader's inherited scrollbar color out of embedded card content. */
+  :where(.app-shell:not(.is-companion-web) > .chat-stream > *) {
+    scrollbar-color: auto;
+  }
 }
 
 .chat-stream > .story-paper,
@@ -495,6 +533,18 @@ body {
   gap: 8px;
 }
 
+.runtime-setting-row {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.runtime-setting-row > .runtime-setting-select {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+}
+
 .btn {
   padding: 4px 9px;
   border-radius: 2px;
@@ -683,6 +733,69 @@ body {
   font: 13px/1.45 var(--font-serif);
 }
 
+.reader-menu-trigger[hidden] { display: none; }
+
+.reader-menu-extensions {
+  width: min(192px, calc(100vw - 20px));
+  max-height: min(340px, 65vh);
+  padding: 5px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
+.reader-menu-extensions #extensionsMenu {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+#extensionsMenu :is(.list-group-item, a, button, [role="menuitem"]) {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 36px;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ink-text);
+  font: inherit;
+  text-align: start;
+  text-decoration: none;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+#extensionsMenu :is(.list-group-item, a, button, [role="menuitem"]) :is(i, .extensionsMenuExtensionButton, svg) {
+  width: 16px;
+  flex: none;
+  text-align: center;
+  color: var(--ink-accent);
+}
+
+#extensionsMenu :is(.list-group-item, a, button, [role="menuitem"]):is(:hover, :focus-visible),
+#extensionsMenu .extension_container:focus-visible {
+  background: var(--ink-surface-2);
+  color: var(--ink-text-bright);
+}
+
+#extensionsMenu :focus-visible {
+  outline: 1px solid var(--ink-accent);
+  outline-offset: -1px;
+  border-radius: 4px;
+}
+
+.reader-menu-extensions:popover-open ~ .desktop-composer .composer-extensions {
+  color: var(--ink-text-bright);
+  background: var(--ink-surface-2);
+}
+
+.reader-menu-extensions:popover-open ~ .desktop-composer .composer-extensions > svg:last-child {
+  transform: rotate(180deg);
+}
+
 .reader-menu-floor {
   width: 132px;
   padding: 4px;
@@ -700,6 +813,11 @@ body {
   .reader-menu-save {
     position-area: top span-right;
     justify-self: start;
+  }
+
+  .reader-menu-extensions {
+    position-area: top span-left;
+    justify-self: end;
   }
 
   .reader-menu-floor {
@@ -773,7 +891,7 @@ body {
   color: var(--ink-quote-text);
 }
 
-.reader-menu [aria-pressed]::after {
+.reader-menu-writer [aria-pressed]::after {
   content: '';
   width: 23px;
   height: 13px;
@@ -781,7 +899,7 @@ body {
   background: radial-gradient(circle at 7px, var(--ink-bg) 4px, transparent 5px), var(--ink-toggle-track, var(--ink-quote-bar));
 }
 
-.reader-menu [aria-pressed="true"]::after {
+.reader-menu-writer [aria-pressed="true"]::after {
   background: radial-gradient(circle at 16px, var(--ink-bg) 4px, transparent 5px), var(--ink-accent);
 }
 
@@ -809,9 +927,11 @@ body {
 .desktop-composer .composer-input {
   field-sizing: content;
   min-width: 0;
-  min-height: 35px;
+  min-height: max(35px, 1lh + 12px);
+  max-height: min(6lh + 12px, 30vh);
   padding: 6px 0;
-  line-height: 22px;
+  font-size: var(--prose-font-size);
+  line-height: 1.55;
   background: transparent;
   border: 0;
 }
@@ -851,12 +971,45 @@ body {
   grid-row: 1;
 }
 
+.desktop-composer .composer-toolbar:has(.composer-extensions:not([hidden])) {
+  grid-template-columns: minmax(0, max-content) max-content max-content max-content;
+}
+
+.desktop-composer .composer-extensions {
+  grid-column: 4;
+  grid-row: 1;
+}
+
+@container (max-width: 480px) {
+  .composer-toolbar:has(.composer-extensions:not([hidden])) :is(.writer-model, .extension-menu-suffix) {
+    display: none;
+  }
+}
+
 .composer-status {
   grid-column: 1 / -1;
   font-size: 11.5px;
   line-height: 18px;
   color: var(--ink-quote-text);
   padding-inline: 5px;
+}
+
+@container (max-width: 396px) {
+  .composer-toolbar:has(.composer-extensions:not([hidden])) {
+    column-gap: 3px;
+  }
+
+  .desktop-composer .composer-toolbar:has(.composer-extensions:not([hidden])) :is(.reader-menu-trigger, .composer-replay) {
+    gap: 4px;
+    padding-inline: 2px;
+    font-size: 12px;
+  }
+}
+
+@container (max-width: 340px) {
+  .composer-toolbar:has(.composer-extensions:not([hidden])) :is(.reader-menu-trigger, .composer-replay) > svg:first-child {
+    display: none;
+  }
 }
 
 @container (max-width: 355px) {
@@ -888,8 +1041,13 @@ body {
     column-gap: 22px;
   }
 
+  .desktop-composer .composer-toolbar:has(.composer-extensions:not([hidden])) {
+    grid-template-columns: fit-content(190px) max-content max-content max-content minmax(0, 1fr);
+    column-gap: clamp(8px, 2.4cqw, 22px);
+  }
+
   .composer-status {
-    grid-column: 4;
+    grid-column: -2;
     text-align: right;
   }
 }
@@ -1081,6 +1239,51 @@ body {
   align-items: center;
   gap: 10px;
   flex-shrink: 0;
+}
+
+.managed-extension-status {
+  font-size: 11px;
+  color: var(--ink-text-muted);
+}
+.managed-extension-status[data-state="ready"] {
+  color: var(--ink-accent);
+}
+.managed-extension-status:is([data-state="missing"], [data-state="reload"]) {
+  color: var(--ink-text-bright);
+  font-weight: 600;
+}
+.managed-extension-status[data-state="failed"] {
+  color: var(--ink-danger);
+}
+
+/* 槽内可能有扩展自带的定宽表格，只让对应槽横向滚动。空槽不占设置页空间。 */
+.extension-settings-slots:not([hidden]):has(> :not(:empty)) {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+.extension-settings-slots:has(> :empty + :empty),
+.extension-settings-slots > :empty {
+  display: none;
+}
+.extension-settings-slots > div {
+  flex: 1 1 300px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-wrap: anywhere;
+}
+@container (max-width: 400px) {
+  .managed-extension-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .managed-extension-row .st-prompt-right {
+    justify-content: flex-end;
+  }
 }
 
 .st-token-num {

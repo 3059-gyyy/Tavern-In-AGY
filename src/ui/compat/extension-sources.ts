@@ -26,117 +26,39 @@ export function classifyManagedExtSpecifier(
   fromRelPath: string,
   rawSpec: string,
   moduleMap: Record<string, string>,
+  origin = 'https://tavern.local',
 ): ClassifiedModuleSpec {
-  const trimmed = String(rawSpec || '').trim();
-  let rawWithoutQuery = trimmed.split(/[?#]/, 1)[0];
-  if (!rawWithoutQuery) return { kind: 'external' };
-
-  const extRootPrefix = `/scripts/extensions/third-party/${extId}/`;
-  if (/^https?:\/\//i.test(rawWithoutQuery)) {
+  let path = rawSpec.trim().split(/[?#]/, 1)[0];
+  if (/^https?:\/\//i.test(path)) {
     try {
-      const parsedUrl = new URL(rawWithoutQuery);
-      if (
-        parsedUrl.pathname.startsWith(extRootPrefix) ||
-        parsedUrl.pathname.startsWith(`/scripts/extensions/${extId}/`)
-      ) {
-        rawWithoutQuery = parsedUrl.pathname.startsWith(extRootPrefix)
-          ? parsedUrl.pathname
-          : `${extRootPrefix}${parsedUrl.pathname.slice(`/scripts/extensions/${extId}/`.length)}`;
-      } else {
-        return { kind: 'external' };
-      }
-    } catch {
-      return { kind: 'external' };
-    }
-  } else if (/^(?:data:|blob:|node:)/i.test(rawWithoutQuery)) {
-    return { kind: 'external' };
-  }
-  const withoutQuery = rawWithoutQuery;
-
-  const extRootParts = ['scripts', 'extensions', 'third-party', extId];
-  const extShortRootParts = ['scripts', 'extensions', extId];
-
-  const resolveCandidateInMap = (relCandidate: string): string | null => {
-    const candidates = [
-      relCandidate,
-      `${relCandidate}.js`,
-      `${relCandidate}.mjs`,
-      `${relCandidate}/index.js`,
-      `${relCandidate}/index.mjs`,
-    ];
-    for (const c of candidates) {
-      if (Object.prototype.hasOwnProperty.call(moduleMap, c)) {
-        return c;
-      }
-    }
-    return null;
-  };
-
-  if (withoutQuery.startsWith('/')) {
-    const absParts: string[] = [];
-    for (const seg of withoutQuery.split('/')) {
-      if (!seg || seg === '.') continue;
-      if (seg === '..') {
-        absParts.pop();
-      } else {
-        absParts.push(seg);
-      }
-    }
-    const isInsideExt =
-      absParts.length > extRootParts.length &&
-      extRootParts.every((seg, idx) => absParts[idx] === seg);
-    const isInsideShortExt =
-      !isInsideExt &&
-      absParts.length > extShortRootParts.length &&
-      extShortRootParts.every((seg, idx) => absParts[idx] === seg);
-    if (isInsideExt || isInsideShortExt) {
-      const prefixLen = isInsideExt ? extRootParts.length : extShortRootParts.length;
-      const candidateRel = absParts.slice(prefixLen).join('/');
-      return {
-        kind: 'internal',
-        candidateRelPath: candidateRel,
-        resolvedRelPath: resolveCandidateInMap(candidateRel),
-      };
-    }
-    if (/^\/(?:script\.js|scripts\/|lib\/)/i.test(withoutQuery)) {
-      return { kind: 'st-host' };
-    }
-    return { kind: 'external' };
+      const url = new URL(path);
+      if (url.origin !== 'https://tavern.local' && url.origin !== new URL(origin).origin) return { kind: 'external' };
+      path = url.pathname;
+    } catch { return { kind: 'external' }; }
   }
 
-  if (!/^\.\.?(?:\/|$)/.test(withoutQuery)) {
-    return { kind: 'external' };
+  // 与浏览器一样从当前模块目录解析。越出本包不等于导入宿主，尤其是同级扩展。
+  const root = '/scripts/extensions/third-party/' + extId + '/';
+  const short = '/scripts/extensions/' + extId + '/';
+  if (/^\.\.?(?:\/|$)/.test(path)) {
+    path = root + fromRelPath.slice(0, fromRelPath.lastIndexOf('/') + 1) + path;
   }
-
-  const fromParts = fromRelPath.split('/').filter(Boolean);
-  const dirParts = [...extRootParts, ...fromParts.slice(0, -1)];
-  for (const seg of withoutQuery.split('/')) {
-    if (!seg || seg === '.') continue;
-    if (seg === '..') {
-      if (dirParts.length > 0) dirParts.pop();
-    } else {
-      dirParts.push(seg);
-    }
+  if (!path.startsWith('/') || path.startsWith('//')) return { kind: 'external' };
+  const absolute = '/' + normalizePosixExtPath(path);
+  const prefix = absolute.startsWith(root) ? root : absolute.startsWith(short) ? short : undefined;
+  if (!prefix) {
+    return /^\/(?:script\.js$|scripts\/(?!extensions\/third-party\/)|lib\/)/i.test(absolute)
+      ? { kind: 'st-host' } : { kind: 'external' };
   }
-
-  const staysInsideExt =
-    dirParts.length > extRootParts.length &&
-    extRootParts.every((seg, idx) => dirParts[idx] === seg);
-
-  if (!staysInsideExt) {
-    return { kind: 'st-host' };
-  }
-
-  const candidateRelPath = dirParts.slice(extRootParts.length).join('/');
-  return {
-    kind: 'internal',
-    candidateRelPath,
-    resolvedRelPath: resolveCandidateInMap(candidateRelPath),
-  };
+  const candidateRelPath = absolute.slice(prefix.length);
+  const resolvedRelPath = ['', '.js', '.mjs', '/index.js', '/index.mjs']
+    .map(suffix => candidateRelPath + suffix)
+    .find(name => Object.hasOwn(moduleMap, name)) ?? null;
+  return { kind: 'internal', candidateRelPath, resolvedRelPath };
 }
 
 // 同一扩展的静态依赖和后续动态导入共用一次解析缓存。每张图独立持有，重新加载扩展时自然失效。
-export function createExtensionSources(ext: { id: string; jsFile: string }, modules: Record<string, string>) {
+export function createExtensionSources(ext: { id: string; jsFile: string }, modules: Record<string, string>, origin?: string) {
   const normalizedModules: Record<string, string> = {};
   for (const [rawKey, code] of Object.entries(modules)) {
     const cleanKey = normalizePosixExtPath(rawKey);
@@ -150,6 +72,7 @@ export function createExtensionSources(ext: { id: string; jsFile: string }, modu
     throw new Error(`托管扩展 ${ext.id} 缺少入口模块: ${entryRel || ext.jsFile}`);
   }
 
+  const classify = (from: string, spec: string) => classifyManagedExtSpecifier(ext.id, from, spec, normalizedModules, origin);
   const parsedCache = new Map<string, ReturnType<typeof scanModuleImportExportStatements>>();
   const getParsed = (relPath: string) => {
     let cached = parsedCache.get(relPath);
@@ -184,12 +107,7 @@ export function createExtensionSources(ext: { id: string; jsFile: string }, modu
       const { statements } = getParsed(modRel);
       for (const stmt of statements) {
         if (stmt.kind === 'dynamic-import-expr') continue;
-        const classified = classifyManagedExtSpecifier(
-          ext.id,
-          modRel,
-          stmt.spec,
-          normalizedModules,
-        );
+        const classified = classify(modRel, stmt.spec);
         if (classified.kind !== 'internal') continue;
         if (!classified.resolvedRelPath) {
           if (stmt.kind === 'dynamic-import') {
@@ -256,5 +174,5 @@ export function createExtensionSources(ext: { id: string; jsFile: string }, modu
     return { postOrder, cyclicBackEdges, cycleTargetModules, prereqReadyDeps };
   };
 
-  return { ext, entryRel, normalizedModules, getParsed, discoverStaticSubgraph };
+  return { ext, origin: origin ?? 'https://tavern.local', entryRel, normalizedModules, classify, getParsed, discoverStaticSubgraph };
 }

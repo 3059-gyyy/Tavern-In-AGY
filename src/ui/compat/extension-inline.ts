@@ -1,9 +1,10 @@
-import { isOffsetInSpans, isPrecededByDotOrIdentPart, isFollowedByIdentPart } from './extension-lexer';
+import { collectExtensionFrameEdits } from './extension-frame';
+import { collectUmdLoaderEdits } from './extension-umd';
 import { scanModuleImportExportStatements, collectDeclaredExportBindings } from './extension-parser';
-import { classifyManagedExtSpecifier, type createExtensionSources } from './extension-sources';
+import type { createExtensionSources } from './extension-sources';
 import {
   collectSourceMapStripEdits, convertCyclicImportClause, convertImportClauseToTargetExpr,
-  replaceRanges, ST_MODULE_STUB_PREAMBLE,
+  collectImportMetaEdits, replaceRanges, ST_MODULE_STUB_PREAMBLE,
 } from './extension-rewrite';
 
 export interface InlineModPending {
@@ -203,7 +204,7 @@ export async function executeInlineModuleScript(
 
 // 只生成代码。运行与销毁时序由 extension-graph 管理，脚本实际挂载走 executeInlineModuleScript。
 export function createInlineCompiler(graphId: string, sources: ReturnType<typeof createExtensionSources>) {
-  const { ext, normalizedModules, getParsed } = sources;
+  const { ext, classify, getParsed } = sources;
   return (
     modRel: string,
     src: string,
@@ -217,6 +218,8 @@ export function createInlineCompiler(graphId: string, sources: ReturnType<typeof
 
     const edits: Array<{ start: number; end: number; replacement: string }> = [
       ...collectSourceMapStripEdits(src, analysis.nonCodeSpans),
+      ...collectExtensionFrameEdits(src, sources.origin),
+      ...(!isSyntheticBlobModule ? collectUmdLoaderEdits(src) : []),
     ];
 
     let needsStStub = false;
@@ -241,19 +244,7 @@ export function createInlineCompiler(graphId: string, sources: ReturnType<typeof
       );
     };
 
-    // Rewrite `import.meta.url` outside comments/strings/regexes/dot-access/identifiers
-    const metaRe = /\bimport\.meta\.url\b/g;
-    let mm: RegExpExecArray | null;
-    while ((mm = metaRe.exec(analysis.commentAndTemplateMasked))) {
-      if (isOffsetInSpans(mm.index, analysis.nonCodeSpans)) continue;
-      if (isPrecededByDotOrIdentPart(analysis.commentAndTemplateMasked, mm.index)) continue;
-      if (isFollowedByIdentPart(analysis.commentAndTemplateMasked, mm.index + mm[0].length)) continue;
-      edits.push({
-        start: mm.index,
-        end: mm.index + mm[0].length,
-        replacement: '__TAVERN_EXT_META_URL__',
-      });
-    }
+    edits.push(...collectImportMetaEdits(analysis));
 
     const isInlineSyntheticSpec = (spec: string): boolean =>
       /^(?:blob:|data:)/i.test(spec.trim());
@@ -273,12 +264,7 @@ export function createInlineCompiler(graphId: string, sources: ReturnType<typeof
         continue;
       }
 
-      const classified = classifyManagedExtSpecifier(
-        ext.id,
-        modRel,
-        stmt.spec,
-        normalizedModules,
-      );
+      const classified = classify(modRel, stmt.spec);
 
       if (classified.kind === 'external') {
         const useInlineSynthetic = isInlineSyntheticSpec(stmt.spec);
@@ -463,12 +449,7 @@ export function createInlineCompiler(graphId: string, sources: ReturnType<typeof
         case 'export-named-from':
         case 'export-star-from': {
           edits.push({ start: exp.start, end: exp.end, replacement: ';' });
-          const classified = classifyManagedExtSpecifier(
-            ext.id,
-            modRel,
-            exp.spec,
-            normalizedModules,
-          );
+          const classified = classify(modRel, exp.spec);
           let targetExpr: string;
           let cycleTargetRel: string | null = null;
 

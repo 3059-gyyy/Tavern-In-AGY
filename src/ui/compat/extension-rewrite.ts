@@ -1,9 +1,15 @@
-import { decodeJsStringLiteral } from './extension-lexer';
+import { scanModuleImportExportStatements } from './extension-parser';
+import {
+  decodeJsStringLiteral, isOffsetInSpans, isPrecededByDotOrIdentPart, isFollowedByIdentPart, type JsMaskAnalysis,
+} from './extension-lexer';
+import { extension_prompt_roles, extension_prompt_types, MAX_INJECTION_DEPTH } from './extension-prompts';
+import { ST_COMPAT_VERSION } from '../../core/types';
 
 // 两种加载方式共用 ST 导出表和文本替换规则。新增宿主符号时同时验证命名导入和命名空间访问。
 
 export const ST_KNOWN_EXPORT_NAMES = [
   'displayVersion',
+  'MacrosParser', 'macros', 'substituteParams', 'substituteParamsExtended',
   'streamingProcessor',
   'promptManager',
   'MessageCollection',
@@ -15,6 +21,7 @@ export const ST_KNOWN_EXPORT_NAMES = [
   'getRequestHeaders',
   'generateRaw',
   'generateQuietPrompt',
+  'stopGeneration',
   'renderExtensionTemplateAsync',
   'callGenericPopup',
   'callPopup',
@@ -23,13 +30,36 @@ export const ST_KNOWN_EXPORT_NAMES = [
   'POPUP_RESULT',
   'extension_prompt_types',
   'extension_prompt_roles',
+  'MAX_INJECTION_DEPTH',
+  'extension_prompts',
+  'extensionPrompts',
+  'setExtensionPrompt',
+  'getExtensionPrompt',
+  'getExtensionPromptByName',
+  'getExtensionPromptMaxDepth',
+  'getExtensionPromptRoleByName',
+  'world_names', 'selected_world_info', 'world_info', 'METADATA_KEY',
+  'loadWorldInfo', 'saveWorldInfo', 'deleteWorldInfo', 'updateWorldInfoList',
+  'chat_completion_sources',
   'oai_settings',
   'extension_settings',
   'extensionNames',
   'EjsTemplate',
   'event_types',
+  'eventSource',
+  'SlashCommandParser',
+  'SlashCommand',
+  'SlashCommandArgument',
+  'SlashCommandNamedArgument',
+  'SlashCommandEnumValue',
+  'ARGUMENT_TYPE',
+  'registerSlashCommand',
+  'executeSlashCommandsWithOptions',
+  'executeSlashCommands',
   'this_chid',
+  'chat',
   'chat_metadata',
+  'messageFormatting', 'updateMessageBlock', 'saveChat', 'saveChatConditional', 'saveMetadata', 'saveMetadataDebounced', 'saveSettings', 'saveSettingsDebounced',
   'power_user',
   'delay',
   'debounce',
@@ -37,10 +67,16 @@ export const ST_KNOWN_EXPORT_NAMES = [
   'getContext',
 ] as const;
 
+const chatCompletionSources = Object.fromEntries(
+  ('OPENAI CLAUDE OPENROUTER AI21 MAKERSUITE VERTEXAI MISTRALAI CUSTOM COHERE PERPLEXITY GROQ ' +
+   'ELECTRONHUB CHUTES NANOGPT DEEPSEEK AIMLAPI XAI POLLINATIONS MOONSHOT FIREWORKS COMETAPI ' +
+   'AZURE_OPENAI ZAI SILICONFLOW WORKERS_AI MINIMAX').split(' ').map(name => [name, name.toLowerCase()]),
+);
+
 export const ST_MODULE_STUB_PREAMBLE = [
   "const __TAVERN_HOST_WIN__ = typeof window !== 'undefined' ? window : globalThis;",
   'const __TAVERN_ST_KNOWN_EXPORTS__ = {',
-  "  displayVersion: '1.13.5',",
+  `  displayVersion: ${JSON.stringify(ST_COMPAT_VERSION)},`,
   '  streamingProcessor: null,',
   '  promptManager: {',
   '    preparePrompt: (p) => p,',
@@ -50,7 +86,11 @@ export const ST_MODULE_STUB_PREAMBLE = [
   '  },',
   '  MessageCollection: class MessageCollection {},',
   '  Message: class Message {},',
-  '  sendOpenAIRequest: async () => ({}),',
+  '  sendOpenAIRequest: async (...args) => {',
+  '    const fn = __TAVERN_HOST_WIN__.SillyTavern?.getContext?.()?.sendOpenAIRequest;',
+  "    if (typeof fn !== 'function') throw new Error('当前宿主未提供 sendOpenAIRequest');",
+  '    return fn(...args);',
+  '  },',
   '  getPresetManager: () => null,',
   "  equalsIgnoreCaseAndAccents: (a, b) => String(a ?? '').toLowerCase() === String(b ?? '').toLowerCase(),",
   "  getSanitizedFilename: (s) => String(s ?? '').replace(/[^a-z0-9_\\-\\u4e00-\\u9fa5]/gi, '_'),",
@@ -89,8 +129,11 @@ export const ST_MODULE_STUB_PREAMBLE = [
   '  },',
   '  get POPUP_TYPE() { return __TAVERN_HOST_WIN__.SillyTavern?.getContext?.()?.POPUP_TYPE ?? ({ TEXT: 1, CONFIRM: 2, INPUT: 3, DISPLAY: 4, CROP: 5 }); },',
   '  POPUP_RESULT: { AFFIRMATIVE: 1, NEGATIVE: 0, CANCELLED: null, CUSTOM1: 2, CUSTOM2: 3, CUSTOM3: 4 },',
-  '  extension_prompt_types: { NONE: -1, IN_PROMPT: 0, IN_CHAT: 1, BEFORE_PROMPT: 2 },',
-  '  extension_prompt_roles: { SYSTEM: 0, USER: 1, ASSISTANT: 2 },',
+  `  chat_completion_sources: ${JSON.stringify(chatCompletionSources)},`,
+  `  extension_prompt_types: ${JSON.stringify(extension_prompt_types)},`,
+  `  extension_prompt_roles: ${JSON.stringify(extension_prompt_roles)},`,
+  `  MAX_INJECTION_DEPTH: ${MAX_INJECTION_DEPTH},`,
+  '  get extension_prompts() { return __TAVERN_HOST_WIN__.SillyTavern?.getContext?.()?.extensionPrompts; },',
   '  get oai_settings() { return __TAVERN_HOST_WIN__.SillyTavern?.getContext?.()?.chatCompletionSettings ?? {}; },',
   '  get extension_settings() { return __TAVERN_HOST_WIN__.extension_settings ?? __TAVERN_HOST_WIN__.SillyTavern?.getContext?.()?.extensionSettings ?? {}; },',
   '  get extensionNames() { return __TAVERN_HOST_WIN__.SillyTavern?.getContext?.()?.extensionNames ?? ["third-party/ST-Prompt-Template", "third-party/JS-Slash-Runner", "third-party/MagVarUpdate"]; },',
@@ -98,6 +141,13 @@ export const ST_MODULE_STUB_PREAMBLE = [
   '  get event_types() { return __TAVERN_HOST_WIN__.event_types ?? __TAVERN_HOST_WIN__.SillyTavern?.getContext?.()?.eventTypes ?? {}; },',
   '  get this_chid() { return __TAVERN_HOST_WIN__.SillyTavern?.getContext?.()?.characterId; },',
   '  get chat_metadata() { return __TAVERN_HOST_WIN__.SillyTavern?.getContext?.()?.chatMetadata ?? {}; },',
+  ...['messageFormatting', 'updateMessageBlock', 'saveChat', 'saveChatConditional', 'saveMetadata', 'saveMetadataDebounced', 'saveSettings', 'saveSettingsDebounced'].map(
+    name => `  ${name}: (...args) => __TAVERN_HOST_WIN__.SillyTavern?.getContext?.()?.${name}?.(...args),`,
+  ),
+  '  get world_names() { return __TAVERN_HOST_WIN__.SillyTavern?.getContext?.()?.getWorldInfoNames?.() ?? []; },',
+  '  get selected_world_info() { return __TAVERN_HOST_WIN__.SillyTavern?.getContext?.()?.globalWorldbookNames ?? []; },',
+  '  get world_info() { return { globalSelect: this.selected_world_info }; },',
+  "  METADATA_KEY: 'world_info',",
   '  power_user: {},',
   '  delay: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),',
   '  debounce: (fn, timeout = 300) => {',
@@ -315,6 +365,17 @@ export function collectSourceMapStripEdits(
   return edits;
 }
 
+export function collectImportMetaEdits({ commentAndTemplateMasked: code, nonCodeSpans }: JsMaskAnalysis) {
+  const edits = [];
+  for (const { index, 0: match } of code.matchAll(/\bimport\.meta\.url\b/g)) {
+    const end = index + match.length;
+    if (isOffsetInSpans(index, nonCodeSpans) || isPrecededByDotOrIdentPart(code, index) ||
+        isFollowedByIdentPart(code, end)) continue;
+    edits.push({ start: index, end, replacement: '__TAVERN_EXT_META_URL__' });
+  }
+  return edits;
+}
+
 export function rewriteManagedExtensionModuleJs(
   jsText: string,
   ext: { id: string; jsFile: string },
@@ -330,104 +391,49 @@ export function rewriteManagedExtensionModuleJs(
     origin,
   ).href;
   const cleanSource = String(jsText ?? '').replace(/^\uFEFF/, '');
-  const withMeta = cleanSource.replace(/\bimport\.meta\.url\b/g, '__TAVERN_EXT_META_URL__');
-  const rewrittenImports = rewriteStInternalModuleScript(withMeta);
+  const rewritten = rewriteHostImports(cleanSource, false, syntheticMetaUrl);
   const patchedJs =
     `const __TAVERN_EXT_META_URL__ = ${JSON.stringify(syntheticMetaUrl)};\n` +
-    (rewrittenImports ?? withMeta);
+    (rewritten ?? cleanSource);
   return { syntheticMetaUrl, patchedJs };
 }
 
-function isStInternalModuleSpecifier(spec: string): boolean {
-  const clean = spec.trim().split(/[?#]/, 1)[0];
-  if (!clean) return false;
-  if (/^\.\.?\//.test(clean)) return true;
-  if (/^\/(?:script\.js|scripts\/|lib\/)/i.test(clean)) return true;
-  return false;
+function isHostImport(spec: string, allowRelative: boolean, base?: string) {
+  if (!allowRelative && !spec.startsWith('/')) return false;
+  if (!/^(?:\.{1,2}\/|\/(?!\/)|https?:\/\/)/i.test(spec)) return false;
+  try {
+    const url = new URL(spec, base ?? 'https://tavern.local/');
+    return (url.origin === 'https://tavern.local' || (base && url.origin === new URL(base).origin) || (typeof location !== 'undefined' && url.origin === location.origin)) &&
+      /^\/(?:script\.js$|scripts\/(?!extensions\/)|lib\/)/i.test(url.pathname);
+  } catch { return false; }
 }
 
-/**
- * Rewrites dynamically injected inline `<script type="module">` blocks used by SillyTavern
- * community scripts (e.g. SPreset `regex_bind/inject.js` `importFromModule`) that attempt
- * relative imports like `from "./script.js"` or `from "./scripts/openai.js"` into an
- * in-memory stub backed by `window.SillyTavern.getContext()`, preventing 404 / module
- * resolution `pageerror`s inside single-file WebView hosts.
- */
-export function rewriteStInternalModuleScript(jsText: string): string | null {
-  if (!jsText || !/\bimport\b/.test(jsText)) return null;
-  let touched = false;
+// 只改扫描器确认的 import，避免改写字符串、示例代码、注释和第三方文件。
+// 经典脚本在全局运行，按需在表达式内创建代理，避免多个脚本重复声明顶层变量。
+function rewriteHostImports(source: string, classic: boolean, base?: string) {
+  if (!/\bimport\b/.test(source)) return null;
+  const { statements, analysis } = scanModuleImportExportStatements(source);
+  const edits = base ? collectImportMetaEdits(analysis) : [];
+  let needsStub = false;
+  for (const { kind, start, end, spec, clause } of statements) {
+    if (!isHostImport(spec, !classic, base)) continue;
+    const stub = '__TAVERN_ST_MODULE_STUB__';
+    if (kind === 'dynamic-import') {
+      const target = classic ? '(() => {\n' + ST_MODULE_STUB_PREAMBLE + '\nreturn ' + stub + ';\n})()' : stub;
+      edits.push({ start, end, replacement: 'Promise.resolve(' + target + ')' });
+    } else if (!classic && (kind === 'static-import' || kind === 'side-effect-import')) {
+      edits.push({ start, end, replacement: clause ? convertImportClauseToTargetExpr(clause, stub) : 'void ' + stub + ';' });
+    } else continue;
+    needsStub = !classic;
+  }
+  if (!edits.length) return null;
+  return (needsStub ? ST_MODULE_STUB_PREAMBLE + '\n' : '') + replaceRanges(source, edits);
+}
 
-  const convertNamedBraces = (braceExpr: string): string => {
-    const inner = braceExpr.trim().replace(/^\{/, '').replace(/\}$/, '');
-    const items = inner
-      .split(',')
-      .map((part) => part.trim())
-      .filter(Boolean)
-      .map((part) => {
-        const m = /^([A-Za-z_$][\w$]*|default)\s+as\s+([A-Za-z_$][\w$]*)$/.exec(part);
-        return m ? `${m[1]}: ${m[2]}` : part;
-      });
-    return `{ ${items.join(', ')} }`;
-  };
+export function rewriteClassicHostImports(source: string) {
+  return rewriteHostImports(source, true) ?? source;
+}
 
-  const convertImportClause = (rawClause: string): string => {
-    const clause = rawClause.trim();
-    if (clause.startsWith('{') && clause.endsWith('}')) {
-      return `const ${convertNamedBraces(clause)} = __TAVERN_ST_MODULE_STUB__;`;
-    }
-    const starMatch = /^\*\s+as\s+([A-Za-z_$][\w$]*)$/.exec(clause);
-    if (starMatch) {
-      return `const ${starMatch[1]} = __TAVERN_ST_MODULE_STUB__;`;
-    }
-    const commaIdx = clause.indexOf(',');
-    if (commaIdx > 0) {
-      const defPart = clause.slice(0, commaIdx).trim();
-      const restPart = clause.slice(commaIdx + 1).trim();
-      const stmts = [`const ${defPart} = __TAVERN_ST_MODULE_STUB__;`];
-      if (restPart.startsWith('{') && restPart.endsWith('}')) {
-        stmts.push(`const ${convertNamedBraces(restPart)} = __TAVERN_ST_MODULE_STUB__;`);
-      } else {
-        const restStar = /^\*\s+as\s+([A-Za-z_$][\w$]*)$/.exec(restPart);
-        if (restStar) {
-          stmts.push(`const ${restStar[1]} = __TAVERN_ST_MODULE_STUB__;`);
-        }
-      }
-      return stmts.join(' ');
-    }
-    if (/^[A-Za-z_$][\w$]*$/.test(clause)) {
-      return `const ${clause} = __TAVERN_ST_MODULE_STUB__;`;
-    }
-    return 'void __TAVERN_ST_MODULE_STUB__;';
-  };
-
-  let next = jsText.replace(
-    /(?<=^|[;\r\n\}])[ \t\uFEFF]*import(?:\s+(?=[A-Za-z_$*\{])|\s*(?=[*\{]))([A-Za-z0-9_$\s,*{}]+?)(?:\s+|(?<=\}))from\s*(['"])([^'"\r\n]+)\2/g,
-    (full, clause: string, _q: string, spec: string) => {
-      if (!isStInternalModuleSpecifier(spec)) return full;
-      touched = true;
-      return convertImportClause(clause);
-    },
-  );
-
-  next = next.replace(
-    /(?<=^|[;\r\n])[ \t]*import\s*(['"])([^'"]+)\1/g,
-    (full, _q: string, spec: string) => {
-      if (!isStInternalModuleSpecifier(spec)) return full;
-      touched = true;
-      return 'void __TAVERN_ST_MODULE_STUB__;';
-    },
-  );
-
-  next = next.replace(
-    /\bimport\s*\(\s*(['"])([^'"]+)\1\s*\)/g,
-    (full, _q: string, spec: string) => {
-      if (!isStInternalModuleSpecifier(spec)) return full;
-      touched = true;
-      return 'Promise.resolve(__TAVERN_ST_MODULE_STUB__)';
-    },
-  );
-
-  if (!touched) return null;
-
-  return `${ST_MODULE_STUB_PREAMBLE}\n${next}`;
+export function rewriteStInternalModuleScript(jsText: string) {
+  return rewriteHostImports(jsText, false);
 }

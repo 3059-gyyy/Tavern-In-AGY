@@ -5,7 +5,7 @@ import { APP_ONLY_META } from './registry.js';
 
 type Dependencies = Pick<
   ActionContext,
-  'registerAppAction' | 'storage' | 'storyLog' | 'buildBootstrapPayload' | 'syncSessionToStoryKey' | 'ensureEjsReadyForActiveOpening'
+  'registerAppAction' | 'storage' | 'storyLog' | 'getHeavySubsystems' | 'buildBootstrapPayload' | 'syncSessionToStoryKey' | 'ensureEjsReadyForActiveOpening'
 >;
 
 export function registerSlotActions(deps: Dependencies) {
@@ -184,19 +184,21 @@ export function registerSlotActions(deps: Dependencies) {
       title: 'Delete Playthrough Chat Slot',
       description: 'Permanently delete a specific playthrough chat slot for the active card.',
       inputSchema: {
-        slotId: z.string(),
+        slotId: z.string().min(1),
+        expectedStoryKey: z.string().optional(),
+        expectedRevision: z.string().optional(),
       },
       _meta: APP_ONLY_META,
     },
-    async ({ slotId }) => {
+    async ({ slotId, expectedStoryKey, expectedRevision }) => {
       const config = storage.getConfig();
-      if (!config.activeCardId) {
-        return {
-          content: [{ type: 'text', text: 'no active card' }],
-          structuredContent: buildBootstrapPayload(),
-        };
-      }
+      if (!config.activeCardId) throw new Error('请先选择角色卡。');
       const storyKey = resolveStoryKey(config.activeCardId, slotId);
+      if ((expectedStoryKey !== undefined && expectedStoryKey !== storyKey) ||
+          (expectedRevision !== undefined && storyLog.getFileRevision(storyKey)?.revision !== expectedRevision) ||
+          (storyKey === getActiveStoryKey(config) && deps.getHeavySubsystems().imDispatcher.isDirectorBusy(storage))) {
+        throw new Error('存档已变化或正在生成，请刷新后重新确认。');
+      }
       storyLog.deleteSlot(storyKey);
       storage.deleteChatAnalysisLorebook(storyKey);
       storage.deleteStoryAnalyzerState(storyKey);
@@ -207,6 +209,14 @@ export function registerSlotActions(deps: Dependencies) {
         let cleaned = false;
         if (sessionForCleanup.scopedVariables.chatByStoryKey && storyKey in sessionForCleanup.scopedVariables.chatByStoryKey) {
           delete sessionForCleanup.scopedVariables.chatByStoryKey[storyKey];
+          cleaned = true;
+        }
+        if (sessionForCleanup.scopedVariables.messageFieldsByStoryKey?.[storyKey]) {
+          delete sessionForCleanup.scopedVariables.messageFieldsByStoryKey[storyKey];
+          cleaned = true;
+        }
+        if (sessionForCleanup.scopedVariables.metadataByStoryKey?.[storyKey]) {
+          delete sessionForCleanup.scopedVariables.metadataByStoryKey[storyKey];
           cleaned = true;
         }
         if (sessionForCleanup.scopedVariables.scriptByStoryKey && storyKey in sessionForCleanup.scopedVariables.scriptByStoryKey) {

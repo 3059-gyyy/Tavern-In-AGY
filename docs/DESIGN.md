@@ -11,7 +11,7 @@
    - 不使用 `Stop` / `PostInvocation` 无人续跑。正文轮由用户发起，按轮触发的可选记忆/分析是辅助工作，不替用户追加正文轮。
 2. **高保真兼容 SillyTavern 社区资产**：
    - 角色卡：PNG V2 (`chara`) / V3 (`ccv3`) 与 JSON 格式。
-   - 世界书：World Info JSON（常驻条目、主/次关键词、正则、递归扫描、优先级与预算控制）。
+   - 世界书：World Info JSON（常驻条目、主/次关键词、正则、递归扫描与优先级排序）。
    - 社区预设：Chat Completion Preset JSON（`prompts`、`prompt_order`、空内容分组标题、嵌套多行宏、`extensions.regex_scripts`）。
 3. **适配 AGY 追加式上下文（Append-only Trajectory）**：
    - 通过 **分层注入 + 冷却去重（Cooldown Deduplication）**，做到“设定不漏掉、上下文不爆仓、主人零手动粘贴”。
@@ -51,7 +51,7 @@ flowchart TD
 | 层级 | 触发时机 | 注入内容 | 防爆仓机制 |
 | :--- | :--- | :--- | :--- |
 | **L1 静态核心层** | `SessionStart`；导演模式下是每轮新开的写手会话 | 预设 `chatHistory` 之前启用条目（展开宏） + 角色卡本体 + 蓝灯常驻世界书 | 非 RP 窗口不注入；导演主窗不收写手的完整上下文 |
-| **L2 动态世界书层** | 常驻写作会话的 `PreInvocation`，或导演写手的首轮上下文装配 | 扫描近期文本和本轮输入命中的绿灯世界书条目（支持递归与预算截断） | 冷却窗口、递归上限与 token 预算约束 |
+| **L2 动态世界书层** | 常驻写作会话的 `PreInvocation`，或导演写手的首轮上下文装配 | 扫描近期文本和本轮输入命中的绿灯世界书条目（含递归命中）。普通书默认完整注入，导入文件中的 `token_budget` 仅保留用于导出 | 冷却窗口、递归上限。表格数据库单独计预算 |
 | **L3 近因锚点层** | 上下文装配时注入；续聊由 `PreInvocation` 按配置刷新 | 预设 `chatHistory` 之后的规划/文风锚点 + 精简实时状态（时间/地点/好感/物品） | `postHistoryRefreshInterval` 默认 `0`，普通续聊不重复刷同一文风锚点 |
 
 ---
@@ -72,7 +72,7 @@ TavernInAGY/
 │   │   ├── memory-engine.ts          # 滑动窗口与逐楼摘要
 │   │   ├── table-db-*.ts / plot-planner.ts / analyzer-*.ts # TableDB、QRF 与 RUBY
 │   │   ├── preset-parser.ts          # ST 预设解析、分组提取、静态/近因分层
-│   │   ├── lorebook-engine.ts        # ST 世界书扫描 + 递归 + 预算 + 冷却去重
+│   │   ├── lorebook-engine.ts        # ST 世界书扫描 + 递归 + 表格预算 + 冷却去重
 │   │   ├── prompt-assembler.ts       # 统一编排器（输出 L1/L2/L3 文本）
 │   │   └── storage.ts                # 本地文件仓储（原子写入、会话状态隔离）
 │   ├── agy/                          # AGY 适配层（薄隔离层）

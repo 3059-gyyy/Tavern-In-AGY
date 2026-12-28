@@ -69,83 +69,37 @@ export function hostTranslateTag(strings: TemplateStringsArray | string, ...vals
   return typeof strings === 'string' ? strings : String.raw({ raw: strings }, ...vals);
 }
 
-const ST_ARGUMENT_TYPE = {
-  STRING: 'string',
-  NUMBER: 'number',
-  BOOLEAN: 'boolean',
-  LIST: 'list',
-  RANGE: 'range',
-  SUBCOMMAND: 'subcommand',
-  VARIABLE_NAME: 'variable_name',
-  CLOSURE: 'closure',
-  DICTIONARY: 'dictionary',
-} as const;
+export { createHostSlashCommandRegistry } from './compat/host-slash-commands';
 
-interface HostSlashCommandObject {
-  name: string;
-  aliases?: string[];
-  callback?: (namedArgs: Record<string, unknown>, unnamedArgs: unknown) => unknown;
-  helpString?: string;
-  [key: string]: unknown;
-}
-
-export function createHostSlashCommandRegistry() {
-  const commands: Record<string, HostSlashCommandObject> = {};
-  const SlashCommand = {
-    fromProps(props: HostSlashCommandObject): HostSlashCommandObject {
-      return { ...props };
-    },
+// 插件浮窗会遮住侧栏状态栏。只保留一条提示，避免批量处理时刷屏或挡住控件。
+function createHostToastr(jquery: unknown) {
+  const options: { timeOut?: number } = {};
+  let active: HTMLElement | undefined;
+  let timer: number | undefined;
+  function clear(target?: HTMLElement | { 0?: HTMLElement }) {
+    if (!active || (target && target !== active && (target as { 0?: HTMLElement })[0] !== active)) return;
+    window.clearTimeout(timer);
+    active.remove();
+    active = undefined;
+  }
+  const show = (urgent: boolean) => (message: unknown, title?: unknown, overrides?: typeof options) => {
+    const text = [title, message].map(value =>
+      typeof value === 'string' ? value.trim() : extractPopupMessageText(value),
+    ).filter(Boolean).join(' · ');
+    if (!text || !document.body || (!urgent && active?.role === 'alert')) return;
+    clear();
+    const toast = document.createElement('div');
+    toast.className = 'st-host-toast';
+    toast.setAttribute('role', urgent ? 'alert' : 'status');
+    toast.textContent = text;
+    document.body.append(toast);
+    active = toast;
+    const duration = Number(overrides?.timeOut ?? options.timeOut);
+    timer = window.setTimeout(() => clear(toast),
+      duration > 0 ? Math.min(duration, 10000) : urgent ? 5000 : 2500);
+    return typeof jquery === 'function' ? jquery(toast) : toast;
   };
-  const SlashCommandArgument = {
-    fromProps(props: Record<string, unknown>): Record<string, unknown> {
-      return { ...props };
-    },
-  };
-  const SlashCommandNamedArgument = {
-    fromProps(props: Record<string, unknown>): Record<string, unknown> {
-      return { ...props };
-    },
-  };
-  const addCommandObject = (cmd: HostSlashCommandObject) => {
-    if (!cmd || typeof cmd.name !== 'string' || !cmd.name.trim()) return;
-    commands[cmd.name] = cmd;
-    if (Array.isArray(cmd.aliases)) {
-      for (const alias of cmd.aliases) {
-        if (typeof alias === 'string' && alias.trim()) {
-          commands[alias] = cmd;
-        }
-      }
-    }
-  };
-  const removeCommand = (name: string) => {
-    if (!name || !(name in commands)) return;
-    const target = commands[name];
-    delete commands[name];
-    for (const [k, v] of Object.entries(commands)) {
-      if (v === target) delete commands[k];
-    }
-  };
-  const registerSlashCommand = (
-    name: string,
-    callback: (namedArgs: Record<string, unknown>, unnamedArgs: unknown) => unknown,
-    aliases: string[] = [],
-    helpString = '',
-  ) => {
-    addCommandObject({ name, callback, aliases, helpString });
-  };
-  const SlashCommandParser = {
-    commands,
-    addCommandObject,
-    removeCommand,
-  };
-  return {
-    ARGUMENT_TYPE: ST_ARGUMENT_TYPE,
-    SlashCommand,
-    SlashCommandArgument,
-    SlashCommandNamedArgument,
-    SlashCommandParser,
-    registerSlashCommand,
-  };
+  return { options, clear, remove: clear, info: show(false), success: show(false), warning: show(true), error: show(true) };
 }
 
 export function ensureHostDomCompatShims(): void {
@@ -260,18 +214,9 @@ export function ensureHostDomCompatShims(): void {
     }
   }
   if (!host.toastr) {
-    const noopToast = () => undefined;
     try {
       Object.defineProperty(host, 'toastr', {
-        value: {
-          info: noopToast,
-          success: noopToast,
-          warning: noopToast,
-          error: noopToast,
-          clear: noopToast,
-          remove: noopToast,
-          options: {},
-        },
+        value: createHostToastr(host.jQuery),
         writable: true,
         configurable: true,
       });

@@ -112,6 +112,7 @@ export function registerExtensionActions(deps: Dependencies, consumeUploadPayloa
         uploadId: z.string().optional(),
         url: z.string().optional(),
         branch: z.string().optional(),
+        catalogCommit: z.string().regex(/^[0-9a-f]{40}$/i).optional(),
         all: z.boolean().optional(),
         relPath: z.string().optional(),
         files: z
@@ -138,6 +139,7 @@ export function registerExtensionActions(deps: Dependencies, consumeUploadPayloa
       uploadId,
       url,
       branch,
+      catalogCommit,
       all,
       relPath,
       files,
@@ -182,6 +184,7 @@ export function registerExtensionActions(deps: Dependencies, consumeUploadPayloa
         }
         const { info, warning } = await storage.installManagedExtensionFromUrl(url.trim(), {
           branch: branch?.trim() || undefined,
+          catalogCommit,
         });
         return {
           content: [{ type: 'text', text: `installed ${info.id}` }],
@@ -241,6 +244,7 @@ export function registerExtensionActions(deps: Dependencies, consumeUploadPayloa
           structuredContent: {
             ok: true,
             id: bundle.info.id,
+            info: bundle.info,
             entryJsFile: bundle.entryJsFile,
             modules: bundle.modules,
             css: bundle.css,
@@ -298,6 +302,9 @@ export function registerExtensionActions(deps: Dependencies, consumeUploadPayloa
       }
       if (action === 'toggle') {
         if (!id) throw new Error('缺少扩展 ID');
+        if (!storage.listManagedExtensions().some(item => item.id === id)) {
+          throw new Error('扩展已移除或不可用，请刷新列表');
+        }
         const prev = storage.getConfig().managedExtensions ?? {};
         const next = { ...prev, [id]: { enabled: Boolean(enabled) } };
         storage.saveConfig({ managedExtensions: next });

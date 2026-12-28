@@ -11,13 +11,15 @@ interface PluginUpdateOptions {
   appRef: RefObject<AppClient | null>;
   data: BootstrapData | null;
   setData: Dispatch<SetStateAction<BootstrapData | null>>;
-  setStatusMsg: (message: string) => void;
+  setStatusMsg: Dispatch<SetStateAction<string>>;
   companionMode: boolean;
   tab: TabKey;
   stateSubTab: string;
   pendingSend: string | null;
   uiVersion: string;
 }
+
+const TERMINAL_RETENTION_MS = 10 * 60 * 1000;
 
 // 常驻在 App 根部。用户离开「关于」时仍要跟踪安装，并让发送入口和 IM 看到同一把更新锁。
 export function usePluginUpdate({
@@ -34,10 +36,15 @@ export function usePluginUpdate({
   const updateHydratedRef = useRef(false);
   const updateOpenCheckRef = useRef(false);
   const updateAboutCheckRef = useRef(false);
+  const lastNotifiedInstallKeyRef = useRef('');
+  const lastInstallMessageRef = useRef('');
+  const installEpoch = useRef(0);
   const updateChannel: UpdateChannel = data?.config.updateChannel === 'beta' ? 'beta' : 'stable';
   const updateFlowLocked = updateSubmitting || isInstallInProgress(updateInstall.status);
   const updateFlowLockedRef = useRef(updateFlowLocked);
   updateFlowLockedRef.current = updateFlowLocked;
+  const updateInstallRef = useRef(updateInstall);
+  updateInstallRef.current = updateInstall;
   useEffect(() => {
     if (updateConfirmOpen && updateConfirmDialog.current && !updateConfirmDialog.current.open) {
       updateConfirmDialog.current.showModal();
@@ -110,8 +117,24 @@ export function usePluginUpdate({
         window.clearInterval(timer);
       };
     }
+    if ((status === 'failed' || status === 'rolled-back') && typeof updateInstall.at === 'number' && Number.isFinite(updateInstall.at)) {
+      let cancelled = false;
+      const remainingMs = updateInstall.at + TERMINAL_RETENTION_MS - Date.now() + 1000;
+      const delayMs = Math.max(1000, remainingMs);
+      const timer = window.setTimeout(() => {
+        void (async () => {
+          if (cancelled) return;
+          const sc = await syncUpdateStatusOnce();
+          if (!cancelled && sc) applyUpdateStatusPayload(sc);
+        })();
+      }, delayMs);
+      return () => {
+        cancelled = true;
+        window.clearTimeout(timer);
+      };
+    }
     return;
-  }, [updateInstall.status, updateSubmitting, companionMode]);
+  }, [updateInstall.status, updateInstall.at, updateSubmitting, companionMode]);
 
   function appToolErrorText(res: unknown): string {
     const content = (res as { content?: Array<{ text?: unknown }> } | null)?.content ?? [];
@@ -141,6 +164,17 @@ export function usePluginUpdate({
           currentVersion: sc.currentVersion || uiVersion,
         }),
       );
+      const currentInstall = updateInstallRef.current;
+      if (
+        sc.status === 'current' && !updateFlowLockedRef.current &&
+        (currentInstall.status === 'failed' ||
+          currentInstall.status === 'rolled-back' ||
+          currentInstall.status === 'ready') &&
+        (!currentInstall.version || currentInstall.version === sc.version)
+      ) {
+        const liveStatus = await syncUpdateStatusOnce();
+        if (liveStatus) applyUpdateStatusPayload(liveStatus);
+      }
       return sc;
     } catch (err) {
       setUpdateCheckMessage(`检查失败：${String(err)}`);
@@ -154,9 +188,11 @@ export function usePluginUpdate({
   async function syncUpdateStatusOnce(): Promise<UpdateInstallState | null> {
     const app = appRef.current;
     if (!app) return null;
+    const epoch = installEpoch.current;
     try {
       const res = await callAppTool(app, 'story_app_update_status', {});
-      if (res?.isError) return null;
+      // 旧检查晚于新安装返回时，idle 会错误解除发送锁并中止进度轮询。
+      if (res?.isError || epoch !== installEpoch.current) return null;
       const sc = res?.structuredContent as UpdateInstallState | undefined;
       return sc && typeof sc.status === 'string' ? sc : null;
     } catch {
@@ -167,6 +203,10 @@ export function usePluginUpdate({
 
   function applyUpdateStatusPayload(sc: UpdateInstallState) {
     if (sc.status === 'idle') {
+      const expired = lastInstallMessageRef.current;
+      if (expired) setStatusMsg(current => current === expired ? '' : current);
+      lastInstallMessageRef.current = '';
+      lastNotifiedInstallKeyRef.current = '';
       setUpdateInstall({ status: 'idle' });
       return;
     }
@@ -178,10 +218,18 @@ export function usePluginUpdate({
       busyItems: sc.busyItems,
       at: sc.at,
     });
-    if (sc.status === 'completed') {
-      setStatusMsg('更新完成，请重启 Antigravity 以启用新版本');
-    } else if (sc.status === 'failed' || sc.status === 'rolled-back') {
-      setStatusMsg(describeInstallStatus(sc.status, { version: sc.version, error: sc.error }));
+    if (sc.status === 'completed' || sc.status === 'failed' || sc.status === 'rolled-back') {
+      const notifyKey = `${sc.status}\u0000${sc.attemptId ?? ''}\u0000${sc.version ?? ''}\u0000${sc.error ?? ''}`;
+      if (lastNotifiedInstallKeyRef.current !== notifyKey) {
+        lastNotifiedInstallKeyRef.current = notifyKey;
+        const message = sc.status === 'completed'
+          ? '更新完成，请重启 Antigravity 以启用新版本'
+          : describeInstallStatus(sc.status, { version: sc.version, error: sc.error });
+        lastInstallMessageRef.current = message;
+        setStatusMsg(message);
+      }
+    } else {
+      lastNotifiedInstallKeyRef.current = '';
     }
   }
 
@@ -236,11 +284,12 @@ export function usePluginUpdate({
   ) {
     const app = appRef.current;
     if (!app || updateSubmitting) return;
+    installEpoch.current++;
     setUpdateSubmitting(true);
     try {
       const res = await callAppTool(app, 'story_app_install_update', { version, intent });
       if (res?.isError) {
-        setUpdateInstall({ status: 'failed', version, error: appToolErrorText(res) });
+        setUpdateInstall({ status: 'failed', version, error: appToolErrorText(res), at: Date.now() });
         return;
       }
       const sc = res?.structuredContent as InstallUpdateResponse | undefined;
@@ -319,7 +368,7 @@ export function usePluginUpdate({
         setStatusMsg(`已开始更新（提示：${warnLabels.join('；')}）`);
       }
     } catch (err) {
-      setUpdateInstall({ status: 'failed', version, error: String(err) });
+      setUpdateInstall({ status: 'failed', version, error: String(err), at: Date.now() });
     } finally {
       setUpdateSubmitting(false);
     }

@@ -1,16 +1,55 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
-import type { ActionContext } from './context.js';
+import { serializeSillyTavernChat } from '../../core/st-chat-exporter.js';
+import { DEFAULT_SESSION_ID, getActiveStoryKey, type ActionContext } from './context.js';
 import { APP_ONLY_META } from './registry.js';
 
-type Dependencies = Pick<ActionContext, 'registerAppAction' | 'storage'> & {
+type Dependencies = Pick<ActionContext, 'registerAppAction' | 'storage' | 'storyLog'> & {
   sanitizeExportFilename(raw: string): string;
   resolveExportDir(): string;
 };
 
 export function registerMediaActions(deps: Dependencies) {
   const { registerAppAction, storage, sanitizeExportFilename, resolveExportDir } = deps;
+
+  function exportHistory(expectedStoryKey: string) {
+    const config = storage.getConfig();
+    const card = config.activeCardId && storage.getCard(config.activeCardId);
+    const key = getActiveStoryKey(config);
+    if (!card || key !== expectedStoryKey) throw new Error('当前存档已变化，请刷新后重新导出。');
+    const turns = deps.storyLog.readTurns(key);
+    if (deps.storyLog.pendingSwipe(key, turns)) throw new Error('请先恢复或完成重 Roll 再导出。');
+    const jsonl = serializeSillyTavernChat({
+      characterName: card.name, userName: config.userName || 'User', legacyUserName: config.legacyUserName,
+      greetings: [card.firstMessage, ...(card.alternateGreetings ?? [])],
+      greetingIndex: config.activeGreetingIndices?.[key] ?? 0, turns,
+      choices: deps.storyLog.exportReplyChoices(key, turns),
+      variables: storage.getSession(DEFAULT_SESSION_ID).scopedVariables?.chatByStoryKey?.[key],
+    });
+    const filename = `chat-${sanitizeExportFilename(card.name).slice(0, 60)}-${Date.now()}.jsonl`;
+    return { filename, jsonl };
+  }
+
+  // Companion 可以下载当前存档，但不能要求服务器在主机上写文件。
+  registerAppAction('story_app_export_chat_history', {
+    title: 'Download SillyTavern chat history', description: 'Return the full current playthrough as JSONL.',
+    inputSchema: { storyKey: z.string() }, _meta: APP_ONLY_META,
+  }, async ({ storyKey }) => ({
+    content: [{ type: 'text', text: 'Chat exported' }], structuredContent: exportHistory(storyKey),
+  }));
+
+  registerAppAction('story_app_save_chat_history', {
+    title: 'Save SillyTavern chat history', description: 'Save the full current playthrough in the local export directory.',
+    inputSchema: { storyKey: z.string() }, _meta: APP_ONLY_META,
+  }, async ({ storyKey }) => {
+    const { filename, jsonl } = exportHistory(storyKey);
+    const dir = resolveExportDir();
+    fs.mkdirSync(dir, { recursive: true });
+    const savedPath = path.join(dir, filename);
+    fs.writeFileSync(savedPath, jsonl, { encoding: 'utf8', flag: 'wx' });
+    return { content: [{ type: 'text', text: 'Chat saved' }], structuredContent: { savedPath } };
+  });
 
   const MAX_EXPORT_BYTES = 20 * 1024 * 1024;
   const ALLOWED_EXPORT_EXTENSIONS = new Set([
@@ -125,16 +164,20 @@ export function registerMediaActions(deps: Dependencies) {
       title: 'Upload, Read, List, or Delete Local ST Media/File Asset',
       description: 'Backends SillyTavern /api/files and /api/images (list, read, upload, delete) into sandboxed user-media storage.',
       inputSchema: {
-        action: z.enum(['upload', 'delete', 'list', 'read']),
+        action: z.enum(['upload', 'delete', 'list', 'read', 'folders']),
+        folder: z.string().max(140).optional(),
         kind: z.enum(['files', 'images']).optional().default('files'),
         filename: z.string().optional(),
         dataBase64: z.string().optional(),
       },
       _meta: APP_ONLY_META,
     },
-    async ({ action, kind, filename, dataBase64 }) => {
+    async ({ action, kind, filename, dataBase64, folder }) => {
+      if (action === 'folders') {
+        return { content: [], structuredContent: { ok: true, folders: storage.listImageFolders() } };
+      }
       if (action === 'list') {
-        const files = storage.listUserMedia(kind);
+        const files = storage.listUserMedia(kind, folder);
         return {
           content: [{ type: 'text', text: `listed ${files.length}` }],
           structuredContent: { ok: true, files },
@@ -160,7 +203,7 @@ export function registerMediaActions(deps: Dependencies) {
       if (action === 'read') {
         let item: { buffer: Buffer; filename: string } | null = null;
         try {
-          item = storage.readUserMedia(kind, trimmedFilename);
+          item = storage.readUserMedia(kind, trimmedFilename, folder);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           return {
@@ -190,7 +233,7 @@ export function registerMediaActions(deps: Dependencies) {
       }
 
       if (action === 'delete') {
-        const deleted = storage.deleteUserMedia(kind, trimmedFilename);
+        const deleted = storage.deleteUserMedia(kind, trimmedFilename, folder);
         return {
           content: [{ type: 'text', text: deleted ? 'deleted' : 'not found' }],
           structuredContent: { ok: true, deleted },
@@ -201,7 +244,7 @@ export function registerMediaActions(deps: Dependencies) {
       if (buf.byteLength > 15 * 1024 * 1024) {
         return { isError: true, content: [{ type: 'text', text: '媒体文件超过 15MB 上限' }] };
       }
-      const saved = storage.saveUserMedia(kind, trimmedFilename, buf);
+      const saved = storage.saveUserMedia(kind, trimmedFilename, buf, folder);
       return {
         content: [{ type: 'text', text: `uploaded ${saved.relativePath}` }],
         structuredContent: { ok: true, path: saved.relativePath, bytes: saved.bytes },

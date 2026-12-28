@@ -17,6 +17,8 @@ import {
 import {
   startUpdate,
   updateStatus,
+  compareVersions,
+  reconcileUpdateStateAfterInstall,
   runUpdateJob,
   runUpdateWorkerCli,
 } from '../lib/update-manager.mjs';
@@ -1039,5 +1041,233 @@ describe('runUpdateWorkerCli', () => {
     const st = await updateStatus(p.data, { currentVersion: '1.0.0' });
     expect(st.status).toBe('failed');
     expect(st.error).toContain('退出码 1');
+  });
+
+  it('logs install steps and records jobId/stage/heartbeatAt in update.lock', async () => {
+    const home = makeTempDir('tavern-up-steps-');
+    await prepareInstalled(home, '1.0.0');
+    const p = maintenancePaths(home);
+    const bundleBytes = encodePackage(collectPackage(makeSource('1.1.0')));
+    const digest = sha256(bundleBytes);
+    const jobDir = path.join(p.data, 'jobs', 'job-steps-123');
+    fs.mkdirSync(jobDir, { recursive: true });
+    const plan = makePlan({
+      home,
+      version: '1.1.0',
+      digest,
+      job: jobDir,
+      lockNonce: 'nonce-steps',
+      attemptId: 'att-steps',
+    });
+    const logs: string[] = [];
+    let observedLock: any = null;
+    const result = await runUpdateJob(plan, {
+      fetcher: async (url: string) => binaryResponse(bundleBytes, url),
+      probe: () => ({ busy: false, items: [] }),
+      log: (msg: string) => logs.push(msg),
+      install: async (options: any) => {
+        const res = await installPlugin(options);
+        const lockPath = path.join(p.data, 'update.lock');
+        if (fs.existsSync(lockPath)) observedLock = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+        return res;
+      },
+    });
+    expect(result.status).toBe('completed');
+    expect(observedLock?.jobId).toBe('job-steps-123');
+    expect(observedLock?.stage).toBe('installing:done');
+    expect(typeof observedLock?.heartbeatAt).toBe('number');
+    expect(logs.some((line) => line.includes('安装步骤: write-recovery-marker'))).toBe(true);
+    expect(logs.some((line) => line.includes('安装步骤: verify-hashes'))).toBe(true);
+    expect(logs.some((line) => line.includes('安装步骤: done'))).toBe(true);
+  });
+
+  it('does not report a partially promoted install as complete before verification and registration', () => {
+    const dataDir = makeTempDir('tavern-up-unverified-');
+    const at = Date.now() - 15 * 60 * 1000;
+    fs.writeFileSync(path.join(dataDir, RECOVERY_NAME), JSON.stringify({ id: 'pending', phase: 'verifying' }));
+    fs.writeFileSync(path.join(dataDir, 'update-state.json'), JSON.stringify({ status: 'installing', version: '1.1.0', at }));
+    fs.writeFileSync(path.join(dataDir, 'update.lock'), JSON.stringify({ pid: process.pid, nonce: 'worker', startedAt: at }));
+    const cache = path.join(dataDir, 'update-cache', releaseName('1.1.0'));
+    fs.mkdirSync(path.dirname(cache));
+    fs.writeFileSync(cache, 'retry');
+    const status = updateStatus(dataDir, { currentVersion: '1.0.0', manifestVersion: '1.1.0', installedAtMs: at + 1000 });
+    expect(status.status).toBe('failed');
+    expect(fs.existsSync(cache)).toBe(true);
+    expect(fs.existsSync(path.join(dataDir, 'update.lock'))).toBe(true);
+  });
+
+  it('settles a stale installing state as completed when disk manifest already updated after attempt start', () => {
+    const dataDir = makeTempDir('tavern-up-disk-ok-');
+    const attemptAt = Date.now() - 13 * 60 * 1000;
+    const installedAtMs = attemptAt + 10 * 60 * 1000;
+    const cacheDir = path.join(dataDir, 'update-cache');
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const cacheFile = path.join(cacheDir, releaseName('0.15.0'));
+    fs.writeFileSync(cacheFile, 'cached', 'utf8');
+    fs.writeFileSync(
+      path.join(dataDir, 'update-state.json'),
+      JSON.stringify({ status: 'installing', version: '0.15.0', attemptId: 'att-stale', at: attemptAt }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(dataDir, 'update.lock'),
+      JSON.stringify({ pid: process.pid, nonce: 'n-stale', startedAt: attemptAt, stage: 'installing:backup-rename' }),
+      'utf8',
+    );
+
+    const status = updateStatus(dataDir, {
+      currentVersion: '0.14.5',
+      manifestVersion: '0.15.0',
+      installedAtMs,
+    });
+    expect(status.status).toBe('completed');
+    expect(status.version).toBe('0.15.0');
+    // Live worker pid's lock is preserved per UPDATE_CHECK_PLAN §4.3.
+    expect(fs.existsSync(path.join(dataDir, 'update.lock'))).toBe(true);
+    expect(fs.existsSync(cacheFile)).toBe(false);
+
+    // Once runtime catches up, status clears to idle.
+    expect(updateStatus(dataDir, { currentVersion: '0.15.0' })).toEqual({ status: 'idle' });
+
+    // Dead worker pid's lock and job dir ARE removed when settling as completed.
+    const deadDataDir = makeTempDir('tavern-up-disk-dead-');
+    const deadJobDir = path.join(deadDataDir, 'jobs', 'dead-job-2');
+    fs.mkdirSync(deadJobDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(deadDataDir, 'update-state.json'),
+      JSON.stringify({ status: 'installing', version: '0.15.0', attemptId: 'att-dead', at: attemptAt }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(deadDataDir, 'update.lock'),
+      JSON.stringify({ pid: 99999999, nonce: 'n-dead', startedAt: attemptAt, jobId: 'dead-job-2' }),
+      'utf8',
+    );
+    expect(
+      updateStatus(deadDataDir, {
+        currentVersion: '0.14.5',
+        manifestVersion: '0.15.0',
+        installedAtMs,
+      }).status,
+    ).toBe('completed');
+    expect(fs.existsSync(path.join(deadDataDir, 'update.lock'))).toBe(false);
+    expect(fs.existsSync(deadJobDir)).toBe(false);
+  });
+
+  it('includes lock stage when reporting timeout or crash errors', () => {
+    const dataDir = makeTempDir('tavern-up-stage-err-');
+    const hungAt = Date.now() - 13 * 60 * 1000;
+    fs.writeFileSync(
+      path.join(dataDir, 'update-state.json'),
+      JSON.stringify({ status: 'installing', version: '2.0.0', attemptId: 'a1', at: hungAt }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(dataDir, 'update.lock'),
+      JSON.stringify({ pid: process.pid, nonce: 'alive', startedAt: hungAt, stage: 'installing:backup-rename' }),
+      'utf8',
+    );
+    const hung = updateStatus(dataDir, '1.0.0');
+    expect(hung.status).toBe('failed');
+    expect(hung.error).toContain('更新超时');
+    expect(hung.error).toContain('installing:backup-rename');
+  });
+
+  it('reconciles stale update artifacts after manual install without stealing a fresh live lock', () => {
+    const dataDir = makeTempDir('tavern-up-reconcile-');
+    const staleAt = Date.now() - 15 * 60 * 1000;
+    const deadJob = path.join(dataDir, 'jobs', 'dead-job-1');
+    const cacheFile = path.join(dataDir, 'update-cache', releaseName('0.15.0'));
+    fs.mkdirSync(deadJob, { recursive: true });
+    fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
+    fs.writeFileSync(cacheFile, 'bundle', 'utf8');
+    fs.writeFileSync(
+      path.join(dataDir, 'update-state.json'),
+      JSON.stringify({ status: 'installing', version: '0.15.0', attemptId: 'att-old', at: staleAt }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(dataDir, 'update.lock'),
+      JSON.stringify({ pid: 99999999, nonce: 'dead-n', startedAt: staleAt, jobId: 'dead-job-1' }),
+      'utf8',
+    );
+
+    const res = reconcileUpdateStateAfterInstall({
+      dataDir,
+      installedVersion: '0.15.0',
+      installedAt: Date.now(),
+    });
+    expect(res.clearedState).toBe(true);
+    expect(res.clearedLock).toBe(true);
+    expect(res.clearedCache).toBe(true);
+    expect(fs.existsSync(path.join(dataDir, 'update-state.json'))).toBe(false);
+    expect(fs.existsSync(path.join(dataDir, 'update.lock'))).toBe(false);
+    expect(fs.existsSync(deadJob)).toBe(false);
+    expect(fs.existsSync(cacheFile)).toBe(false);
+
+    // Fresh live lock must NOT be removed.
+    const liveDataDir = makeTempDir('tavern-up-reconcile-live-');
+    fs.writeFileSync(
+      path.join(liveDataDir, 'update-state.json'),
+      JSON.stringify({ status: 'downloading', version: '0.16.0', attemptId: 'att-live', at: Date.now() }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(liveDataDir, 'update.lock'),
+      JSON.stringify({ pid: process.pid, nonce: 'live-n', startedAt: Date.now() }),
+      'utf8',
+    );
+    const liveRes = reconcileUpdateStateAfterInstall({
+      dataDir: liveDataDir,
+      installedVersion: '0.16.0',
+      installedAt: Date.now(),
+    });
+    expect(liveRes.clearedState).toBe(false);
+    expect(liveRes.clearedLock).toBe(false);
+    expect(fs.existsSync(path.join(liveDataDir, 'update.lock'))).toBe(true);
+  });
+
+  it('compares large numeric prerelease identifiers without float precision loss', () => {
+    expect(
+      compareVersions('1.0.0-alpha.9007199254740993', '1.0.0-alpha.9007199254740992'),
+    ).toBe(1);
+    expect(compareVersions('1.0.0-alpha.01', '1.0.0-alpha.1')).toBeNull();
+    expect(compareVersions('v1.2.3', '1.2.3')).toBe(0);
+  });
+
+  it('skips rewriting update-cache when hitting cache and rotates oversized worker logs', async () => {
+    const home = makeTempDir('tavern-up-p2-');
+    await prepareInstalled(home, '1.0.0');
+    const p = maintenancePaths(home);
+    const bundleBytes = encodePackage(collectPackage(makeSource('1.1.0')));
+    const digest = sha256(bundleBytes);
+    const cachePath = path.join(p.data, 'update-cache', releaseName('1.1.0'));
+    fs.mkdirSync(path.dirname(cachePath), { recursive: true });
+    fs.writeFileSync(cachePath, bundleBytes);
+    const oldTime = new Date(Date.now() - 60 * 60 * 1000);
+    fs.writeFileSync(cachePath + '.sha256', 'stale');
+    fs.utimesSync(cachePath, oldTime, oldTime);
+    const beforeStat = fs.statSync(cachePath);
+
+    // Seed an oversized update-worker.log (> 512 KB) to trigger rotation.
+    const logPath = path.join(p.data, 'update-worker.log');
+    fs.writeFileSync(logPath, 'x'.repeat(520 * 1024), 'utf8');
+
+    const res = await runUpdateJob(
+      makePlan({ home, version: '1.1.0', digest, mode: 'download', lockNonce: 'n-p2' }),
+      {
+        fetcher: async () => {
+          throw new Error('should not download');
+        },
+        probe: () => ({ busy: false, items: [] }),
+      },
+    );
+    expect(res.status).toBe('ready');
+    const afterStat = fs.statSync(cachePath);
+    expect(afterStat.mtimeMs).toBe(beforeStat.mtimeMs);
+    expect(fs.readFileSync(cachePath + '.sha256', 'utf8').trim()).toBe(digest);
+    expect(fs.existsSync(cachePath + '.sha256')).toBe(true);
+    expect(fs.existsSync(logPath + '.1')).toBe(true);
+    expect(fs.statSync(logPath).size).toBeLessThan(16 * 1024);
   });
 });

@@ -15,6 +15,7 @@ const noop = () => {};
 
 function composer({ waiting = false, companionMode = false, extMenuHasItems = false } = {}) {
   const props: ComponentProps<typeof ReaderComposer> = {
+    visible: true,
     controls: readerControls({ ...idle, waiting }),
     readOnly: false, companionMode, mobileToolsOpen: false, setMobileToolsOpen: noop, onRestore: noop,
     draft: {
@@ -22,10 +23,10 @@ function composer({ waiting = false, companionMode = false, extMenuHasItems = fa
       setComposerText: noop, sendTextToChat: noop,
     },
     shortcuts: {
-      hostMountEnabled: true, extMenuOpen: false, extMenuHasItems, setExtMenuOpen: noop,
       runtimeReady: true, sendingRef: { current: false }, runtimeRef: { current: null }, buttonOverrides: new Map(),
     },
     toolbar: {
+      extensionMenu: extMenuHasItems,
       data: { config: createDefaultConfig(), storyTurns: [] },
       hasCard: true, statusMsg: '已同步', setStatusMsg: noop, callTool: async () => undefined,
       handleImportChatHistory: noop, prepareReplay: noop, handleSelectDirectorSubagent: noop, switchingWriter: false,
