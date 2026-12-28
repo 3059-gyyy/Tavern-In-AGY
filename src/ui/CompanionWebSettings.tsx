@@ -25,13 +25,13 @@ export async function copyTextWithFallback(
   text: string,
   fallback?: (text: string) => Promise<boolean>,
 ): Promise<boolean> {
-  if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function') {
-    try {
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function') {
       await navigator.clipboard.writeText(text);
       return true;
-    } catch {
-      // Sandboxed side-pane iframes expose navigator.clipboard but reject writeText; fall through.
     }
+  } catch {
+    // A restricted iframe can deny access to the getter itself or reject writeText.
   }
 
   if (typeof document !== 'undefined' && typeof document.execCommand === 'function') {

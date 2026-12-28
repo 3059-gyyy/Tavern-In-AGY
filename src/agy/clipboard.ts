@@ -51,7 +51,7 @@ function runClipboardCommand(cmd: ClipboardCommand, text: string, timeoutMs = 50
         windowsHide: true,
       });
     } catch {
-      finish(false);
+      resolve(false);
       return;
     }
 
@@ -68,9 +68,7 @@ function runClipboardCommand(cmd: ClipboardCommand, text: string, timeoutMs = 50
     child.once('close', (code) => finish(code === 0));
 
     if (child.stdin) {
-      child.stdin.once('error', () => {
-        // Process may exit before consuming stdin; close event will settle.
-      });
+      child.stdin.once('error', () => finish(false));
       child.stdin.end(text, 'utf8');
     } else {
       finish(false);

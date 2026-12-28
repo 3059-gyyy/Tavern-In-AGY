@@ -104,6 +104,18 @@ describe('clipboard fallback copy', () => {
     expect(ok).toBe(false);
   });
 
+  it('still reaches the desktop fallback if reading clipboard itself is denied', async () => {
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { get clipboard() { throw new DOMException('Denied', 'SecurityError'); } },
+      configurable: true,
+    });
+    const dom = installMockDom(false);
+    const fallback = vi.fn().mockResolvedValue(true);
+    expect(await copyTextWithFallback('pair', fallback)).toBe(true);
+    expect(dom.removed).toHaveBeenCalledOnce();
+    expect(fallback).toHaveBeenCalledWith('pair');
+  });
+
   it('selects platform-appropriate host clipboard commands', () => {
     const winAscii = getClipboardCommands('12345678', 'win32');
     expect(winAscii[0].command).toBe('clip.exe');
