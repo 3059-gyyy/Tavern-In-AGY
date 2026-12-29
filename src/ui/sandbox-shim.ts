@@ -553,7 +553,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         if (typeof val === 'function') {
           // 助手会用严格相等判断自己的拦截器是否安装成功。再包一层会让它重复安装，
           // 其它扩展接管 fetch 后，旧拦截器仍会处理同一请求。
-          if (recordedParentWrites.get(prop)?.assignedFunction === val || !canOverrideProxyGet(target, prop)) return val;
+          if (recordedParentWrites.get(prop)?.assignedFunctions?.has(val) || !canOverrideProxyGet(target, prop)) return val;
           let wrapped = parentWinFnCache.get(val);
           if (!wrapped) {
             const isJq = prop === '$' || prop === 'jQuery';
@@ -590,9 +590,12 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
           if (window.__tavernPagehideDispatched) {
             if (value !== undefined && value !== null && value !== false) {
               // 脚本主动还原 fetch 等函数时，保存的是代理。将代理留在宿主会引用已卸载的 iframe。
-              const original = recordedParentWrites.get(prop)?.originalValue;
+              const record = recordedParentWrites.get(prop);
+              const original = record?.originalValue;
               if (scriptParentIds.has(receiver) && parentWinFnCache.get(original) === value) value = original;
-              recordedParentWrites.delete(prop);
+              // 两个助手依次包装同一函数时，后卸载的助手可能只还原到上一层。
+              // 保留这条记录，让最终清理继续恢复宿主原函数。
+              if (!record?.assignedFunctions?.has(value)) recordedParentWrites.delete(prop);
             }
           } else if (!recordedParentWrites.has(prop)) {
             let exists = false;
@@ -607,7 +610,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         const written = Reflect.set(target, prop, value, target);
         const record = recordedParentWrites.get(prop);
         if (written && record) {
-          record.assignedFunction = typeof value === 'function' ? value : undefined;
+          if (typeof value === 'function') (record.assignedFunctions ??= new WeakSet()).add(value);
           const scriptId = scriptParentIds.get(receiver);
           record.hostExport = scriptId && window.__TAVERN_SCRIPT_REGISTRY__?.get(scriptId)?.allowHostExport === true
             ? { scriptId, value } : undefined;
@@ -689,6 +692,11 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       recordedParentListeners.length = 0;
       for (const [prop, record] of recordedParentWrites.entries()) {
         try {
+          // 别覆盖助手挂载后由宿主或其他扩展接管的函数。
+          if (record.assignedFunctions) {
+            const current = Object.getOwnPropertyDescriptor(originalParent, prop)?.value;
+            if (typeof current === 'function' && !record.assignedFunctions.has(current)) continue;
+          }
           if (record.exists) {
             Reflect.set(originalParent, prop, record.originalValue, originalParent);
           } else {

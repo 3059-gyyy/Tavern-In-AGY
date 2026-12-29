@@ -24,6 +24,12 @@ async function exercise() {
       button.onclick = () => { menu.dataset.open = 'yes'; };
       menu.appendChild(button);
       root.toolbarApi = { ready: true };
+      // The first helper unloads before the second one restores this hook.
+      const before = root.fetch;
+      const forward = (...args) => before(...args);
+      root.fetch = forward;
+      root.toolbarAction = () => 'toolbar';
+      window.addEventListener('pagehide', () => { if (root.fetch === forward) root.fetch = before; });
       window.addEventListener('pagehide', () => button.remove());
     ` },
     { id: 'nested', name: 'nested', enabled: true, source: 'global', writerAdapter: 'twintail', content: `
@@ -67,10 +73,13 @@ async function exercise() {
   await Promise.all([loaded, initialized]);
   const stage = document.querySelector('iframe')!;
   if (window.fetch === original || await (await window.fetch('/unused')).text() !== 'hooked') throw Error('fetch not patched');
-  const host = window as Window & { helperProbe?: number; helperApi?: object };
+  const host = window as Window & { helperProbe?: number; helperApi?: object; toolbarAction?: () => string };
   const read = runtime.current!.getScriptHostExport;
   menu.querySelector('button')?.click();
   if (menu.dataset.open !== 'yes' || read('toolbar', 'toolbarApi')) throw Error('unbound toolbar failed');
+  if (host.toolbarAction?.() !== 'toolbar') throw Error('toolbar action missing');
+  const replacement = () => 'host';
+  host.toolbarAction = replacement;
   const api = host.helperApi;
   if (!api || read('nested', 'helperApi') !== api || read('basic', 'helperApi')) throw Error('wrong owner');
   host.helperApi = {};
@@ -83,7 +92,9 @@ async function exercise() {
   stage.contentWindow!.dispatchEvent(new Event('pagehide'));
   await Promise.resolve();
   window.dispatchEvent(new Event('check'));
-  if (window.fetch !== original || 'helperProbe' in host || 'helperApi' in host || read('nested', 'fetch')) throw Error('missing cleanup');
+  if (window.fetch !== original) throw Error('stale fetch hook after unloading two helpers');
+  if (host.toolbarAction !== replacement) throw Error('overwrote host replacement on unload');
+  if ('helperProbe' in host || 'helperApi' in host || read('nested', 'fetch')) throw Error('missing cleanup');
   if (menu.childElementCount || 'toolbarApi' in host) throw Error('toolbar not removed');
   root.unmount();
 
