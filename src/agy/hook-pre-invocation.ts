@@ -1,7 +1,7 @@
 import { isDirectMain } from './is-direct-main.js';
 import { activePersonaSignature } from '../core/user-personas.js';
 import { beginTurnHandoff, clearPlotHandoff, clearStagedSubmission, clearTurnHandoff, formatTurnHandoff, formatWriterDispatch } from '../core/story-turn-handoff.js';
-import { matchesPromptSnapshot } from './submission-scope.js';
+import { isFreshSubmission, matchesPromptSnapshot } from './submission-scope.js';
 import {
   clearRpRelayLease,
   issueRpRelayLease,
@@ -375,7 +375,7 @@ export function handlePreInvocation(
     return {};
   }
   const hasFreshStagedInput = Boolean(placeholder && shared.stagedSidePaneInput &&
-    shared.stagedSubmissionId === submissionId && Date.now() - (shared.stagedSidePaneInputAt ?? 0) <= 300_000);
+    shared.stagedSubmissionId === submissionId && isFreshSubmission(shared.stagedSidePaneInputAt));
   // A late or canceled sidebar wakeup must never pick up a newer staged message.
   if (submissionId && (!config.directorMode || !hasFreshStagedInput)) return {};
   const inputHash = hashText(lastUserInput);
@@ -540,9 +540,9 @@ export function handlePreInvocation(
       const hasFreshScriptPrompts =
         Array.isArray(shared.stagedScriptPrompts) &&
         shared.stagedScriptPrompts.length > 0 &&
-        Date.now() - (shared.stagedScriptPromptsAt ?? 0) <= 300_000;
+        isFreshSubmission(shared.stagedScriptPromptsAt);
       shared.pendingDirectorScriptPrompts = hasFreshScriptPrompts ? shared.stagedScriptPrompts : undefined;
-      shared.pendingDirectorPromptScope = hasFreshScriptPrompts ? promptScope : undefined;
+      shared.pendingDirectorPromptScope = hasFreshScriptPrompts || promptScope?.writerInput ? promptScope : undefined;
       verifyRelayPaneFromRpTurn(shared, shared.stagedPaneId);
       shared.stagedPaneId = undefined;
       shared.stagedCompanionId = undefined;
@@ -573,7 +573,9 @@ export function handlePreInvocation(
       shared.activeRpConversationId = convId;
     }
     const directorStoryKey = resolveStoryKey(card.id, config.activeChatSlots?.[card.id]);
-    const turnId = beginTurnHandoff(shared, config, directorStoryKey, shared.pendingDirectorInput);
+    const turnId = beginTurnHandoff(
+      shared, config, directorStoryKey, shared.pendingDirectorInput, Boolean(shared.pendingDirectorPromptScope?.writerInput),
+    );
     // Keep the shared turn counter anchored to the story log (committed floors), so the turn being
     // issued is `turnCount + 1`: the same meaning legacy PreInvocation gives it. Derived from the log
     // rather than incremented, so a failed or retried dispatch never inflates the count.
@@ -939,7 +941,7 @@ export function handlePreInvocation(
   const hasFreshNonDirectorScriptPrompts =
     Array.isArray(shared.stagedScriptPrompts) &&
     shared.stagedScriptPrompts.length > 0 &&
-    Date.now() - (shared.stagedScriptPromptsAt ?? 0) <= 300_000 &&
+    isFreshSubmission(shared.stagedScriptPromptsAt) &&
     (!promptScope || (promptScope.text === lastUserInput && matchesPromptSnapshot(config, storyLog, promptScope)));
   const scriptInjectedPrompts = hasFreshNonDirectorScriptPrompts ? shared.stagedScriptPrompts : undefined;
   let sessionStartPrefix = '';

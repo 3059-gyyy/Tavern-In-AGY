@@ -56,6 +56,8 @@ export interface TavernHelperScript {
   info?: string;
   data?: Record<string, unknown>;
   source?: 'global' | 'preset' | 'card';
+  /** 仅由侧栏手动指定，随全局脚本停用而暂停。导入助手 JSON 时忽略。 */
+  writerAdapter?: 'twintail';
   button?: { enabled: boolean; buttons: TavernHelperScriptButton[] };
 }
 
@@ -281,6 +283,8 @@ export interface ScriptPromptScope {
   turnId: string | null;
   submissionId: string;
   text: string;
+  /** 仅供本轮写手展示。快照、世界书与存档始终依据 text 原文。 */
+  writerInput?: string;
 }
 
 /** Which reusable subagent role a lease belongs to. The background analyzer is deliberately absent: it is disposable. */
@@ -371,6 +375,8 @@ export interface SessionRuntime {
   pendingDirectorPromptScope?: ScriptPromptScope;
   /** Fallback user message captured by PreInvocation in case story_commit_turn omits userMessage */
   lastUserInputForCommit?: string;
+  /** 写手拿到过替换文本，提交时忽略其回显的 userMessage。 */
+  writerInputReplaced?: boolean;
   /** Last issued handoff ID, retained after consumption so untagged/delayed writes cannot bypass it. */
   lastIssuedCommitId?: string;
   /** Assigned by the RP origin hook, not provided by the writer. */

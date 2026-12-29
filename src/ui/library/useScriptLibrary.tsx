@@ -4,7 +4,7 @@ import { isRegexImportJson, parseRegexImportJson } from '../../core/regex-parser
 import { callAppTool } from '../app-rpc';
 import type { PendingRegexImport, PresetSummary, RegexTarget } from '../app-model';
 import { RegexManager, type RegexImportMode, type RegexMutation, type RegexSummary } from '../RegexManager';
-import { prepareGlobalHelperImport } from '../GlobalHelperManager';
+import { prepareGlobalHelperImport, type GlobalHelper } from '../GlobalHelperManager';
 import type { RefObject } from 'react';
 import type { AppClient, AppToolCall } from '../app-model';
 import type { StageUpload } from '../upload';
@@ -80,6 +80,14 @@ export function useScriptLibrary(
     return runScriptMutation(async () => {
       if (await callTool('story_app_toggle_global_helper', { id, index, enabled })) {
         setStatusMsg(enabled ? '已启用全局助手。' : '已停用全局助手。');
+      }
+    });
+  }
+
+  function setWriterAdapter({ id, index, contentHash, enabled }: GlobalHelper, writerAdapter: 'twintail' | null) {
+    return runScriptMutation(async () => {
+      if (await callTool('story_app_set_writer_adapter', { id, index, contentHash, writerAdapter })) {
+        setStatusMsg(!writerAdapter ? '写手输入已恢复原文。' : enabled ? '已选择写手输入脚本。' : '已选择写手输入脚本，启用脚本后生效。');
       }
     });
   }
@@ -194,7 +202,7 @@ export function useScriptLibrary(
   }
 
   return {
-    handlePresetUpload, importGlobalHelpers, toggleGlobalHelper, runScriptMutation, renderRegexManager, regexBusy,
+    handlePresetUpload, importGlobalHelpers, toggleGlobalHelper, setWriterAdapter, runScriptMutation, renderRegexManager, regexBusy,
     pendingRegexImport, setPendingRegexImport,
   };
 }

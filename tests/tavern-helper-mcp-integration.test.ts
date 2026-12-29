@@ -287,6 +287,41 @@ describe('TavernHelper MCP actions end-to-end integration', () => {
     expect((await call('story_app_bootstrap')).globalHelperScripts).toEqual([]);
   });
 
+  it('binds a writer adapter only by explicit choice and forgets it when the chosen script is replaced', async () => {
+    const first = { id: 'first', name: 'Sample', content: 'let a=1', enabled: false, writerAdapter: 'twintail' };
+    const second = { ...first, id: 'second', content: 'let b=1' };
+    const importScripts = (items: typeof first[]) => call('story_app_import_helper_script', {
+      filename: 'sample.json', jsonText: JSON.stringify(items),
+    });
+    const { globalHelperScripts: scripts } = await importScripts([first, second]);
+    expect(scripts.every((s: any) => !s.writerAdapter)).toBe(true);
+    const select = (index: number, writerAdapter: 'twintail' | null = 'twintail') => ({
+      id: scripts[index].id, index, contentHash: scripts[index].contentHash, writerAdapter,
+    });
+    const action = 'story_app_set_writer_adapter';
+    const bound = await call(action, select(0));
+    expect(bound.globalHelperScripts[0]).toMatchObject({ enabled: false, writerAdapter: 'twintail' });
+    expect((await call('story_app_get_card_frontend')).helperScripts).toEqual([]);
+    const toggle = (enabled: boolean) => call('story_app_toggle_global_helper', { id: first.id, enabled });
+    await toggle(true);
+    expect((await call('story_app_get_card_frontend')).helperScripts).toMatchObject([
+      { id: first.id, source: 'global', writerAdapter: 'twintail' },
+    ]);
+    await toggle(false);
+    expect((await call('story_app_get_card_frontend')).helperScripts).toEqual([]);
+    expect((await call('story_app_bootstrap')).globalHelperScripts[0].writerAdapter).toBe('twintail');
+    await call(action, select(1));
+    const persisted = () => new TavernStorage(dataDir).getGlobalHelperScripts().filter(s => s.writerAdapter).map(s => s.id);
+    expect(persisted()).toEqual([second.id]);
+    await call(action, select(1, null));
+    expect(persisted()).toEqual([]);
+    await call(action, select(1));
+    await importScripts([{ ...second, content: 'let b=2' }]);
+    expect(persisted()).toEqual([]);
+    expect((await callRaw(action, select(1))).isError).toBe(true);
+    expect(persisted()).toEqual([]);
+  });
+
   it('handles preset full lifecycle, Blocker-1 (CE-1A/CE-1B), Blocker-2 (CE-3), Major-2 (CE-4B), uploadId, receiptOnly:false, active delete, rename errors, and toggle guards', async () => {
     // Reject createIfMissing on 'in_use' and ' in_use ' when no active preset exists
     expect(

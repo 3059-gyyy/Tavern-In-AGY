@@ -157,11 +157,12 @@ export async function commitStoryTurn(
       return { label, category: (o.category ?? label).trim(), text };
     })
     .filter((o) => o.text.length > 0);
+  // Preserve the original when the writer echoes a transformed input or an expanded choice.
+  const original = session.lastUserInputForCommit?.trim();
   const resolvedUserMessage =
-    // The writer may echo the expanded action. Preserve the player's original selection.
-    (turnPersona && choiceNumber(session.lastUserInputForCommit ?? '') && session.lastUserInputForCommit?.trim()) ||
+    (turnPersona && (session.writerInputReplaced || choiceNumber(original ?? '')) && original) ||
     (args.userMessage && args.userMessage.trim()) ||
-    ((!session.lastTurnPersona || turnPersona) && session.lastUserInputForCommit?.trim()) ||
+    ((!session.lastTurnPersona || turnPersona) && original) ||
     undefined;
   const turnSource = session.lastTurnSource ?? 'chat';
   const turnImTarget = session.lastTurnImTarget;

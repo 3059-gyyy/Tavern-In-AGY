@@ -154,6 +154,7 @@ export function PresetsTab({ actions, editor, scripts, data, activePreset }: Pre
           busy={regexBusy || !!data.panelPreview}
           onImport={importGlobalHelpers}
           onToggle={scripts.toggleGlobalHelper}
+          onSetWriterAdapter={scripts.setWriterAdapter}
           onDelete={({ id, index }) => void runScriptMutation(async () => {
             if (await callTool('story_app_delete_global_helper', { id, index })) setStatusMsg('已移除全局助手。');
           })}

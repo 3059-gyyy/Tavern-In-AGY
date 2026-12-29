@@ -23,6 +23,7 @@ import type { HelperGenerationBridge } from './compat/extension-generation';
 
 export interface MvuZodRuntimeHandle {
   generationBridge: () => HelperGenerationBridge | undefined;
+  getScriptHostExport: (scriptId: string, key: string) => unknown;
   previewSettlement: (turnId: string) => void;
   clickButton: (scriptId: string, buttonName: string) => void;
   prepareGeneration: (userText: string, generationType?: string) => Promise<ScriptInjectedPrompt[]>;
@@ -113,6 +114,19 @@ export function MvuZodRuntimeHost({
       const target = iframeRef.current?.contentWindow;
       return (target as (Window & { __tavernGenerationBridge?: HelperGenerationBridge }) | null)?.__tavernGenerationBridge;
     },
+    getScriptHostExport(scriptId, key) {
+      const target = iframeRef.current?.contentWindow as (Window & {
+        __tavernGetScriptHostExport?: (scriptId: string, key: string) => unknown;
+      }) | null;
+      if (!target || !iframeLoadedRef.current) return;
+      try {
+        const exported = target.__tavernGetScriptHostExport?.(scriptId, key);
+        // 其它脚本或扩展可能已从 iframe 外部接管同名字段，不触发未知的 getter。
+        if (Object.getOwnPropertyDescriptor(window, key)?.value === exported) return exported;
+      } catch {
+        // 忽略已卸载或跨域的 iframe。
+      }
+    },
     previewSettlement(turnId) {
       if (onSettlementPreview) iframeRef.current?.contentWindow?.postMessage({ type: 'tavern:previewSettlement', turnId }, '*');
     },
@@ -177,7 +191,7 @@ export function MvuZodRuntimeHost({
   const scriptsSignature = useMemo(
     () =>
       frontend
-        ? JSON.stringify([frontend.cardId, frontend.presetId, runtimeRevision, panelScope, enabledScripts.map(s => [s.id, s.name, s.content.length, s.button])])
+        ? JSON.stringify([frontend.cardId, frontend.presetId, runtimeRevision, panelScope, enabledScripts.map(s => [s.id, s.name, s.contentHash, s.content.length, s.button, s.writerAdapter])])
         : '',
     [frontend, enabledScripts, runtimeRevision, panelScope],
   );
@@ -440,7 +454,10 @@ export function MvuZodRuntimeHost({
   const srcDoc = useMemo(() => {
     if (!frontend || (!panelScope && enabledScripts.length === 0)) return '';
     bakedStatJsonRef.current = stableStringify(statData ?? {});
-    const html = buildHelperScriptsStageHtml(enabledScripts, {
+    const stageScripts = enabledScripts.map(script => ({
+      ...script, useHostWindow: Boolean(panelScope && script.source === 'global' && script.writerAdapter),
+    }));
+    const html = buildHelperScriptsStageHtml(stageScripts, {
       userName,
       charName: frontend.cardName,
     });

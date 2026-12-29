@@ -3,7 +3,7 @@ import { TavernStorage } from '../core/storage.js';
 import { getActiveStoryKey, StoryLogStore } from '../core/story-log.js';
 import { clearStagedSubmission } from '../core/story-turn-handoff.js';
 import { layoutExtensionPrompts } from '../core/extension-prompt-layout.js';
-import { matchesPromptSnapshot } from './submission-scope.js';
+import { isFreshSubmission, matchesPromptSnapshot } from './submission-scope.js';
 import { scanLorebooks } from '../core/lorebook-engine.js';
 import { CURRENT_USER_INPUT_NOTICE, formatCompactState } from '../core/prompt-assembler.js';
 import { evaluateMacros, type MacroContext } from '../core/macro-engine.js';
@@ -77,6 +77,8 @@ export function buildTurnDelta(params: BuildTurnDeltaParams): TurnDelta | null {
   const storyLog = new StoryLogStore(storage.rootDir);
   if (scope && (scope.submissionId !== shared.activeSubmissionId || scope.text !== shared.lastUserInputForCommit ||
       getActiveStoryKey(config) !== storyKey || !matchesPromptSnapshot(config, storyLog, scope))) return null;
+  if (scope?.writerInput && (!config.enabled || !config.directorMode || shared.writerLease?.pendingReuseTurnId !== turnId ||
+      scope.text !== shared.pendingDirectorInput || !isFreshSubmission(shared.pendingDirectorInputAt))) return null;
   const extension = layoutExtensionPrompts(shared.pendingDirectorScriptPrompts);
 
   const card = config.activeCardId ? storage.getCard(config.activeCardId) : null;
@@ -93,12 +95,14 @@ export function buildTurnDelta(params: BuildTurnDeltaParams): TurnDelta | null {
   const { userInput, scanMessages } = buildStoryInput(
     turns, shared.lastUserInputForCommit ?? '', config, card, storyKey, { recentOnly: true },
   );
+  // 唤醒钩子可能已经交付了替换后的输入。再次拉取不能把原文当作第二条指令。
+  const writerInput = shared.writerInputReplaced ? scope?.writerInput : userInput;
   const parts: string[] = [];
   parts.push(`[Current Story Turn · Delta]\nturnId: ${turnId}`);
   // The leased writer already has the card and history. Preserve the ST positions as
   // labelled additions around the one real input, without replaying or editing history.
   parts.push(...extension.before, ...extension.after, ...extension.preUser.map(p => p.text));
-  if (userInput) parts.push(`${CURRENT_USER_INPUT_NOTICE}\n[User Input]\n${userInput}`);
+  if (writerInput) parts.push(`${CURRENT_USER_INPUT_NOTICE}\n[User Input]\n${writerInput}`);
   parts.push(...extension.postUser);
 
   const plan = shared.pendingPlotPlan;
@@ -234,7 +238,7 @@ export function buildTurnDelta(params: BuildTurnDeltaParams): TurnDelta | null {
 
   return {
     turnId,
-    userInput: shared.lastUserInputForCommit,
+    userInput: shared.writerInputReplaced ? writerInput : shared.lastUserInputForCommit,
     plotPlanText: activePlan?.planText,
     promotedLoreText: promoted.text || undefined,
     triggeredLoreText,
@@ -245,7 +249,7 @@ export function buildTurnDelta(params: BuildTurnDeltaParams): TurnDelta | null {
     seenLorebookKeys,
     staticPromptDigest,
     staticPromptsDelivered,
-    scriptPromptsDelivered: Boolean(scriptPromptsText || shared.pendingDirectorScriptPrompts?.some(p => p.native)),
+    scriptPromptsDelivered: Boolean(scope?.writerInput || scriptPromptsText || shared.pendingDirectorScriptPrompts?.some(p => p.native)),
   };
 }
 
@@ -268,6 +272,10 @@ export function markTurnDeltaDelivered(storage: TavernStorage, delta: TurnDelta)
   if (delta.scriptPromptsDelivered) {
     shared.pendingDirectorScriptPrompts = undefined;
     const scope = shared.pendingDirectorPromptScope;
+    if (scope?.writerInput) {
+      shared.pendingDirectorInput = undefined;
+      shared.pendingDirectorInputAt = undefined;
+    }
     shared.pendingDirectorPromptScope = undefined;
     if (scope && scope.submissionId === shared.stagedSubmissionId) clearStagedSubmission(shared);
   }

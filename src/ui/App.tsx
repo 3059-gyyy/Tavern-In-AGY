@@ -87,6 +87,7 @@ import {
   warningActivityItems,
 } from './update-view';
 import { createContextEventSource, createFunctionToolRegistry, getRequestHeaders, ST_EVENT_TYPES } from './st-context';
+import { prepareWriterInput } from './compat/writer-adapters';
 import { countStoryFloors, splitTurnsByRecentFloors } from '../core/memory-engine';
 import { TavernFrontendHost, type CardFrontendPayload } from './TavernFrontendHost';
 import { MvuZodRuntimeHost, type MvuZodRuntimeHandle } from './MvuZodRuntimeHost';
@@ -1348,6 +1349,10 @@ export function AppView() {
         });
       }
       checkCurrent();
+      const writerInput = prepareWriterInput(
+        text, type, base, latestDataForProxyRef.current, frontendRef.current?.helperScripts,
+        helperRuntime && runtimeRef.current === helperRuntime && hostMountEnabledRef.current ? helperRuntime : null,
+      );
       setStatusMsg(
         useDirector
           ? data?.config.directorSubagentType === 'story-writer-enhanced'
@@ -1364,7 +1369,8 @@ export function AppView() {
         if (useDirector || injectedPrompts.length) submissionId = hostUuidv4();
         const stageRes = await callAppTool(app, 'story_app_stage_director_input', {
           text, ...(submissionId ? { submissionId } : {}),
-          ...(injectedPrompts.length ? { expected } : {}),
+          ...(injectedPrompts.length || writerInput ? { expected } : {}),
+          ...(writerInput ? { writerInput } : {}),
           ...(useDirector ? { paneId: paneIdRef.current } : { promptsOnly: origin?.source !== 'im' }),
           ...(origin?.companionId ? { companionId: origin.companionId } : {}),
           source: origin?.source ?? 'ui',
@@ -1376,6 +1382,9 @@ export function AppView() {
         });
         checkCurrent();
         if (submissionId && (stageRes?.isError || !stageRes?.structuredContent?.ok)) throw new Error('未能准备这轮输入');
+        if (writerInput && stageRes?.structuredContent?.writerInputApplied !== true) {
+          throw new Error('宿主未接收写手适配文本，请更新插件并重启 AGY');
+        }
         if (useDirector) {
           submissionIdRef.current = submissionId;
           const staged = stageRes?.structuredContent as { nextTurnIndex?: unknown };
@@ -1400,6 +1409,7 @@ export function AppView() {
           };
       const delivery = await app.sendMessage(payload);
       if (delivery.isError) throw new Error('宿主未接收消息');
+      if (writerInput && inScope()) setStatusMsg(`已提交写手文本（${text.length} → ${writerInput.length} 字符），等待演绎…`);
       return true;
     } catch (err) {
       if (!controller.signal.aborted) controller.abort(err);
@@ -3708,6 +3718,7 @@ export function AppView() {
                   onImportFiles={importManagedExtensions}
                   helpers={data.globalHelperScripts}
                   onToggleHelper={scriptLibrary.toggleGlobalHelper}
+                  onSetWriterAdapter={scriptLibrary.setWriterAdapter}
                   onImportHelper={scriptLibrary.importGlobalHelpers}
                   onInstallUrl={installManagedExtensionFromUrl}
                   installingCatalogUrl={installingCatalogUrl}

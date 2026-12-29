@@ -39,7 +39,7 @@ export interface EmbeddedLoreEntrySummary {
   displayIndex?: number;
 }
 
-export interface HelperScriptSummary extends Pick<TavernHelperScript, 'id' | 'button'> {
+export interface HelperScriptSummary extends Pick<TavernHelperScript, 'id' | 'button' | 'writerAdapter'> {
   index: number;
   name: string;
   enabled: boolean;

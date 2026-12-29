@@ -59,6 +59,10 @@ it.skipIf(!chrome)('activates managed modules inside cross-origin srcdoc and blo
   await runBrowserFixture('tests/extension-frame.fixture.ts');
 }, 60_000);
 
+it.skipIf(!chrome)('keeps opted-in helper window lookups and cleanup inside a nested sidebar', async () => {
+  await runBrowserFixture('tests/helper-window.fixture.ts');
+}, 60_000);
+
 async function runBrowserFixture(entry: string) {
   const bundle = await build({
     configFile: false,

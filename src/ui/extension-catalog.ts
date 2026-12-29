@@ -77,7 +77,7 @@ export const HELPER_CATALOG: readonly HelperCatalogEntry[] = [
     repoUrl: 'https://github.com/xxs-ddc/st-4a-guard',
     communityUrl: 'https://discord.com/channels/1134557553011998840/1570292892340322344',
     testedVersion: '5.1.2',
-    description: '只改写经浏览器 fetch 发出的匹配请求，AGY 主对话不会触发。使用外部模型时请在「状态与设置 → 外部连接」开启 API 转发。已内置助手，建议停用另装的 JS-Slash-Runner，避免重复运行。',
+    description: '导入并启用后，在「全局助手脚本 → 写手输入」选择该脚本，可改写侧栏导演模式的当前输入。仅外部模型需要在「状态与设置 → 外部连接」开启 API 转发。已内置助手，建议停用另装的 JS-Slash-Runner。',
   },
 ];
 

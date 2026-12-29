@@ -919,7 +919,7 @@ function summarizeHelperScript(script: TavernHelperScript, index: number) {
   const contentHash = helperContentHash(script.content);
   return {
     index, id: script.id, name: script.name, enabled: script.enabled,
-    button: script.button, charLength: script.content.length, contentHash,
+    button: script.button, charLength: script.content.length, contentHash, writerAdapter: script.writerAdapter,
   };
 }
 

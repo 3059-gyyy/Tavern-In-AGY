@@ -1,19 +1,15 @@
 import React, { useId, useRef, useState } from 'react';
 import { isHelperScriptImportJson, parseHelperScriptImportJson } from '../core/tavern-helper-compat';
+import type { BootstrapData } from './app-model';
 
-interface GlobalHelper {
-  id: string;
-  index: number;
-  name: string;
-  enabled: boolean;
-  contentHash: string;
-}
+export type GlobalHelper = NonNullable<BootstrapData['globalHelperScripts']>[number];
 
 interface Props {
   scripts: GlobalHelper[];
   busy: boolean;
   onImport: (file: File) => Promise<boolean>;
   onToggle: (script: GlobalHelper, enabled: boolean) => void;
+  onSetWriterAdapter?: (script: GlobalHelper, adapter: 'twintail' | null) => void;
   onDelete: (script: GlobalHelper) => void;
 }
 
@@ -26,10 +22,34 @@ export function prepareGlobalHelperImport(text: string, filename: string): strin
   return JSON.stringify(items.map(script => ({ ...script, enabled: false })));
 }
 
-export function GlobalHelperList({ scripts, busy, onToggle, onDelete }:
-  Pick<Props, 'scripts' | 'busy' | 'onToggle'> & Partial<Pick<Props, 'onDelete'>>) {
+export function GlobalHelperList({ scripts, busy, onToggle, onDelete, onSetWriterAdapter }:
+  Pick<Props, 'scripts' | 'busy' | 'onToggle' | 'onSetWriterAdapter'> & Partial<Pick<Props, 'onDelete'>>) {
+  const selected = scripts.find(script => script.writerAdapter === 'twintail');
   return (
     <div className="st-prompt-list">
+      {onSetWriterAdapter && scripts.length > 0 && (
+        <label className="regex-import-choice">
+          写手输入 · 双马尾文本适配
+          <select className="input" aria-label="写手输入适配脚本" disabled={busy}
+            style={{ minWidth: 0, width: '100%', textOverflow: 'ellipsis' }}
+            value={selected?.id ?? ''} onChange={event => {
+              const next = scripts.find(script => script.id === event.currentTarget.value);
+              if (next) onSetWriterAdapter(next, 'twintail');
+              else if (selected) onSetWriterAdapter(selected, null);
+            }}>
+            <option value="">原文</option>
+            {scripts.map(script => (
+              <option key={script.id} value={script.id}>
+                {script.index + 1}. {script.name}{script.enabled ? '' : '（已停用）'}
+              </option>
+            ))}
+          </select>
+          <span className="muted">
+            {selected && !selected.enabled && '适配已暂停，请启用所选脚本。'}
+            请只选可信脚本。切换时可能重载助手，所选脚本启用后可访问侧栏窗口。仅改写侧栏导演模式的当前输入，不转发工具、流式回复或网络请求。
+          </span>
+        </label>
+      )}
       {scripts.map(script => (
         <div key={script.id} className={`st-prompt-row regex-rule-row${script.enabled ? '' : ' disabled'}`}>
           <div className="st-prompt-left">
@@ -50,7 +70,7 @@ export function GlobalHelperList({ scripts, busy, onToggle, onDelete }:
   );
 }
 
-export function GlobalHelperManager({ scripts, busy, onImport, onToggle, onDelete }: Props) {
+export function GlobalHelperManager({ scripts, busy, onImport, onToggle, onDelete, onSetWriterAdapter }: Props) {
   const input = useRef<HTMLInputElement>(null);
   const listId = useId();
   const [open, setOpen] = useState(false);
@@ -79,7 +99,7 @@ export function GlobalHelperManager({ scripts, busy, onImport, onToggle, onDelet
         <div className="regex-import-choice" role="group" aria-label="确认全局助手操作">
           <div>{deleting
             ? stillCurrent ? `从所有角色中移除「${deleting.name}」？` : '脚本已变更，请重新选择。'
-            : `导入「${pending.name}」？相同 ID（无 ID 时按名称）将更新。导入的脚本默认关闭。`}</div>
+            : `导入「${pending.name}」？相同 ID（无 ID 时按名称）将更新。导入的脚本默认关闭，需重新选择才能改写输入。`}</div>
           <div className="regex-manager-actions">
             <button type="button" className="btn btn-xs" disabled={busy} onClick={() => setPending(null)}>取消</button>
             <button type="button" className={`btn btn-xs${deleting ? ' btn-danger' : ''}`} disabled={busy || !stillCurrent}
@@ -95,7 +115,8 @@ export function GlobalHelperManager({ scripts, busy, onImport, onToggle, onDelet
       )}
       <div id={listId} hidden={!open}>
         <div className="muted">启用后适用于所有角色，能读取和修改对话数据。请只启用可信脚本。</div>
-        <GlobalHelperList scripts={scripts} busy={busy || !!pending} onToggle={onToggle} onDelete={setPending} />
+        <GlobalHelperList scripts={scripts} busy={busy || !!pending} onToggle={onToggle} onDelete={setPending}
+          onSetWriterAdapter={onSetWriterAdapter} />
       </div>
     </div>
   );

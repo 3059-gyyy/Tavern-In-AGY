@@ -158,6 +158,8 @@ export function assembleSessionStart(params: {
   recentTurnTexts?: string[];
   /** Current turn user input (Director Mode); placed strictly BEFORE Depth=0 blocks and Post-History Instructions */
   currentUserInput?: string;
+  /** 只替换写手看到的本轮消息，宏与世界书仍读取原始输入。 */
+  writerInput?: string;
   /** Dynamic prompt blocks injected by helper scripts (`injectPrompts`) before generation */
   scriptInjectedPrompts?: ScriptInjectedPrompt[];
   /** Optional director directive for this turn */
@@ -180,6 +182,7 @@ export function assembleSessionStart(params: {
     resumedStoryBlock,
     recentTurnTexts,
     currentUserInput,
+    writerInput,
     scriptInjectedPrompts,
     plotPlanText,
     directorLedgerText,
@@ -439,7 +442,7 @@ export function assembleSessionStart(params: {
 
   // 3. [Current Turn User Input] — strictly BEFORE Depth=0 injections and Post-History Instructions
   if (trimmedCurrentUserInput) {
-    parts.push(`${CURRENT_USER_INPUT_NOTICE}\n[Current Turn User Input]\n${trimmedCurrentUserInput}`);
+    parts.push(`${CURRENT_USER_INPUT_NOTICE}\n[Current Turn User Input]\n${writerInput ?? trimmedCurrentUserInput}`);
   }
 
   // 4. Depth = 0 In-Chat injections (World Info @D0 + Preset @D0), sorted by Role (user -> assistant -> system) + order asc

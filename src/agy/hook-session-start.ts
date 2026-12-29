@@ -1,7 +1,7 @@
 import { isDirectMain } from './is-direct-main.js';
 import { activePersonaSignature, readTurnPersona } from '../core/user-personas.js';
 import { clearStagedSubmission, formatTurnHandoff, formatWriterDispatch } from '../core/story-turn-handoff.js';
-import { matchesPromptSnapshot } from './submission-scope.js';
+import { isFreshSubmission, matchesPromptSnapshot } from './submission-scope.js';
 import { layoutExtensionPrompts } from '../core/extension-prompt-layout.js';
 import { TavernStorage } from '../core/storage.js';
 import { assembleSessionStart, splitIntoInjectChunks } from '../core/prompt-assembler.js';
@@ -77,6 +77,7 @@ export function handleSessionStart(
   const session = storage.getSession(convId);
   // Sync latest live state & MVU statData written by MCP server ('default' shared store)
   let pendingDirectorInput = '';
+  let writerInput: string | undefined;
   let turnId: string | undefined;
   let hostBoundWriter = false;
   let scriptInjectedPrompts: ScriptInjectedPrompt[] | undefined;
@@ -89,9 +90,7 @@ export function handleSessionStart(
   // In Director Mode, only the freshly spawned story-writer subagent unlocks when PreInvocation
   // (after verifying rpModeActive) has promoted pendingDirectorInput within the last 5 minutes.
   // Unrelated windows or subagents never unlock from stagedSidePaneInput alone.
-  const hasFreshDirectorInput =
-    Boolean(shared.pendingDirectorInput) &&
-    Date.now() - (shared.pendingDirectorInputAt ?? 0) <= 300_000;
+  const hasFreshDirectorInput = Boolean(shared.pendingDirectorInput) && isFreshSubmission(shared.pendingDirectorInputAt);
   const pendingForkPeek = storage.peekPendingFork();
   const hasMatchingPendingFork = Boolean(pendingForkPeek && pendingForkPeek.cardId === card.id);
 
@@ -195,9 +194,10 @@ export function handleSessionStart(
     const scope = shared.pendingDirectorPromptScope;
     if (!hasFreshDirectorInput || (scope && (scope.submissionId !== shared.activeSubmissionId ||
         scope.text !== shared.pendingDirectorInput || !matchesPromptSnapshot(config, storyLog, scope)))) {
-      if (shared.pendingDirectorInput || shared.pendingDirectorScriptPrompts) {
+      if (shared.pendingDirectorInput || shared.pendingDirectorScriptPrompts || scope?.writerInput) {
         if (shared.pendingDirectorInput && shared.pendingDirectorInput === shared.lastUserInputForCommit) {
           shared.lastUserInputForCommit = undefined;
+          shared.writerInputReplaced = undefined;
           shared.lastTurnPersona = undefined;
         }
         shared.pendingDirectorInput = undefined;
@@ -230,6 +230,9 @@ export function handleSessionStart(
         trimmedInput === formatWriterDispatch(id, 'plain_text_stop_hook'));
     if (hasMarker && !matchesCurrentDispatch) return {};
     if (session.isWriterSubagent) return {};
+    // 老宿主只传派发标记，新宿主可能只传根会话。无关窗口不能提前取走替换文本。
+    if (scope?.writerInput && !matchesCurrentDispatch &&
+        (!rootId || !originId || shared.writerLease?.pendingReuseTurnId === id)) return {};
     pendingDirectorInput = shared.pendingDirectorInput!;
     const dispatchedPersona = pendingDirectorInput === shared.lastUserInputForCommit
       ? readTurnPersona(shared, resolveStoryKey(card.id, config.activeChatSlots?.[card.id])) : undefined;
@@ -248,6 +251,7 @@ export function handleSessionStart(
       }
       config = { ...config, userName: dispatchedPersona.userName, userPersona: dispatchedPersona.userPersona };
     }
+    writerInput = scope?.writerInput;
     scriptInjectedPrompts = shared.pendingDirectorScriptPrompts;
     shared.pendingDirectorInput = undefined;
     shared.pendingDirectorInputAt = undefined;
@@ -260,7 +264,7 @@ export function handleSessionStart(
     const hasFreshStagedPrompts =
       Array.isArray(shared.stagedScriptPrompts) &&
       shared.stagedScriptPrompts.length > 0 &&
-      Date.now() - (shared.stagedScriptPromptsAt ?? 0) <= 300_000;
+      isFreshSubmission(shared.stagedScriptPromptsAt);
     // SessionStart 可能在无关窗口先到，且没有本轮原始输入。带提交标识的注入由 PreInvocation 核验并消费。
     const consumeStateless = config.statelessPerTurn && !shared.stagedScriptPromptScope;
     if (consumeStateless && hasFreshStagedPrompts) {
@@ -373,6 +377,7 @@ export function handleSessionStart(
     resumedStoryBlock,
     recentTurnTexts,
     currentUserInput: userInput || undefined,
+    writerInput,
     scriptInjectedPrompts,
     plotPlanText: pendingPlotPlan?.planText,
     directorLedgerText: formatDirectorLedgerText(storage.getStoryDirectorState(storyKeyForAnalysis)),

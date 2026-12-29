@@ -70,7 +70,7 @@ function HelperEntry({ entry, busy, onImportHelper }: Pick<ExtensionCatalogProps
       <p>请从<a href={entry.communityUrl} target="_blank" rel="noopener noreferrer">作者社区帖 ↗</a>获取 JSON，导入后可在下方「全局助手脚本」中启用。</p>
       {pending && (
         <div className="extension-catalog-confirm">
-          <p>导入「{pending.name}」？相同 ID 的脚本会被更新，没有 ID 时按名称匹配。</p>
+          <p>导入「{pending.name}」？相同 ID 的脚本会被更新，没有 ID 时按名称匹配。导入的脚本默认关闭，需重新选择才能改写输入。</p>
           <button type="button" className="btn" onClick={() => setPending(null)}>取消</button>
           <button type="button" className="btn btn-primary" disabled={locked} onClick={() => void confirmImport()}>
             确认导入

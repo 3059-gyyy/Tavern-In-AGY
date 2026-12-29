@@ -526,11 +526,14 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       if (typeof prop !== 'string') return true;
       return !prop.startsWith('__TAVERN_') && !prop.startsWith('__tavern');
     }
-    parentProxy = new Proxy(originalParent, {
-      get(target, prop) {
+    // 脚本可能在异步初始化后才导出 API，届时当前脚本 ID 已清空。
+    // 以写入时使用的窗口代理识别来源，所有代理仍共用监听器与卸载记录。
+    const scriptParentIds = new WeakMap();
+    const parentWindowHandler = {
+      get(target, prop, receiver) {
         if (prop === '__tavernRawTarget') return target;
         if ((prop === 'parent' || prop === 'window' || prop === 'self' || prop === 'top' || prop === 'globalThis') && canOverrideProxyGet(target, prop)) {
-          return parentProxy;
+          return scriptParentIds.has(receiver) ? receiver : parentProxy;
         }
         if (prop === 'document' && canOverrideProxyGet(target, prop)) {
           return parentDocumentProxy;
@@ -558,7 +561,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
             const isRemoveListener = prop === 'removeEventListener';
             wrapped = new Proxy(val, {
               apply(rawFn, thisArg, args) {
-                const effectiveThis = (thisArg === parentProxy || thisArg == null) ? target : thisArg;
+                const effectiveThis = (thisArg === parentProxy || scriptParentIds.has(thisArg) || thisArg == null) ? target : thisArg;
                 if (isJq && args.length > 0) {
                   const nextArgs = args.slice();
                   nextArgs[0] = unwrapProxyArg(nextArgs[0]);
@@ -582,10 +585,13 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         }
         return val;
       },
-      set(target, prop, value) {
+      set(target, prop, value, receiver) {
         if (shouldTrackParentWrite(prop)) {
           if (window.__tavernPagehideDispatched) {
             if (value !== undefined && value !== null && value !== false) {
+              // 脚本主动还原 fetch 等函数时，保存的是代理。将代理留在宿主会引用已卸载的 iframe。
+              const original = recordedParentWrites.get(prop)?.originalValue;
+              if (scriptParentIds.has(receiver) && parentWinFnCache.get(original) === value) value = original;
               recordedParentWrites.delete(prop);
             }
           } else if (!recordedParentWrites.has(prop)) {
@@ -600,7 +606,11 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         }
         const written = Reflect.set(target, prop, value, target);
         const record = recordedParentWrites.get(prop);
-        if (written && record) record.assignedFunction = typeof value === 'function' ? value : undefined;
+        if (written && record) {
+          record.assignedFunction = typeof value === 'function' ? value : undefined;
+          const scriptId = scriptParentIds.get(receiver);
+          record.hostExport = scriptId ? { scriptId, value } : undefined;
+        }
         return written;
       },
       deleteProperty(target, prop) {
@@ -613,12 +623,27 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
           } catch {}
           recordedParentWrites.set(prop, { exists, originalValue });
         }
-        return Reflect.deleteProperty(target, prop);
+        const removed = Reflect.deleteProperty(target, prop);
+        const record = recordedParentWrites.get(prop);
+        if (removed && record) record.hostExport = undefined;
+        return removed;
       },
       has(target, prop) {
         return Reflect.has(target, prop);
       },
-    });
+    };
+    parentProxy = new Proxy(originalParent, parentWindowHandler);
+    window.__tavernScriptHostWindow = function() {
+      const id = window.__TAVERN_CURRENT_SCRIPT_ID__;
+      if (!isStageAlive() || window.__TAVERN_SCRIPT_REGISTRY__?.get(id)?.useHostWindow !== true) return;
+      const view = new Proxy(originalParent, parentWindowHandler);
+      scriptParentIds.set(view, id);
+      return view;
+    };
+    window.__tavernGetScriptHostExport = function(scriptId, key) {
+      const item = recordedParentWrites.get(key)?.hostExport;
+      if (item && item.scriptId === scriptId && isStageAlive()) return item.value;
+    };
     try {
       Object.defineProperty(window, 'parent', {
         get: () => parentProxy,

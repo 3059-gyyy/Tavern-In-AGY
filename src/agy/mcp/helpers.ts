@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { withHelperScriptIds } from '../../core/helper-scripts.js';
 import { parseHelperScriptImportJson } from '../../core/tavern-helper-compat.js';
 import type { TavernHelperScript } from '../../core/types.js';
-import { getCachedHelperOrigins } from './asset-metadata.js';
+import { getCachedHelperOrigins, helperContentHash } from './asset-metadata.js';
 import type { ActionContext } from './context.js';
 import { APP_ONLY_META } from './registry.js';
 import { parseJsonText, type ConsumeUpload } from './uploads.js';
@@ -150,6 +150,39 @@ export function registerHelperActions(deps: Dependencies, consumeUploadPayload: 
       syncAppResourceMetadata();
       return {
         content: [{ type: 'text', text: 'global helper script toggled' }],
+        structuredContent: buildBootstrapPayload(),
+      };
+    },
+  );
+
+  registerAppAction(
+    'story_app_set_writer_adapter',
+    {
+      title: 'Set Writer Input Adapter',
+      description: 'Bind a single global helper to writer input or clear the binding without changing script activation.',
+      inputSchema: {
+        id: z.string().min(1),
+        index: z.number().int().nonnegative(),
+        contentHash: z.string().min(1),
+        writerAdapter: z.literal('twintail').nullable(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({ id, index, contentHash, writerAdapter }) => {
+      const scripts = storage.getGlobalHelperScripts();
+      const target = resolveGlobalHelperScriptIndex(scripts, id, index);
+      // 同 ID 更新可能换成另一份脚本，不能沿用旧侧栏的选择。
+      if (helperContentHash(scripts[target].content) !== contentHash) {
+        throw new Error('助手脚本已更新，请刷新后重新选择。');
+      }
+      storage.saveGlobalHelperScripts(scripts.map((script, i) => {
+        if (writerAdapter && i === target) return { ...script, writerAdapter };
+        if (!script.writerAdapter || (!writerAdapter && i !== target)) return script;
+        const { writerAdapter: _, ...rest } = script;
+        return rest;
+      }));
+      return {
+        content: [{ type: 'text', text: 'writer input adapter updated' }],
         structuredContent: buildBootstrapPayload(),
       };
     },

@@ -2,8 +2,11 @@ import { randomUUID } from 'node:crypto';
 import type { SessionRuntime, TavernConfig, WriterCommitMode } from './types.js';
 import { captureTurnPersona } from './user-personas.js';
 
-export function beginTurnHandoff(session: SessionRuntime, config: TavernConfig, storyKey: string, input: string): string {
+export function beginTurnHandoff(
+  session: SessionRuntime, config: TavernConfig, storyKey: string, input: string, writerInputReplaced = false,
+): string {
   session.lastUserInputForCommit = input;
+  session.writerInputReplaced = writerInputReplaced || undefined;
   session.lastTurnPersona = captureTurnPersona(config, storyKey);
   // A new turn starts a fresh post-commit background dispatch budget.
   session.analyzerDispatchCount = 0;
@@ -52,6 +55,7 @@ export function clearStagedSubmission(session: SessionRuntime): void {
 export function clearTurnHandoff(session: SessionRuntime): void {
   clearStagedSubmission(session);
   session.lastUserInputForCommit = undefined;
+  session.writerInputReplaced = undefined;
   session.lastTurnPersona = undefined;
   session.directorOriginConversationId = undefined;
   session.pendingDirectorInput = undefined;
