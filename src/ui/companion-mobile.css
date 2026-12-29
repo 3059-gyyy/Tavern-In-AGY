@@ -280,11 +280,6 @@
   flex-wrap: wrap;
 }
 
-.app-shell.is-companion-web .story-prose {
-  font-size: var(--prose-font-size, 15px);
-  line-height: var(--prose-line-height, 1.78);
-}
-
 /* Slim single-line mobile composer + collapsible toolbar tray */
 .app-shell.is-companion-web .composer-dock {
   position: relative;

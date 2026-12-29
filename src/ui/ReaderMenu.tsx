@@ -41,7 +41,10 @@ export function ReaderMenu({ kind, inline, title, label, children }: ReaderMenuP
         onClick={event => {
           if (kind !== 'writer' && (event.target as Element).closest('button')) event.currentTarget.hidePopover();
         }}
-        onChange={kind === 'save' ? event => event.currentTarget.hidePopover() : undefined}>
+        onChange={kind === 'save' ? event => {
+          // 输入楼层范围时保持展开，选档和导入文件仍自动收起。
+          if (!(event.target instanceof HTMLInputElement && event.target.type === 'text')) event.currentTarget.hidePopover();
+        } : undefined}>
         {children}
       </div>
     </>

@@ -3,10 +3,13 @@ import { callAppTool } from '../app-rpc';
 import type { AppClient, AppToolCall, BootstrapData, StoryTurnItem } from '../app-model';
 import { ReaderIcon, ReaderMenu } from '../ReaderMenu';
 import { DeleteSlotButton } from './DeleteHistoryButton';
+import { ContextEstimate } from './ContextEstimate';
+import { TurnVisibilityRange, type ChangeVisibility } from './TurnVisibility';
 import type { ReaderControls } from './reader-controls';
 
 export interface ToolbarProps {
-  data: Pick<BootstrapData, 'config' | 'chatSlots' | 'activeChatSlot' | 'storyTurns' | 'estimatedContextTokens' | 'hiddenTurnCount'>;
+  data: Pick<BootstrapData, 'config' | 'chatSlots' | 'activeChatSlot' | 'storyTurns' | 'storyRevision' | 'panelPreview' | 'hiddenTurnCount'>;
+  changeVisibility: ChangeVisibility;
   appRef: React.RefObject<AppClient | null>;
   hasCard: boolean;
   statusMsg: string;
@@ -20,14 +23,13 @@ export interface ToolbarProps {
 }
 
 export function ReaderToolbar({
-  data, appRef, hasCard, statusMsg, setStatusMsg, callTool, handleImportChatHistory, prepareReplay,
-  handleSelectDirectorSubagent, switchingWriter, extensionMenu, companionMode, controls, onRestore,
-}: ToolbarProps & { companionMode: boolean; controls: ReaderControls; onRestore: () => void }) {
+  data, appRef, hasCard, changeVisibility, statusMsg, setStatusMsg, callTool, handleImportChatHistory, prepareReplay,
+  handleSelectDirectorSubagent, switchingWriter, extensionMenu, visible = true, companionMode, controls, onRestore,
+}: ToolbarProps & { visible?: boolean; companionMode: boolean; controls: ReaderControls; onRestore: () => void }) {
   const { canMessage, rollingBack } = controls;
   const activeSlot = data.chatSlots?.find(slot => slot.slotId === (data.activeChatSlot || 'default'));
   const activeSlotLabel = activeSlot?.label || '存档';
   const [exporting, setExporting] = React.useState(false);
-  const [hideRange, setHideRange] = React.useState('');
   async function exportChat() {
     const app = appRef.current;
     if (!app || !activeSlot || exporting) return;
@@ -129,68 +131,9 @@ export function ReaderToolbar({
             </button>
             {activeSlot && <DeleteSlotButton slot={activeSlot} disabled={controls.blockSlots}
               callTool={callTool} setStatusMsg={setStatusMsg} />}
-            <div
-              style={companionMode
-                ? { display: 'flex', flexBasis: '100%', alignItems: 'center', gap: 6, flexWrap: 'wrap' }
-                : { display: 'flex', flexDirection: 'column', gap: 4, marginTop: 4, paddingTop: 6, borderTop: '1px dashed var(--ink-border)' }}
-            >
-              <span className="muted" style={{ fontSize: companionMode ? 12.5 : 11, whiteSpace: 'nowrap' }}>
-                {companionMode ? '隐藏楼层' : '隐藏楼层（如 1-10）'}
-                {(data.hiddenTurnCount ?? 0) > 0 ? ` · 已藏 ${data.hiddenTurnCount} 楼` : ''}
-              </span>
-              <div style={{ display: 'flex', gap: companionMode ? 6 : 4, alignItems: 'center' }}>
-                <input
-                  type="text"
-                  className="input"
-                  aria-label="隐藏楼层范围"
-                  placeholder="1-10"
-                  value={hideRange}
-                  disabled={controls.blockSlots}
-                  onChange={(e) => setHideRange(e.target.value)}
-                  style={companionMode
-                    ? { width: 76, height: 32, padding: '4px 8px', fontSize: 13 }
-                    : { width: 76, height: 26, padding: '2px 6px', fontSize: 11.5 }}
-                />
-                <button
-                  type="button"
-                  className="btn composer-tool-btn"
-                  disabled={controls.blockSlots}
-                  onClick={async () => {
-                    const v = hideRange.trim();
-                    if (!v) {
-                      setStatusMsg('请输入楼层范围，如 1-10');
-                      return;
-                    }
-                    const ok = await callTool('story_app_set_hidden_turns', { range: v, hidden: true });
-                    if (ok) {
-                      setStatusMsg(`已隐藏第 ${v} 楼（不发给模型）`);
-                      setHideRange('');
-                    }
-                  }}
-                >
-                  隐藏
-                </button>
-                <button
-                  type="button"
-                  className="btn composer-tool-btn"
-                  disabled={controls.blockSlots}
-                  onClick={async () => {
-                    const v = hideRange.trim();
-                    if (!v) {
-                      setStatusMsg('请输入要恢复的楼层范围，如 1-10');
-                      return;
-                    }
-                    const ok = await callTool('story_app_set_hidden_turns', { range: v, hidden: false });
-                    if (ok) {
-                      setStatusMsg(`已取消隐藏第 ${v} 楼`);
-                      setHideRange('');
-                    }
-                  }}
-                >
-                  恢复
-                </button>
-              </div>
-            </div>
+            <TurnVisibilityRange key={JSON.stringify([data.config.activeCardId, data.activeChatSlot, data.storyRevision])}
+              count={data.hiddenTurnCount ?? 0} change={changeVisibility}
+              disabled={controls.blockVisibility || !data.storyRevision || !data.storyTurns.length} />
           </ReaderMenu>
         )}
         <button
@@ -291,24 +234,9 @@ export function ReaderToolbar({
         </ReaderMenu>
       </div>
       {!companionMode && (
-        <div
-          className="composer-status"
-          style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}
-        >
-          <span
-            title={statusMsg}
-            style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 }}
-          >
-            {statusMsg}
-          </span>
-          {typeof data.estimatedContextTokens === 'number' && (
-            <span
-              style={{ flexShrink: 0, whiteSpace: 'nowrap', opacity: 0.82 }}
-              title="当前发给模型的有效上下文估算（已排除隐藏楼层，按预设发送正则计算）"
-            >
-              {data.estimatedContextTokens.toLocaleString()} tokens
-            </span>
-          )}
+        <div className="composer-status">
+          <span className="composer-message" title={statusMsg}>{statusMsg}</span>
+          {visible && hasCard && <ContextEstimate appRef={appRef} data={data} />}
         </div>
       )}
     </div>

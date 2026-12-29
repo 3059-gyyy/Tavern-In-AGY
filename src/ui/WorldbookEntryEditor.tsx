@@ -10,19 +10,6 @@ type NativeEntry = NativeWorldInfo['entries'][string];
 
 export function entryDraft(entry: NativeEntry) {
   const keywords = (value: unknown) => Array.isArray(value) ? value.join('\n') : '';
-  const ext = entry.extensions && typeof entry.extensions === 'object' && !Array.isArray(entry.extensions)
-    ? (entry.extensions as Record<string, unknown>)
-    : {};
-  const rawPos = entry.position !== undefined ? entry.position : ext.position;
-  const position = rawPos === 0 || rawPos === 'before_char' ? 0 : rawPos === 4 || rawPos === 'in_chat' ? 4 : 1;
-  const rawDepth = typeof entry.depth === 'number' ? entry.depth : typeof ext.depth === 'number' ? ext.depth : 4;
-  const rawRole = entry.role !== undefined ? entry.role : ext.role;
-  const role = rawRole === 1 || rawRole === 'user' ? 1 : rawRole === 2 || rawRole === 'assistant' ? 2 : 0;
-  const rawOrder = typeof entry.order === 'number'
-    ? entry.order
-    : typeof entry.insertion_order === 'number'
-      ? entry.insertion_order
-      : 100;
   return {
     comment: typeof entry.comment === 'string' ? entry.comment : '',
     content: typeof entry.content === 'string' ? entry.content : '',
@@ -31,10 +18,11 @@ export function entryDraft(entry: NativeEntry) {
     disable: entry.disable === true,
     constant: entry.constant === true,
     selective: entry.selective === true,
-    position,
-    depth: String(rawDepth),
-    role,
-    order: String(rawOrder),
+    // 两种世界书都由 nativeWorldInfo 系列接口返回规范化字段，缺省深度与 assembleSessionStart 一致。
+    position: typeof entry.position === 'number' ? entry.position : 1,
+    depth: String(entry.depth ?? 0),
+    role: typeof entry.role === 'number' ? entry.role : 0,
+    order: String(entry.order ?? 100),
   };
 }
 
@@ -51,30 +39,45 @@ const entryFields = [
   'position', 'depth', 'role', 'order',
 ] as const;
 
-export function hasEntryChanges(edit: EntryEdit | null) {
-  return edit !== null && entryFields.some(field => edit.draft[field] !== edit.initial[field]);
+function changed({ draft, initial }: EntryEdit, field: keyof EntryDraft) {
+  // 切到按深度插入时一起保存界面显示的深度和角色，避免其他读取端另取缺省值。
+  if (field === 'depth' || field === 'role') {
+    return draft.position === 4 && (initial.position !== 4 || draft[field] !== initial[field]);
+  }
+  return draft[field] !== initial[field];
 }
 
-export function applyEntryDraft(entry: NativeEntry, { draft, initial }: EntryEdit): NativeEntry {
+export function hasEntryChanges(edit: EntryEdit | null) {
+  return edit !== null && entryFields.some(field => changed(edit, field));
+}
+
+function placementError(edit: EntryEdit) {
+  for (const field of ['depth', 'order'] as const) {
+    if (!changed(edit, field)) continue;
+    const value = edit.draft[field];
+    if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) {
+      return (field === 'depth' ? '深度' : '顺序') + '请填写非负整数。';
+    }
+  }
+}
+
+export function applyEntryDraft(entry: NativeEntry, edit: EntryEdit): NativeEntry {
+  const error = placementError(edit);
+  if (error) throw new Error(error);
+  const { draft } = edit;
   const next: NativeEntry = { ...entry };
   for (const field of entryFields) {
-    if (draft[field] === initial[field]) continue;
+    if (!changed(edit, field)) continue;
     if (field === 'key' || field === 'keysecondary') {
       next[field] = draft[field].split(/\r?\n/).map(keyword => keyword.trim()).filter(Boolean);
-    } else if (field === 'depth' || field === 'order') {
-      const parsed = Math.max(0, parseInt(draft[field], 10) || 0);
-      next[field] = parsed;
-      if (field === 'order' && 'insertion_order' in next) {
-        next.insertion_order = parsed;
-      }
-      if (field === 'depth' && next.extensions && typeof next.extensions === 'object' && !Array.isArray(next.extensions)) {
-        next.extensions = { ...(next.extensions as Record<string, unknown>), depth: parsed };
-      }
-    } else if (field === 'position' || field === 'role') {
-      const value = Number(draft[field]) || 0;
-      next[field] = value;
-      if (next.extensions && typeof next.extensions === 'object' && !Array.isArray(next.extensions)) {
-        next.extensions = { ...(next.extensions as Record<string, unknown>), [field]: value };
+    } else if (field === 'order') {
+      next.order = Number(draft.order);
+      if ('insertion_order' in next) next.insertion_order = next.order;
+    } else if (field === 'position' || field === 'role' || field === 'depth') {
+      next[field] = Number(draft[field]);
+      const ext = next.extensions ?? {};
+      if (typeof ext === 'object' && !Array.isArray(ext)) {
+        next.extensions = { ...ext, [field]: next[field] };
       }
     } else {
       next[field] = draft[field];
@@ -85,7 +88,7 @@ export function applyEntryDraft(entry: NativeEntry, { draft, initial }: EntryEdi
 
 interface EntryEditorProps {
   id?: string;
-  draft: EntryDraft;
+  edit: EntryEdit;
   dirty: boolean;
   loading: boolean;
   saving: boolean;
@@ -99,62 +102,48 @@ interface EntryEditorProps {
 }
 
 export function WorldbookEntryEditor({
-  id, draft, dirty, loading, saving, saved, conflict, feedback, autoFocus, onChange, onSave, onClose,
+  id, edit, dirty, loading, saving, saved, conflict, feedback, autoFocus, onChange, onSave, onClose,
 }: EntryEditorProps) {
+  const { draft } = edit;
+  const error = placementError(edit);
   return (
     <div id={id} className="prompt-inline-editor worldbook-editor">
       <fieldset className="worldbook-entry-fields" disabled={loading || saving}>
         <label>条目名称<input className="input" autoFocus={autoFocus} value={draft.comment} onChange={event => onChange({ comment: event.currentTarget.value })} /></label>
-        <div style={{ display: 'grid', gridTemplateColumns: draft.position === 4 ? '1.4fr 1fr 0.8fr 0.8fr' : '1.6fr 0.8fr', gap: 6 }}>
-          <label style={{ display: 'grid', gap: 3, fontSize: 12 }}>
+        <div className="worldbook-placement">
+          <label>
             插入位置
-            <select
-              className="input"
-              value={draft.position}
-              onChange={event => onChange({ position: Number(event.currentTarget.value) })}
-            >
+            <select className="input" value={draft.position} onChange={event => onChange({ position: Number(event.currentTarget.value) })}>
+              {![0, 1, 4].includes(edit.initial.position) && (
+                <option value={edit.initial.position}>原位置（{edit.initial.position}）</option>
+              )}
               <option value={0}>角色定义前</option>
               <option value={1}>角色定义后</option>
-              <option value={4}>按深度插入 (@D)</option>
+              <option value={4}>按深度 (@D)</option>
             </select>
           </label>
           {draft.position === 4 && (
-            <label style={{ display: 'grid', gap: 3, fontSize: 12 }}>
-              身份角色
-              <select
-                className="input"
-                value={draft.role}
-                onChange={event => onChange({ role: Number(event.currentTarget.value) })}
-              >
-                <option value={0}>系统 (System)</option>
-                <option value={1}>用户 (User)</option>
-                <option value={2}>AI (Assistant)</option>
-              </select>
-            </label>
+            <>
+              <label>
+                角色
+                <select className="input" value={draft.role} onChange={event => onChange({ role: Number(event.currentTarget.value) })}>
+                  <option value={0}>系统</option>
+                  <option value={1}>用户</option>
+                  <option value={2}>助手</option>
+                </select>
+              </label>
+              <label>
+                深度
+                <input type="number" min={0} className="input" value={draft.depth} onChange={event => onChange({ depth: event.currentTarget.value })} />
+              </label>
+            </>
           )}
-          {draft.position === 4 && (
-            <label style={{ display: 'grid', gap: 3, fontSize: 12 }}>
-              深度
-              <input
-                type="number"
-                min={0}
-                className="input"
-                value={draft.depth}
-                onChange={event => onChange({ depth: event.currentTarget.value })}
-              />
-            </label>
-          )}
-          <label style={{ display: 'grid', gap: 3, fontSize: 12 }}>
+          <label>
             顺序
-            <input
-              type="number"
-              min={0}
-              className="input"
-              value={draft.order}
-              onChange={event => onChange({ order: event.currentTarget.value })}
-            />
+            <input type="number" min={0} className="input" value={draft.order} onChange={event => onChange({ order: event.currentTarget.value })} />
           </label>
         </div>
+        {error && <div className="worldbook-feedback" role="alert">{error}</div>}
         <label>主关键词（每行一个）<textarea className="textarea worldbook-keywords" rows={2} value={draft.key} onChange={event => onChange({ key: event.currentTarget.value })} /></label>
         <label>次关键词（每行一个）<textarea className="textarea worldbook-keywords" rows={2} value={draft.keysecondary} onChange={event => onChange({ keysecondary: event.currentTarget.value })} /></label>
         <label>条目内容<textarea className="textarea" rows={5} value={draft.content} onChange={event => onChange({ content: event.currentTarget.value })} /></label>
@@ -168,7 +157,7 @@ export function WorldbookEntryEditor({
       {saved && <span className="muted" role="status">条目已保存。</span>}
       <div className="worldbook-entry-actions">
         <button type="button" className="btn btn-xs" disabled={loading || saving} onClick={onClose}>{dirty ? '取消编辑' : '关闭'}</button>
-        <button type="button" className="btn btn-xs btn-primary" disabled={!dirty || loading || saving || conflict} onClick={onSave}>{saving ? '正在保存…' : '保存条目'}</button>
+        <button type="button" className="btn btn-xs btn-primary" disabled={!dirty || loading || saving || conflict || !!error} onClick={onSave}>{saving ? '正在保存…' : '保存条目'}</button>
       </div>
     </div>
   );
@@ -236,12 +225,12 @@ export function EmbeddedWorldbookEntryEditor({ id, entryKey, load, save, onClose
 
   async function saveEntry() {
     if (!editing || editing.key !== entryKey || !snapshot || !dirty || conflict || loading || savePending.current) return;
-    const entry = applyEntryDraft(snapshot.document.entries[entryKey], editing);
-    const document = { ...snapshot.document, entries: { [entryKey]: entry } };
     savePending.current = true;
     setSaving(true);
     setSaveError('');
     try {
+      const entry = applyEntryDraft(snapshot.document.entries[entryKey], editing);
+      const document = { ...snapshot.document, entries: { [entryKey]: entry } };
       const revision = await save(document, snapshot.revision);
       const draft = entryDraft(entry);
       setSnapshot({ document, revision });
@@ -283,7 +272,7 @@ export function EmbeddedWorldbookEntryEditor({ id, entryKey, load, save, onClose
   return (
     <WorldbookEntryEditor
       id={id}
-      draft={editing.draft}
+      edit={editing}
       dirty={dirty}
       loading={loading}
       saving={saving}

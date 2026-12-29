@@ -18,6 +18,7 @@ function checkLayout() {
       flushSync(() => root.render(
         <div className={companion ? 'app-shell is-companion-web' : 'app-shell'} style={{ width }}>
           <style>{styles + mobile}</style>
+          <div className="story-prose">正文</div>
           <div className="main-scroll">
             <RuntimeSettings data={{ config }} activeCard={null} actions={actions} pendingSend={false}
               updateFlowLocked={false} writerSwitchLocked={false} handleSelectDirectorSubagent={async () => {}} />
@@ -27,6 +28,12 @@ function checkLayout() {
       const scroll = document.querySelector<HTMLElement>('.main-scroll')!;
       const controls = scroll.querySelectorAll('select, .mem-badge');
       const mode = width + '/' + companion;
+      const prose = document.querySelector<HTMLElement>('.story-prose')!;
+      const shell = prose.parentElement!;
+      shell.style.setProperty('--prose-font-size', '20px');
+      shell.style.setProperty('--prose-line-height', '1.9');
+      const computed = getComputedStyle(prose);
+      if (computed.fontSize !== '20px' || computed.lineHeight !== '38px') throw Error('reader typography ignored ' + mode);
       if (scroll.scrollWidth > scroll.clientWidth || controls.length !== 6) throw Error('settings overflow ' + mode);
       for (const control of controls) {
         const description = control.previousElementSibling!.getBoundingClientRect();

@@ -28,7 +28,7 @@ function composer({ waiting = false, companionMode = false, extMenuHasItems = fa
     toolbar: {
       extensionMenu: extMenuHasItems,
       data: { config: createDefaultConfig(), storyTurns: [] },
-      hasCard: true, statusMsg: '已同步', setStatusMsg: noop, callTool: async () => undefined,
+      changeVisibility: async () => false, hasCard: true, statusMsg: '已同步', setStatusMsg: noop, callTool: async () => undefined,
       handleImportChatHistory: noop, prepareReplay: noop, handleSelectDirectorSubagent: noop, switchingWriter: false,
     },
   };
@@ -60,6 +60,17 @@ describe('reader controls', () => {
     expect(controls).toMatchObject({
       blockSend: true, blockEnter: true, blockSlots: true, allowArrows: false,
       blockHistory: true, blockPlayerEdit: true, blockPlayerSubmit: false,
+    });
+  });
+
+  it('locks both visibility controls during edits, generation, recovery and other writes', () => {
+    expect(readerControls(idle).blockVisibility).toBe(false);
+    for (const key of ['waiting', 'editingPlayer', 'editingOpening', 'editingTurn', 'pendingSwipe',
+      'jumpingGreeting', 'rollingBack', 'updateFlowLocked', 'savingVisibility']) {
+      expect(readerControls({ ...idle, [key]: true }).blockVisibility).toBe(true);
+    }
+    expect(readerControls({ ...idle, savingVisibility: true })).toMatchObject({
+      blockSend: true, blockSlots: true, blockHistory: true, allowArrows: false,
     });
   });
 

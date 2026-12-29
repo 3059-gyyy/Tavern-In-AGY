@@ -130,8 +130,9 @@ export interface BootstrapData {
   scopedVariables?: SandboxScopedVariables;
   latestOptions: WaveOption[];
   storyTurns: StoryTurnItem[];
-  estimatedContextTokens?: number;
   hiddenTurnCount?: number;
+  hiddenChangedCount?: number;
+  hiddenChangedIndices?: number[];
   chatSlots?: ChatSlotSummary[];
   activeChatSlot?: string;
   storyRevision?: string;

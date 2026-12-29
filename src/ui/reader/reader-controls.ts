@@ -8,6 +8,7 @@ interface ReaderActivity {
   editingOpening: boolean;
   jumpingGreeting: boolean;
   pendingSwipe: boolean;
+  savingVisibility?: boolean;
 }
 
 // 这里只决定渲染时哪些操作可用。事件到达时仍需读取 sendingRef、swiping 等实时值。
@@ -17,13 +18,14 @@ export function readerControls(activity: ReaderActivity) {
     canMessage, rollingBack, updateFlowLocked, waiting, editingPlayer, editingTurn,
     editingOpening, jumpingGreeting, pendingSwipe,
   } = activity;
-  const busy = rollingBack || updateFlowLocked;
+  const busy = rollingBack || updateFlowLocked || Boolean(activity.savingVisibility);
   const blockHistory = busy || editingPlayer;
   const blockSlots = blockHistory || waiting;
   const blockSend = !canMessage || blockSlots;
   return {
     canMessage, rollingBack, waiting,
     blockHistory, blockSlots, blockSend,
+    blockVisibility: blockSlots || editingTurn || editingOpening || jumpingGreeting || pendingSwipe,
     blockDraft: !canMessage || busy,
     blockEnter: editingPlayer || rollingBack,
     blockPlayerEdit: busy || waiting || editingTurn || editingOpening || pendingSwipe,

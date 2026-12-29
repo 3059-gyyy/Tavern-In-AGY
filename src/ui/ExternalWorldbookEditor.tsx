@@ -66,12 +66,12 @@ export function ExternalWorldbookEditor({ bookName, summary, active, sortOrder =
 
   async function saveEntry() {
     if (!editing || !snapshot || !dirty || conflict || loading || savePending.current) return;
-    const entry = applyEntryDraft(snapshot.document.entries[editing.key], editing);
-    const document = { ...snapshot.document, entries: { ...snapshot.document.entries, [editing.key]: entry } };
     savePending.current = true;
     setSaving(true);
     setSaveError('');
     try {
+      const entry = applyEntryDraft(snapshot.document.entries[editing.key], editing);
+      const document = { ...snapshot.document, entries: { ...snapshot.document.entries, [editing.key]: entry } };
       const revision = await save(document, snapshot.revision);
       const draft = entryDraft(entry);
       setSnapshot({ document, revision });
@@ -160,7 +160,7 @@ export function ExternalWorldbookEditor({ bookName, summary, active, sortOrder =
                   {selected && (
                     <WorldbookEntryEditor
                       id={entryFormId}
-                      draft={editing.draft}
+                      edit={editing}
                       dirty={dirty}
                       loading={loading}
                       saving={saving}
