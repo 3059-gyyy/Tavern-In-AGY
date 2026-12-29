@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { resolveImBridgeConfig, resolveTableDatabaseConfig } from '../src/core/types.js';
+import { createDefaultStoryAnalyzerState, createEmptyChatAnalysisLorebook } from '../src/core/analyzer-engine.js';
 import { captureTableFloorSnapshot } from '../src/core/table-db-engine.js';
 import { loadActiveTableDbLorebook, loadOrCreateStoryTableDb } from '../src/agy/table-db-runner.js';
 import { TavernStorage } from '../src/core/storage.js';
@@ -171,6 +172,7 @@ describe('turn and save integrity across the host hooks', () => {
     session.scopedVariables = { chatByStoryKey: { hero: { page: 2 }, other: { private: 'other slot' } } };
     storage.saveSession(session);
     await call('story_app_edit_turn', { turnId: b.turnId, narrative: 'B 修改后' });
+    storage.saveConfig({ chatSlotNames: { hero: '图书馆支线', other: 'other slot' } });
     const { jsonl, filename } = await call('story_app_export_chat_history', { storyKey: 'hero' });
     expect(filename).toMatch(/\.jsonl$/);
     expect(jsonl).not.toContain('other slot');
@@ -185,6 +187,7 @@ describe('turn and save integrity across the host hooks', () => {
     expect(fs.readFileSync(savedPath, 'utf8')).toEqual(jsonl);
     const imported = await call('story_app_import_chat_history', { filename, jsonText: jsonl });
     expect(imported.chatVariables).toEqual({ page: 2 });
+    expect(imported.chatSlots.find((slot: any) => slot.slotId === imported.activeChatSlot)?.customName).toBe('图书馆支线');
     const key = imported.chatSlots.find((slot: any) => slot.slotId === imported.activeChatSlot).storyKey;
     expect(key).not.toBe('hero');
     const restored = log.readTurns(key);
@@ -193,6 +196,109 @@ describe('turn and save integrity across the host hooks', () => {
     log.swipeReply(key, restored[1].turnId, 'left');
     expect(log.readTurns(key)[1]).toMatchObject({ narrative: 'A', statData: { page: 1 }, thought: 'a' });
     expect((await tool('story_app_export_chat_history', { storyKey: 'hero' })).isError).toBe(true);
+  });
+
+  it('names an empty main slot, rejects stale edits and restores automatic labels', async () => {
+    const empty = (await call('story_app_bootstrap')).chatSlots[0];
+    const target = { slotId: 'default', expectedStoryKey: 'hero', expectedRevision: empty.revision, expectedName: '' };
+    const rename = 'story_app_rename_chat_slot';
+    const data = await call(rename, { ...target, name: '  北门🌸  ' });
+    expect(data.chatSlots[0]).toMatchObject({ ...empty, customName: '北门🌸', label: '北门🌸 · 0轮' });
+    expect(new TavernStorage(dataDir).getConfig().chatSlotNames).toEqual({ hero: '北门🌸' });
+    expect((await tool(rename, { ...target, name: '旧窗口' })).isError).toBe(true);
+    const named = { ...target, expectedName: '北门🌸' };
+    expect((await tool(rename, { ...named, name: '🌳'.repeat(61) })).isError).toBe(true);
+    const copy = await call('story_app_duplicate_chat_slot', named);
+    expect(copy.chatSlots[1]).toMatchObject({ customName: '北门🌸 副本', turnCount: 0 });
+    expect(copy.activeChatSlot).toBe('default');
+    log.appendTurn('hero', { narrative: '出发' });
+    expect((await tool('story_app_duplicate_chat_slot', named)).isError).toBe(true);
+    const reset = await call(rename, { ...named, expectedRevision: log.getFileRevision('hero')!.revision, name: '' });
+    expect(reset.chatSlots[0].label).toBe('存档 1 · 1轮');
+    expect(reset.chatSlots[1].label).toBe('北门🌸 副本 · 0轮');
+    storage.deleteCard('hero');
+    expect(storage.getConfig().chatSlotNames).toEqual({});
+  });
+
+  it('branches an inactive slot with independent candidate snapshots, scoped data and persistent subsystems', async () => {
+    const first = log.appendTurn('hero', { narrative: '起点', hidden: true, memorySummary: '摘要' });
+    const a = log.appendTurn('hero', { userMessage: '走', narrative: 'A', statData: { route: 1 } });
+    const snapshot = { sheets: { map: [['A']] }, lockedRowsBySheet: { map: ['a'] }, lastProcessedOrdinalBySheet: { map: 1 } };
+    log.swipeReply('hero', a.turnId, 'right', undefined, snapshot);
+    const b = log.appendTurn('hero', { userMessage: '走', narrative: 'B', statData: { route: 2 } });
+    const active = (await call('story_app_new_chat_slot')).activeChatSlot;
+    storage.saveConfig({ activeGreetingIndices: { hero: 1 }, chatLorebookIdsByStoryKey: { hero: 'shared' } });
+    const messageKey = (id: string) => JSON.stringify(['assistant', id]);
+    const session = storage.getSession('default');
+    session.scopedVariables = {
+      chatByStoryKey: { hero: { location: '北门' } }, metadataByStoryKey: { hero: { flag: true } },
+      scriptByStoryKey: { hero: { script: { opaque: a.turnId } } },
+      messageFieldsByStoryKey: { hero: { [messageKey(a.turnId)]: { note: 'A' }, '["greeting",1]': { note: '开场' } } },
+    };
+    storage.saveSession(session);
+    const tables = loadOrCreateStoryTableDb(storage, 'hero', 'hero');
+    captureTableFloorSnapshot(tables, 2);
+    storage.saveStoryTableDatabase('hero', tables);
+    storage.saveStoryDirectorState('hero', {
+      anchor: 0, nextDirectorFloor: 9, lastDirectorFloor: 1, directive: '沿河走', history: [], updatedAt: first.createdAt,
+    });
+    storage.saveStoryAnalyzerState('hero', { ...createDefaultStoryAnalyzerState('hero', 'hero'), bookmarks: { map: 2 } });
+    storage.saveChatAnalysisLorebook('hero', createEmptyChatAnalysisLorebook('hero', '旅人'));
+    const args = { slotId: 'default', expectedStoryKey: 'hero', expectedRevision: log.getFileRevision('hero')!.revision };
+    const copy = await call('story_app_duplicate_chat_slot', args);
+    expect(copy.activeChatSlot).toBe(active);
+    const slotId = copy.duplicatedSlotId;
+    const key = copy.chatSlots.find((slot: {slotId: string}) => slot.slotId === slotId).storyKey;
+    expect(storage.getConfig().activeGreetingIndices?.[key]).toBe(1);
+    expect(storage.getConfig().chatLorebookIdsByStoryKey?.[key]).toBe('shared');
+    expect(storage.getStoryTableDatabase(key)).toEqual({ ...tables, storyKey: key });
+    expect(storage.getStoryDirectorState(key)?.directive).toBe('沿河走');
+    expect(storage.getStoryAnalyzerState(key)).toMatchObject({ storyKey: key, bookmarks: { map: 2 } });
+    expect(storage.getChatAnalysisLorebook(key)?.id).toBe('chat-analysis-' + key);
+    const opened = await call('story_app_switch_chat_slot', { slotId });
+    expect(opened).toMatchObject({
+      statData: { route: 2 }, chatVariables: { location: '北门' }, chatMetadata: { flag: true }, hiddenTurnCount: 1,
+      scopedVariables: { script: { script: { opaque: a.turnId } } },
+    });
+    const [start, branch] = log.readTurns(key);
+    expect(start.turnId).not.toBe(first.turnId);
+    expect(start).toMatchObject({ hidden: true, memorySummary: '摘要' });
+    expect(branch.turnId).not.toBe(b.turnId);
+    expect(log.swipeReply(key, branch.turnId, 'left')).toMatchObject({ changed: true, tables: snapshot });
+    const restored = log.readTurns(key)[1];
+    expect(restored).toMatchObject({ narrative: 'A', statData: { route: 1 } });
+    expect(opened.messageFields).toEqual({ [messageKey(restored.turnId)]: { note: 'A' }, '["greeting",1]': { note: '开场' } });
+    await call('story_app_set_chat_variables', { cardId: 'hero', chatSlot: slotId,
+      previous: { location: '北门' }, variables: { location: '南门' } });
+    expect(storage.getSession('default').scopedVariables?.chatByStoryKey?.hero).toEqual({ location: '北门' });
+    expect(log.readTurns('hero')[1]).toEqual(b);
+    await call('story_app_delete_chat_slot', { slotId });
+    expect(storage.getConfig().chatSlotNames?.[key]).toBeUndefined();
+    expect(storage.getConfig().activeGreetingIndices).toEqual({ hero: 1 });
+    expect(storage.getStoryTableDatabase('hero')).toEqual(tables);
+    expect(storage.getStoryTableDatabase(key)).toBeNull();
+    expect(storage.getSession('default').scopedVariables).toEqual(session.scopedVariables);
+  });
+
+  it('refuses incomplete or invalid source snapshots without leaving a partial branch', async () => {
+    const target = { slotId: 'default', expectedStoryKey: 'hero' };
+    const copy = 'story_app_duplicate_chat_slot';
+    expect((await tool(copy, { ...target, expectedStoryKey: 'another' })).isError).toBe(true);
+    expect((await tool(copy, { slotId: 'gone', expectedStoryKey: 'hero__slot_gone' })).isError).toBe(true);
+    const turn = log.appendTurn('hero', { userMessage: '走', narrative: '原始' });
+    const session = storage.getSession('default');
+    storage.saveSession({ ...session, stagedSidePaneInputAt: Date.now() });
+    expect((await tool(copy, target)).isError).toBe(true);
+    storage.saveSession(session);
+    log.swipeReply('hero', turn.turnId, 'right');
+    expect((await tool(copy, target)).isError).toBe(true);
+    log.swipeReply('hero', null, 'restore', turn.turnId);
+    storage.saveChatAnalysisLorebook('hero', createEmptyChatAnalysisLorebook('hero', '旅人'));
+    fs.writeFileSync(path.join(dataDir, 'chat-lorebooks', 'hero.json'), '{');
+    expect((await tool(copy, target)).isError).toBe(true);
+    expect(log.listSlots('hero')).toHaveLength(1);
+    expect(log.readTurns('hero')).toEqual([turn]);
+    expect(fs.readdirSync(path.join(dataDir, 'stories')).sort()).toEqual(['hero.jsonl', 'hero.jsonl.swipes']);
   });
 
   it('rejects stale slot deletion, removes from floor one and clears only the confirmed default slot', async () => {

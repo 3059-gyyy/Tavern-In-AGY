@@ -25,6 +25,7 @@ export function registerMediaActions(deps: Dependencies) {
       greetings: [card.firstMessage, ...(card.alternateGreetings ?? [])],
       greetingIndex: config.activeGreetingIndices?.[key] ?? 0, turns,
       choices: deps.storyLog.exportReplyChoices(key, turns),
+      slotName: config.chatSlotNames?.[key],
       variables: storage.getSession(DEFAULT_SESSION_ID).scopedVariables?.chatByStoryKey?.[key],
     });
     const filename = `chat-${sanitizeExportFilename(card.name).slice(0, 60)}-${Date.now()}.jsonl`;

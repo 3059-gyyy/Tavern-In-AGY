@@ -533,6 +533,19 @@ body {
   gap: 8px;
 }
 
+.slot-row {
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+  border-bottom: 1px solid var(--ink-border);
+  padding-bottom: 8px;
+}
+.slot-row:last-child { border: 0; padding-bottom: 0; }
+.slot-row-actions { display: flex; flex-wrap: wrap; gap: 4px; margin-left: auto; }
+.slot-row .btn, .slot-dialog .btn { flex: none; }
+.slot-dialog { width: min(22rem, 92vw); overflow-wrap: anywhere; }
+.slot-dialog form { display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr); }
+.slot-dialog .row .muted { flex: 1; }
+
 .runtime-setting-row {
   flex-direction: column;
   align-items: flex-start;
@@ -615,6 +628,7 @@ body {
 }
 
 .composer-toolbar-group {
+  min-width: 0;
   display: flex;
   flex-wrap: wrap;
   gap: 5px;

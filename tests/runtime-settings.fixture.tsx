@@ -20,7 +20,10 @@ function checkLayout() {
           <style>{styles + mobile}</style>
           <div className="story-prose">正文</div>
           <div className="main-scroll">
-            <RuntimeSettings data={{ config }} activeCard={null} actions={actions} pendingSend={false}
+            <RuntimeSettings data={{ config, chatSlots: ['default', '2'].map(slotId => ({
+              slotId, storyKey: 'hero' + slotId, label: 'LongBranch'.repeat(6) + ' · 100轮',
+              turnCount: 100, updatedAt: '', revision: 'v1',
+            })) }} activeCard={{ name: '角色' }} actions={actions} pendingSend={false}
               updateFlowLocked={false} writerSwitchLocked={false} handleSelectDirectorSubagent={async () => {}} />
           </div>
         </div>,
@@ -35,6 +38,9 @@ function checkLayout() {
       const computed = getComputedStyle(prose);
       if (computed.fontSize !== '20px' || computed.lineHeight !== '38px') throw Error('reader typography ignored ' + mode);
       if (scroll.scrollWidth > scroll.clientWidth || controls.length !== 6) throw Error('settings overflow ' + mode);
+      for (const row of scroll.querySelectorAll('.slot-row')) {
+        if (row.scrollWidth > row.clientWidth + 1) throw Error('slot name overflow ' + mode);
+      }
       for (const control of controls) {
         const description = control.previousElementSibling!.getBoundingClientRect();
         const rect = control.getBoundingClientRect();

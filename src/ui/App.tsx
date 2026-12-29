@@ -705,7 +705,7 @@ export function AppView() {
             storyRevision: scope ? sc.storyRevision : prev.storyRevision,
             chatSlots: scope && sc.storyRevision && turn
               ? prev.chatSlots?.map((slot, index) => slot.slotId === scope.chatSlot
-                ? chatSlotSummary(index + 1, slot.slotId, slot.storyKey, turn.index, turn.createdAt, sc.storyRevision)
+                ? chatSlotSummary(index + 1, slot.slotId, slot.storyKey, turn.index, turn.createdAt, sc.storyRevision, slot.customName)
                 : slot)
               : prev.chatSlots,
             storyTurns: nextTurns.length > 200 ? nextTurns.slice(-200) : nextTurns,
@@ -1075,7 +1075,11 @@ export function AppView() {
         (name === 'story_app_import_card' && (args.setActive || args.replaceCardId === cardKey)) ||
         (name === 'story_app_delete_asset' && args.kind === 'card' && args.id === cardKey)
       );
-      if (hasManagedExtensions && cardKey && (leavingCard || name === 'story_app_new_chat_slot' ||
+      const copyingActiveSlot = name === 'story_app_duplicate_chat_slot' && args.slotId === slotKey;
+      if (copyingActiveSlot) {
+        await scoped.flushForCopy();
+        await metadata.flushBeforeSwitch();
+      } else if (hasManagedExtensions && cardKey && (leavingCard || name === 'story_app_new_chat_slot' ||
           name === 'story_app_import_chat_history' ||
           (name === 'story_app_switch_chat_slot' && args.slotId !== slotKey))) {
         await metadata.flushBeforeSwitch();
@@ -1111,6 +1115,13 @@ export function AppView() {
       if (sc && sc.config) {
         if (name === 'story_app_bootstrap' || name === 'story_app_replace_worldbook' || name === 'story_app_save_worldinfo' || name.includes('lorebook') || name.startsWith('story_app_import_') || name.startsWith('story_app_delete_')) {
           worldbookCacheRef.current.clear();
+        }
+        if (name === 'story_app_rename_chat_slot' || name === 'story_app_duplicate_chat_slot') {
+          // 两个动作都不切档。只替换列表，避免让较早的正文快照重置翻页、编辑状态或新收到的楼层。
+          setData(prev => prev && prev.config.activeCardId === sc.config.activeCardId
+            ? { ...prev, chatSlots: sc.chatSlots }
+            : prev);
+          return sc;
         }
         if (name === 'story_app_set_hidden_turns') {
           const current = latestDataForProxyRef.current;
@@ -2473,15 +2484,22 @@ export function AppView() {
       if (result.isError) throw new Error(result.content?.find(item => item.type === 'text')?.text || '变量保存失败');
       const currentStat = result.structuredContent?.statData as Record<string, unknown> | undefined;
       if (origin?.messageVariables && newestTurnId && currentStat) savedSnapshots.set(newestTurnId, currentStat);
-      if (!currentStat || version !== statWriteVersion.current) return;
+      const { previousRevision, storyRevision } = result.structuredContent ?? {};
+      if (!currentStat || (version !== statWriteVersion.current && !storyRevision)) return;
       setData(prev => {
         const card = prev?.cards.find(item => item.id === prev.config.activeCardId);
         if (!prev || (prev.config.activeCardId || 'default') !== expected.cardId ||
             (prev.activeChatSlot || 'default') !== expected.chatSlot ||
             (prev.storyTurns.at(-1)?.turnId ?? null) !== expected.turnId ||
             (card?.activeGreetingIndex ?? 0) !== expected.greetingIndex) return prev;
-        if (stableStringify(prev.statData ?? {}) === stableStringify(currentStat)) return prev;
-        return { ...prev, statData: currentStat };
+        // 脚本改楼层变量会重写当前记录。只衔接本窗口已知的版本，避免把别处的正文改动误当成已读取。
+        const advance = typeof storyRevision === 'string' && previousRevision === prev.storyRevision;
+        const next = advance ? {
+          ...prev, storyRevision, chatSlots: prev.chatSlots?.map(slot =>
+            slot.slotId === expected.chatSlot ? { ...slot, revision: storyRevision } : slot),
+        } : prev;
+        if (version !== statWriteVersion.current || stableStringify(prev.statData ?? {}) === stableStringify(currentStat)) return next;
+        return { ...next, statData: currentStat };
       });
     }).catch(error => setStatusMsg(error instanceof Error ? error.message : '变量保存失败'));
   }, [cardKey, slotKey, newestTurnId, greetingIndex, savedSnapshots, readOnly]);
@@ -3757,6 +3775,7 @@ export function AppView() {
               {stateSubTab === 'runtime' && (
                 <RuntimeSettings
                   data={data} activeCard={activeCard} actions={settingsActions}
+                  blockSlotChanges={controls.blockVisibility}
                   pendingSend={Boolean(pendingSend)} updateFlowLocked={updateFlowLocked}
                   writerSwitchLocked={Boolean(pendingSend) || enhancedConfirmBusy || subagentSwitching}
                   handleSelectDirectorSubagent={handleSelectDirectorSubagent}

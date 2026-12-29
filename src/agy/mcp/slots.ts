@@ -1,4 +1,8 @@
 import { z } from 'zod';
+import {
+  CHAT_SLOT_NAME_LIMIT, duplicateSlotName, normalizeChatSlotName, slotMetadataPatch, updateSlotVariables,
+} from '../../core/chat-slots.js';
+import type { TavernConfig } from '../../core/types.js';
 import { resolveStoryKey } from '../../core/story-log.js';
 import { DEFAULT_SESSION_ID, getActiveStoryKey, type ActionContext } from './context.js';
 import { APP_ONLY_META } from './registry.js';
@@ -7,6 +11,13 @@ type Dependencies = Pick<
   ActionContext,
   'registerAppAction' | 'storage' | 'storyLog' | 'getHeavySubsystems' | 'buildBootstrapPayload' | 'syncSessionToStoryKey' | 'ensureEjsReadyForActiveOpening'
 >;
+
+const slotTarget = z.object({
+  slotId: z.string().min(1),
+  expectedStoryKey: z.string().min(1),
+  expectedRevision: z.string().optional(),
+  expectedName: z.string().optional(),
+});
 
 export function registerSlotActions(deps: Dependencies) {
   const {
@@ -150,11 +161,11 @@ export function registerSlotActions(deps: Dependencies) {
       const target = slotId || 'default';
       // Reject unknown slot ids instead of persisting them: a stale id in `activeChatSlots` would
       // point every later read at a file that does not exist.
-      const knownSlots = storyLog.listSlots(
+      const knownSlots = storyLog.listSlotIds(
         config.activeCardId,
         config.activeChatSlots?.[config.activeCardId] || 'default',
       );
-      if (!knownSlots.some((s) => s.slotId === target)) {
+      if (!knownSlots.includes(target)) {
         return {
           content: [{ type: 'text', text: `slot not found: ${target}` }],
           structuredContent: buildBootstrapPayload(),
@@ -175,6 +186,84 @@ export function registerSlotActions(deps: Dependencies) {
         content: [{ type: 'text', text: `switched to slot ${target}` }],
         structuredContent: buildBootstrapPayload(),
       };
+    },
+  );
+
+  function resolveTarget(args: z.infer<typeof slotTarget>) {
+    const config = storage.getConfig();
+    const cardId = config.activeCardId;
+    if (!cardId) throw new Error('请先选择角色卡。');
+    const storyKey = resolveStoryKey(cardId, args.slotId);
+    const slotIds = storyLog.listSlotIds(cardId);
+    const position = slotIds.indexOf(args.slotId) + 1;
+    const stamp = storyLog.getFileRevision(storyKey);
+    if (!position || !stamp || storyKey !== args.expectedStoryKey || (!stamp.exists && args.slotId !== 'default') ||
+        (args.expectedRevision !== undefined && stamp.revision !== args.expectedRevision) ||
+        (args.expectedName !== undefined && (config.chatSlotNames?.[storyKey] ?? '') !== args.expectedName) ||
+        (storyKey === getActiveStoryKey(config) && deps.getHeavySubsystems().imDispatcher.isDirectorBusy(storage))) {
+      throw new Error('存档已变化或正在生成，请刷新后重新确认。');
+    }
+    return { cardId, config, storyKey, revision: stamp.revision, slotIds, position };
+  }
+
+  registerAppAction(
+    'story_app_rename_chat_slot',
+    {
+      title: 'Rename Playthrough Chat Slot',
+      description: 'Change only the display name of an existing slot. An empty name restores the default label.',
+      inputSchema: { ...slotTarget.shape, name: z.string() },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const { storyKey, config } = resolveTarget(args);
+      if (Array.from(args.name.trim()).length > CHAT_SLOT_NAME_LIMIT) throw new Error(`存档名称最多 ${CHAT_SLOT_NAME_LIMIT} 个字`);
+      const name = normalizeChatSlotName(args.name);
+      const chatSlotNames = { ...config.chatSlotNames };
+      if (name) chatSlotNames[storyKey] = name;
+      else delete chatSlotNames[storyKey];
+      storage.saveConfig({ chatSlotNames });
+      return { content: [], structuredContent: buildBootstrapPayload() };
+    },
+  );
+
+  registerAppAction(
+    'story_app_duplicate_chat_slot',
+    {
+      title: 'Duplicate Playthrough Chat Slot',
+      description: 'Copy a saved playthrough and its per-story data into a new independent slot without switching.',
+      inputSchema: slotTarget.shape,
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const { cardId, storyKey: source, revision } = resolveTarget(args);
+      const { slotId, storyKey, turnIds } = storyLog.duplicateSlot(cardId, source);
+      let copiedData = false;
+      let copiedVariables = false;
+      try {
+        storage.duplicateStoryData(source, storyKey);
+        copiedData = true;
+        // 大存档复制期间其他窗口可能提交新楼。最后核对源版本并重读配置，绝不切走当前对话。
+        const { config, slotIds, position } = resolveTarget({ ...args, expectedRevision: revision });
+        const names = slotIds.map(id => config.chatSlotNames?.[resolveStoryKey(cardId, id)]);
+        const session = storage.getSession(DEFAULT_SESSION_ID, true);
+        if (updateSlotVariables(session.scopedVariables, storyKey, { source, turnIds })) {
+          storage.saveSession(session);
+          copiedVariables = true;
+        }
+        storage.saveConfig({
+          ...slotMetadataPatch(config, storyKey, source),
+          chatSlotNames: { ...config.chatSlotNames, [storyKey]: duplicateSlotName(position, names) },
+        });
+      } catch (error) {
+        storyLog.deleteSlot(storyKey);
+        if (copiedData) storage.deleteStoryData(storyKey);
+        if (copiedVariables) {
+          const session = storage.getSession(DEFAULT_SESSION_ID, true);
+          if (updateSlotVariables(session.scopedVariables, storyKey)) storage.saveSession(session);
+        }
+        throw error;
+      }
+      return { content: [], structuredContent: { ...buildBootstrapPayload(), duplicatedSlotId: slotId } };
     },
   );
 
@@ -200,41 +289,20 @@ export function registerSlotActions(deps: Dependencies) {
         throw new Error('存档已变化或正在生成，请刷新后重新确认。');
       }
       storyLog.deleteSlot(storyKey);
-      storage.deleteChatAnalysisLorebook(storyKey);
-      storage.deleteStoryAnalyzerState(storyKey);
-      storage.deleteStoryDirectorState(storyKey);
-      storage.deleteStoryTableDatabase(storyKey);
-      const sessionForCleanup = storage.getSession(DEFAULT_SESSION_ID);
-      if (sessionForCleanup.scopedVariables) {
-        let cleaned = false;
-        if (sessionForCleanup.scopedVariables.chatByStoryKey && storyKey in sessionForCleanup.scopedVariables.chatByStoryKey) {
-          delete sessionForCleanup.scopedVariables.chatByStoryKey[storyKey];
-          cleaned = true;
-        }
-        if (sessionForCleanup.scopedVariables.messageFieldsByStoryKey?.[storyKey]) {
-          delete sessionForCleanup.scopedVariables.messageFieldsByStoryKey[storyKey];
-          cleaned = true;
-        }
-        if (sessionForCleanup.scopedVariables.metadataByStoryKey?.[storyKey]) {
-          delete sessionForCleanup.scopedVariables.metadataByStoryKey[storyKey];
-          cleaned = true;
-        }
-        if (sessionForCleanup.scopedVariables.scriptByStoryKey && storyKey in sessionForCleanup.scopedVariables.scriptByStoryKey) {
-          delete sessionForCleanup.scopedVariables.scriptByStoryKey[storyKey];
-          cleaned = true;
-        }
-        if (cleaned) storage.saveSession(sessionForCleanup);
-      }
+      storage.deleteStoryData(storyKey);
+      const session = storage.getSession(DEFAULT_SESSION_ID);
+      if (updateSlotVariables(session.scopedVariables, storyKey)) storage.saveSession(session);
       const currentSlot = config.activeChatSlots?.[config.activeCardId] || 'default';
-      let next = config;
-      if (currentSlot === slotId) {
-        next = storage.saveConfig({
-          activeChatSlots: {
-            ...(config.activeChatSlots ?? {}),
-            [config.activeCardId]: 'default',
-          },
-        });
+      const patch: Partial<TavernConfig> = {};
+      if (slotId !== 'default') {
+        const chatSlotNames = { ...config.chatSlotNames };
+        delete chatSlotNames[storyKey];
+        Object.assign(patch, slotMetadataPatch(config, storyKey), { chatSlotNames });
       }
+      if (currentSlot === slotId) {
+        patch.activeChatSlots = { ...config.activeChatSlots, [config.activeCardId]: 'default' };
+      }
+      const next = Object.keys(patch).length ? storage.saveConfig(patch) : config;
       if (currentSlot === slotId) syncSessionToStoryKey(next, getActiveStoryKey(next));
       return {
         content: [{ type: 'text', text: `deleted slot ${slotId}` }],

@@ -952,7 +952,7 @@ function getActiveStoryRevision(config: TavernConfig) {
 
 function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?: boolean }) {
   // Inactive personas are private to the dedicated app action, not every bootstrap.
-  const { userPersonas: _omitPersonas, ...config } = storage.getConfig();
+  const { userPersonas: _omitPersonas, chatSlotNames, ...config } = storage.getConfig();
   // Stamp before reading so a concurrent append cannot give old text a new revision.
   const observedStory = opts?.slimForPanelOpen ? undefined : getActiveStoryRevision(config);
   const cardSummaries = storage.listCardSummaries();
@@ -963,7 +963,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
   const session = storage.getSession(DEFAULT_SESSION_ID);
   const cardId = config.activeCardId || 'default';
   const configuredSlot = config.activeChatSlots?.[cardId] || 'default';
-  const chatSlots = config.activeCardId ? storyLog.listSlots(config.activeCardId, configuredSlot) : [];
+  const chatSlots = config.activeCardId ? storyLog.listSlots(config.activeCardId, configuredSlot, chatSlotNames) : [];
   // Fall back to 'default' when the configured slot file is gone (manual delete / stale config),
   // otherwise the UI <select> would point at a non-existent option and render blank.
   const activeChatSlot =

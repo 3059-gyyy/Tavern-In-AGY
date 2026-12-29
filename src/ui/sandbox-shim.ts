@@ -1420,7 +1420,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         widgetId: WID,
         type: 'tavern:updateScopedVars',
         scope: scope,
-        target: scope === 'chat' ? statWriteScope() : undefined,
+        target: scope === 'chat' || scope === 'script' ? statWriteScope() : undefined,
         scriptId: scriptId,
         data: cloneDeep(data || {}),
       }, '*');

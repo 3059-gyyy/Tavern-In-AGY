@@ -1,4 +1,5 @@
 import React from 'react';
+import { SlotActions } from '../reader/SlotActions';
 import { DeleteSlotButton } from '../reader/DeleteHistoryButton';
 import type { BootstrapData } from '../app-model';
 import type { SettingsActions } from './useSettingsDrafts';
@@ -8,13 +9,14 @@ interface RuntimeSettingsProps {
   activeCard: Pick<BootstrapData['cards'][number], 'name'> | null;
   actions: Pick<SettingsActions, 'callTool' | 'setStatusMsg'>;
   pendingSend: boolean;
+  blockSlotChanges?: boolean;
   updateFlowLocked: boolean;
   writerSwitchLocked: boolean;
   handleSelectDirectorSubagent: (value: string) => Promise<void>;
 }
 
 export function RuntimeSettings({
-  data, activeCard, actions, pendingSend, updateFlowLocked, writerSwitchLocked, handleSelectDirectorSubagent,
+  data, activeCard, actions, pendingSend, blockSlotChanges, updateFlowLocked, writerSwitchLocked, handleSelectDirectorSubagent,
 }: RuntimeSettingsProps) {
   const { callTool, setStatusMsg } = actions;
   const slotsLocked = pendingSend || updateFlowLocked;
@@ -22,7 +24,7 @@ export function RuntimeSettings({
     <>
       {activeCard && (data.chatSlots?.length ?? 0) > 0 && (
         <div className="card-box">
-          <div className="row">
+          <div className="row slot-row">
             <strong>多周目存档管理（{activeCard.name}）</strong>
             <button
               className="btn btn-xs btn-primary"
@@ -38,12 +40,12 @@ export function RuntimeSettings({
           {(data.chatSlots ?? []).map((slot) => {
             const isCurrent = (data.activeChatSlot || 'default') === slot.slotId;
             return (
-              <div key={slot.slotId} className="row">
+              <div key={slot.storyKey} className="row slot-row">
                 <span className={isCurrent ? '' : 'muted'}>
                   {isCurrent ? '● ' : ''}
                   {slot.label}
                 </span>
-                <div style={{ display: 'flex', gap: 4 }}>
+                <div className="slot-row-actions">
                   {!isCurrent && (
                     <button
                       className="btn btn-xs"
@@ -55,6 +57,8 @@ export function RuntimeSettings({
                       切换
                     </button>
                   )}
+                  <SlotActions slot={slot} disabled={slotsLocked || Boolean(blockSlotChanges)}
+                    callTool={callTool} setStatusMsg={setStatusMsg} />
                   <DeleteSlotButton slot={slot} disabled={slotsLocked} callTool={callTool} setStatusMsg={setStatusMsg} />
                 </div>
               </div>

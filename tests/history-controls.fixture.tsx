@@ -20,12 +20,29 @@ const boot = {
 };
 const calls: any[] = [];
 const visibility: any[] = [];
+const slotOps: any[] = [];
+let releaseWrite: () => void;
+const variableGate = new Promise<void>(resolve => { releaseWrite = resolve; });
 let client: App;
 const host = {
   async connect(this: App) { client = this; }, async close() {}, getHostCapabilities() { return { message: {} }; },
   getHostContext() { return {}; }, async sendSizeChanged() {},
   async callServerTool(req: any) {
     const { action, params } = req.arguments;
+    if (action === 'story_app_rename_chat_slot' || action === 'story_app_duplicate_chat_slot') {
+      slotOps.push({ action, ...params });
+      const current = { ...boot.chatSlots[0], customName: params.name ?? params.expectedName, label: '夜航 · 2轮' };
+      const copy = { ...current, slotId: 'copy', storyKey: 'hero__slot_copy', label: '夜航 副本 · 2轮' };
+      const duplicate = action === 'story_app_duplicate_chat_slot';
+      return { structuredContent: {
+        ...boot, duplicatedSlotId: duplicate ? copy.slotId : undefined, chatSlots: duplicate ? [current, copy] : [current],
+      } };
+    }
+    if (action === 'story_app_set_scoped_vars' && params.data?.count === 44) {
+      slotOps.push({ action, ...params });
+      await variableGate;
+      return { content: [] };
+    }
     if (action === 'story_app_set_hidden_turns') {
       visibility.push(params);
       const hidden = params.hidden;
@@ -98,6 +115,33 @@ async function run() {
   const context = () => (window as any).SillyTavern.getContext();
   const old = context();
   if (old.chatMetadata.note !== 'from old chat') throw Error('missing metadata');
+  menu.click();
+  button('重命名').click();
+  await until(() => document.querySelector('dialog[open] input'));
+  const name = document.querySelector<HTMLInputElement>('dialog[open] input')!;
+  const typeName = (text: string) => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(name, text);
+    name.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  typeName('字'.repeat(61));
+  await until(() => button('保存名称').disabled);
+  typeName(' 夜航 ');
+  await until(() => !button('保存名称').disabled);
+  button('保存名称').click();
+  await until(() => !document.querySelector('dialog[open]') && menu.textContent?.includes('夜航'));
+  if (slotOps[0].name !== '夜航' || slotOps[0].expectedStoryKey !== 'hero' || slotOps[0].expectedName !== '') throw Error('rename target');
+  for (const scope of ['chat', 'script']) {
+    window.dispatchEvent(new MessageEvent('message', { data: { type: 'tavern:updateScopedVars', scope, data: { count: 44 } } }));
+  }
+  menu.click();
+  button('复制存档').click();
+  await until(() => slotOps.length >= 3);
+  await new Promise(resolve => setTimeout(resolve, 50));
+  if (slotOps.length !== 3 || slotOps.slice(1).some(op => op.action !== 'story_app_set_scoped_vars')) throw Error('copied before variable writes');
+  releaseWrite();
+  await until(() => document.querySelectorAll('[aria-label="当前存档"] option').length === 2);
+  if (slotOps[3].action !== 'story_app_duplicate_chat_slot' || slotOps[3].expectedName !== '夜航' ||
+      slotOps[3].expectedRevision !== 'v1' || !menu.textContent?.includes('夜航 · 2轮')) throw Error('copy switched current slot');
   // 正文提交只回传增量，清空对话前也应看到最新轮数和版本。
   await client.ontoolresult!({ structuredContent: {
     delta: true, storyScope: { cardId: 'hero', chatSlot: 'default', previousRevision: 'v1' },
@@ -107,7 +151,7 @@ async function run() {
   menu.click();
   button('清空记录').click();
   await until(() => button('确认清空记录'));
-  if (!document.querySelector('dialog[open]')?.textContent?.includes('3轮')) throw Error('slot count stayed stale');
+  if (!document.querySelector('dialog[open]')?.textContent?.includes('夜航 · 3轮')) throw Error('slot count stayed stale');
   for (const scope of ['chat', 'script']) {
     window.dispatchEvent(new MessageEvent('message', { data: { type: 'tavern:updateScopedVars', scope, data: { count: 43 } } }));
   }

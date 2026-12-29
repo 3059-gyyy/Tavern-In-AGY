@@ -99,16 +99,23 @@ export function registerVariableActions(deps: Dependencies) {
       if (messageVariables && !expected) {
         return { isError: true, content: [{ type: 'text', text: 'Message writes require the active card, slot and turn.' }] };
       }
+      let revisions: { previousRevision: string; storyRevision: string } | undefined;
       if (expected) {
         const config = storage.getConfig();
         const cardId = config.activeCardId || 'default';
         const chatSlot = config.activeChatSlots?.[cardId] || 'default';
         const storyKey = getActiveStoryKey(config);
+        const previousRevision = receiptOnly && messageVariables && expected.turnId
+          ? storyLog.getFileRevision(storyKey)?.revision : undefined;
         const card = config.activeCardId ? storage.getCard(config.activeCardId) : undefined;
         const greetingIndex = Math.max(0, Math.min(card?.alternateGreetings?.length ?? 0, config.activeGreetingIndices?.[storyKey] ?? 0));
         if (cardId !== expected.cardId || chatSlot !== expected.chatSlot || greetingIndex !== expected.greetingIndex ||
             !storyLog.checkLatestSnapshot(storyKey, expected.turnId, messageVariables ? statData : undefined)) {
           return { isError: true, content: [{ type: 'text', text: '楼层或存档已切换，已取消过期的变量写入' }] };
+        }
+        if (previousRevision) {
+          const storyRevision = storyLog.getFileRevision(storyKey)?.revision;
+          if (storyRevision && storyRevision !== previousRevision) revisions = { previousRevision, storyRevision };
         }
       }
       const session = storage.getSession(DEFAULT_SESSION_ID);
@@ -118,7 +125,7 @@ export function registerVariableActions(deps: Dependencies) {
       }
       return {
         content: [{ type: 'text', text: 'stat_data saved' }],
-        structuredContent: receiptOnly ? { statData: readableMvuData(statData) } : buildBootstrapPayload(),
+        structuredContent: receiptOnly ? { statData: readableMvuData(statData), ...revisions } : buildBootstrapPayload(),
       };
     },
   );

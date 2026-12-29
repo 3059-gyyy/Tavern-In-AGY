@@ -134,6 +134,7 @@ export interface BootstrapData {
   hiddenChangedCount?: number;
   hiddenChangedIndices?: number[];
   chatSlots?: ChatSlotSummary[];
+  duplicatedSlotId?: string;
   activeChatSlot?: string;
   storyRevision?: string;
   globalRegexScripts?: RegexSummary[];

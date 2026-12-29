@@ -48,6 +48,8 @@ export function useScopedVariables(
     >
   >(new Map());
   const scopedPersistTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  // 复制分支要等最后一批聊天和脚本变量落盘，包括防抖计时器刚触发的请求。
+  const slotWrites = useRef(new Map<string, Promise<boolean>>());
   const persistScopedBucket = useCallback(
     (
       bucketKey: string,
@@ -60,12 +62,15 @@ export function useScopedVariables(
       },
     ) => {
       const app = appRef.current;
+      const target = scopedTargetRef.current;
+      const perSlot = entry.scope === 'chat' || entry.scope === 'script';
       if (!app) return;
       // Oversized payloads are dropped BEFORE they reach the MCP tool: the tool call would be
       // rejected server-side anyway, but marking it persisted here stops the 1500ms debounce from
       // retrying (and re-warning) forever while a card keeps ticking.
       if (entry.json.length > MAX_SCOPED_VARS_JSON_CHARS) {
         scopedPersistedJsonRef.current.set(bucketKey, entry.json);
+        if (perSlot) slotWrites.current.set(bucketKey, Promise.resolve(false));
         if (!scopedOversizeWarned.has(bucketKey)) {
           scopedOversizeWarned.add(bucketKey);
           console.warn(
@@ -75,34 +80,40 @@ export function useScopedVariables(
         return;
       }
       scopedPersistedJsonRef.current.set(bucketKey, entry.json);
-      callAppTool(app, 'story_app_set_scoped_vars', {
+      const write = callAppTool(app, 'story_app_set_scoped_vars', {
         scope: entry.scope,
         ...(entry.scriptId ? { scriptId: entry.scriptId } : {}),
         cardId: entry.target.cardId,
         chatSlot: entry.target.chatSlot,
         presetId: entry.target.presetId,
         data: entry.data,
-      })
-        .catch(() => {
-          // Allow retry on next mutation if transient IPC failure occurred
-          if (scopedPersistedJsonRef.current.get(bucketKey) === entry.json) {
-            scopedPersistedJsonRef.current.delete(bucketKey);
-          }
-        });
+      }).then(result => !result.isError, () => false).then(saved => {
+        if (!saved && scopedTargetRef.current === target && scopedPersistedJsonRef.current.get(bucketKey) === entry.json) {
+          scopedPersistedJsonRef.current.delete(bucketKey);
+          if (perSlot && !scopedPendingRef.current.has(bucketKey)) scopedPendingRef.current.set(bucketKey, entry);
+        }
+        return saved;
+      });
+      if (perSlot) slotWrites.current.set(bucketKey, write);
     },
     [],
   );
 
-  const flushPendingScopedVars = useCallback(() => {
-    scopedPersistTimersRef.current.forEach((timer) => clearTimeout(timer));
-    scopedPersistTimersRef.current.clear();
-    const pendingEntries = Array.from(scopedPendingRef.current.entries());
-    scopedPendingRef.current.clear();
-    for (const [bucketKey, entry] of pendingEntries) {
-      if (scopedPersistedJsonRef.current.get(bucketKey) === entry.json) continue;
-      persistScopedBucket(bucketKey, entry);
+  const flushPendingScopedVars = useCallback((slotOnly = false) => {
+    for (const [key, entry] of scopedPendingRef.current) {
+      if (slotOnly && entry.scope !== 'chat' && entry.scope !== 'script') continue;
+      clearTimeout(scopedPersistTimersRef.current.get(key));
+      scopedPersistTimersRef.current.delete(key);
+      scopedPendingRef.current.delete(key);
+      if (scopedPersistedJsonRef.current.get(key) !== entry.json) persistScopedBucket(key, entry);
     }
   }, [persistScopedBucket]);
+
+  async function flushForCopy() {
+    flushPendingScopedVars(true);
+    const saved = await Promise.all(slotWrites.current.values());
+    if (saved.includes(false)) throw Error('聊天或脚本变量未能保存，暂时无法复制存档');
+  }
 
   // Sync initial / slot-switched scopedVariables from backend into memory & live iframes
   const activeScopedContextKey = data
@@ -115,6 +126,7 @@ export function useScopedVariables(
       if (scopedContextKeyRef.current) {
         flushPendingScopedVars();
       }
+      slotWrites.current.clear();
       scopedContextKeyRef.current = activeScopedContextKey;
       scopedTargetRef.current = {
         cardId: data.config.activeCardId || 'default',
@@ -150,7 +162,7 @@ export function useScopedVariables(
 
       const scope = msg.scope as 'chat' | 'character' | 'preset' | 'global' | 'script';
       // postMessage 在下一次事件循环才到。切档中的旧消息不能使用接收时的存档写入。
-      if (scope === 'chat' && msg.target) {
+      if ((scope === 'chat' || scope === 'script') && msg.target) {
         const active = scopedTargetRef.current;
         if ((msg.target.cardId && msg.target.cardId !== active.cardId) ||
             msg.target.chatSlot !== active.chatSlot) return;
@@ -239,6 +251,7 @@ export function useScopedVariables(
     const current = readChatVariables(scope.cardId, scope.chatSlot);
     if (!current || stableStringify(current) !== stableStringify(scope.variables)) return;
     scopedVarsRef.current.chat = variables;
+    slotWrites.current.delete('chat');
     scopedPersistedJsonRef.current.set('chat', stableStringify(variables));
     broadcastScopedVars({ type: 'tavern:scopedVarsSync', rev: ++scopedVarsRevRef.current, scope: 'chat', data: variables });
   }, [readChatVariables, broadcastScopedVars]);
@@ -253,6 +266,7 @@ export function useScopedVariables(
     // 不动仍在编辑的全局、角色和预设变量。切到其他档时由正常的切档流程重新加载。
     const target = scopedTargetRef.current;
     if (target.cardId !== cardId || target.chatSlot !== chatSlot) return;
+    slotWrites.current.clear();
     for (const key of scopedPersistedJsonRef.current.keys()) {
       if (key === 'chat' || key.startsWith('script:')) scopedPersistedJsonRef.current.delete(key);
     }
@@ -261,5 +275,5 @@ export function useScopedVariables(
       type: 'tavern:scopedVarsSync', rev: ++scopedVarsRevRef.current, scopedVariables: scopedVarsRef.current,
     });
   }
-  return { scopedVarsRef, activeScopedVars, readChatVariables, acceptChatVariables, discardDeletedChat };
+  return { scopedVarsRef, activeScopedVars, readChatVariables, acceptChatVariables, discardDeletedChat, flushForCopy };
 }

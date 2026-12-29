@@ -2,6 +2,7 @@ import React, { type ChangeEventHandler } from 'react';
 import { callAppTool } from '../app-rpc';
 import type { AppClient, AppToolCall, BootstrapData, StoryTurnItem } from '../app-model';
 import { ReaderIcon, ReaderMenu } from '../ReaderMenu';
+import { SlotActions } from './SlotActions';
 import { DeleteSlotButton } from './DeleteHistoryButton';
 import { ContextEstimate } from './ContextEstimate';
 import { TurnVisibilityRange, type ChangeVisibility } from './TurnVisibility';
@@ -101,6 +102,8 @@ export function ReaderToolbar({
                 </select>
               </label>
             )}
+            {activeSlot && <SlotActions key={activeSlot.storyKey}
+              slot={activeSlot} disabled={controls.blockVisibility} callTool={callTool} setStatusMsg={setStatusMsg} />}
             <button
               className="btn composer-tool-btn"
               disabled={controls.blockSlots}

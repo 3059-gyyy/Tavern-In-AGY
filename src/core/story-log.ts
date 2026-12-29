@@ -178,7 +178,7 @@ export class StoryLogStore {
   /**
    * Lists all playthrough chat slots for a given card (backward-compatible with legacy `<cardId>.jsonl` as `'default'`).
    */
-  listSlots(cardId: string, activeSlotId = 'default'): ChatSlotSummary[] {
+  listSlotIds(cardId: string, activeSlotId = 'default'): string[] {
     const safeCard = safeKey(cardId || 'default');
     const prefix = `${safeCard}__slot_`;
     const files = fs.existsSync(this.storiesDir) ? fs.readdirSync(this.storiesDir) : [];
@@ -201,35 +201,75 @@ export class StoryLogStore {
       }
     }
 
-    const items: ChatSlotSummary[] = [];
-    const orderedIds = Array.from(slotIds).sort((a, b) => {
+    return Array.from(slotIds).sort((a, b) => {
       if (a === 'default') return -1;
       if (b === 'default') return 1;
       return a.localeCompare(b);
     });
+  }
 
-    for (const slotId of orderedIds) {
+  listSlots(cardId: string, activeSlotId = 'default', names?: TavernConfig['chatSlotNames']): ChatSlotSummary[] {
+    const items: ChatSlotSummary[] = [];
+    for (const slotId of this.listSlotIds(cardId, activeSlotId)) {
       const storyKey = resolveStoryKey(cardId, slotId);
       const p = this.filePath(storyKey);
       const revision = this.getFileRevision(storyKey)?.revision;
       const turns = this.readTurns(storyKey);
       const stat = fs.existsSync(p) ? fs.statSync(p) : null;
       const updatedAt = turns[turns.length - 1]?.createdAt ?? stat?.mtime.toISOString() ?? '';
-      items.push(chatSlotSummary(items.length + 1, slotId, storyKey, turns.length, updatedAt, revision));
+      items.push(chatSlotSummary(items.length + 1, slotId, storyKey, turns.length, updatedAt, revision, names?.[storyKey]));
     }
 
     return items;
   }
 
   createSlot(cardId: string): { slotId: string; storyKey: string } {
-    const slotId = `${Date.now()}`;
-    const storyKey = resolveStoryKey(cardId, slotId);
-    const p = this.filePath(storyKey);
-    if (!fs.existsSync(p)) {
-      fs.writeFileSync(p, '', 'utf8');
+    // 同毫秒的连点或来自两个面板的请求也必须获得不同的文件。
+    for (let id = Date.now(); ; id++) {
+      const slotId = String(id);
+      const storyKey = resolveStoryKey(cardId, slotId);
+      const p = this.filePath(storyKey);
+      if (fs.existsSync(p + '.swipes')) continue;
+      try {
+        fs.writeFileSync(p, '', { flag: 'wx' });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'EEXIST') continue;
+        throw error;
+      }
       this.invalidateStoryCache(storyKey);
+      return { slotId, storyKey };
     }
-    return { slotId, storyKey };
+  }
+
+  duplicateSlot(cardId: string, sourceKey: string) {
+    const turns = this.readTurns(sourceKey, true);
+    const bank = this.readSwipes(sourceKey, true);
+    if (bank?.pending) throw new Error('请先恢复未完成的重 Roll');
+    // 旧侧栏的单楼编辑可能只带 turnId。副本必须换 ID，并同步候选、父楼和每条候选的表格快照。
+    const turnIds = new Map<string, string>();
+    const remap = (id: string) => {
+      if (!turnIds.has(id)) turnIds.set(id, `turn-${randomUUID()}`);
+      return turnIds.get(id)!;
+    };
+    const copy = (turn: StoryTurn) => ({ ...turn, turnId: remap(turn.turnId) });
+    const slot = this.createSlot(cardId);
+    try {
+      this.rewrite(slot.storyKey, turns.map(copy));
+      if (bank) {
+        this.saveSwipes(slot.storyKey, {
+          ...bank,
+          parent: bank.parent && remap(bank.parent),
+          choices: bank.choices.map(copy),
+          tablesByTurnId: bank.tablesByTurnId && Object.fromEntries(
+            Object.entries(bank.tablesByTurnId).map(([id, table]) => [remap(id), table]),
+          ),
+        });
+      }
+      return { ...slot, turnIds };
+    } catch (error) {
+      this.deleteSlot(slot.storyKey);
+      throw error;
+    }
   }
 
   deleteSlot(storyKey: string): void {
@@ -325,7 +365,7 @@ export class StoryLogStore {
   }
 
   // Only the selected reply belongs in history, prompt assembly and MCP payloads.
-  private readSwipes(storyKey: string): ReplySwipes | undefined {
+  private readSwipes(storyKey: string, strict = false): ReplySwipes | undefined {
     const file = this.filePath(storyKey) + '.swipes';
     if (!fs.existsSync(file)) return;
     try {
@@ -334,6 +374,7 @@ export class StoryLogStore {
     } catch {
       // An unreadable sidecar must never prevent opening the story.
     }
+    if (strict) throw new Error('存档的候选回复文件损坏，已取消复制');
   }
 
   // 选中项可能已经编辑过，候选文件只在切走时更新。导出要以当前正文为准。

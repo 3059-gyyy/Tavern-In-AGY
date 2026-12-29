@@ -1,3 +1,4 @@
+import { normalizeChatSlotName } from './chat-slots.js';
 import { extractMemorySummary } from './memory-engine.js';
 import type { StoryTurn } from './types.js';
 
@@ -19,6 +20,7 @@ export interface ImportedStChatResult {
   statDataTurnCount: number;
   characterName?: string;
   userName?: string;
+  slotName?: string;
   /** Optional chat-level variables recovered from the SillyTavern chat_metadata header */
   chatVariables?: Record<string, unknown>;
 }
@@ -209,6 +211,7 @@ export function parseSillyTavernChatJsonl(
   let cursor = 0;
   let characterName: string | undefined;
   let userName: string | undefined;
+  let slotName: string | undefined;
   let chatVariables: Record<string, unknown> | undefined;
 
   if (isMetadataHeaderLine(parsedObjects[0])) {
@@ -219,7 +222,8 @@ export function parseSillyTavernChatJsonl(
     const headerName = readUserName(meta.user_name);
     userName = headerName === 'unused' ? undefined : headerName;
     if (meta.chat_metadata && typeof meta.chat_metadata === 'object' && !Array.isArray(meta.chat_metadata)) {
-      const rawVars = (meta.chat_metadata as Record<string, unknown>).variables;
+      const { variables: rawVars, tavern_slot_name: name } = meta.chat_metadata as Record<string, unknown>;
+      if (typeof name === 'string') slotName = normalizeChatSlotName(name);
       if (rawVars && typeof rawVars === 'object' && !Array.isArray(rawVars)) {
         const clean = sanitizePlainObject(rawVars) as Record<string, unknown>;
         if (Object.keys(clean).length > 0) chatVariables = clean;
@@ -369,6 +373,7 @@ export function parseSillyTavernChatJsonl(
     statDataTurnCount,
     characterName,
     userName,
+    ...(slotName ? { slotName } : {}),
     ...(chatVariables ? { chatVariables } : {}),
   };
 }

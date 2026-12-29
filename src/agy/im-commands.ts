@@ -381,7 +381,7 @@ export async function tryHandleImSlashCommand(
       return true;
     }
     const currentSlot = cfg.activeChatSlots?.[cfg.activeCardId] || 'default';
-    const slots = storyLog.listSlots(cfg.activeCardId, currentSlot);
+    const slots = storyLog.listSlots(cfg.activeCardId, currentSlot, cfg.chatSlotNames);
 
     if (cmd === '/slot' && argStr) {
       if (argStr.toLowerCase() === 'new') {

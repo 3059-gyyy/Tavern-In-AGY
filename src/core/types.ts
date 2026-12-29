@@ -775,6 +775,7 @@ export interface SessionSnapshot {
 }
 
 export interface ChatSlotSummary {
+  customName?: string;
   revision?: string;
   slotId: string;
   storyKey: string;
@@ -859,6 +860,8 @@ export interface TavernConfig {
   authorsNoteEnabled?: boolean;
   /** Per-card active multi-playthrough chat slot id (`cardId -> slotId`, default `'default'`) */
   activeChatSlots?: Record<string, string>;
+  /** 用户自定义的显示名，按 storyKey 保存，不改变存档文件名。 */
+  chatSlotNames?: Record<string, string>;
   /** Selected opening greeting index per storyKey (0 = firstMessage, 1..N = alternateGreetings) */
   activeGreetingIndices?: Record<string, number>;
   /** Number of recent floors (user + assistant messages) shown by default before clicking "load earlier" (default 10 = 5 turns) */

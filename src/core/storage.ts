@@ -636,6 +636,11 @@ export class TavernStorage {
       delete nextSlots[id];
       cfgPatch.activeChatSlots = nextSlots;
     }
+    for (const field of ['chatSlotNames', 'chatLorebookIdsByStoryKey', 'activeGreetingIndices'] as const) {
+      const entries = Object.entries(cfg[field] ?? {});
+      const kept = entries.filter(([key]) => !this.matchesCardStoryKey(key, id));
+      if (kept.length !== entries.length) Object.assign(cfgPatch, { [field]: Object.fromEntries(kept) });
+    }
     if (Object.keys(cfgPatch).length > 0) {
       this.saveConfig(cfgPatch);
     }
@@ -800,9 +805,10 @@ export class TavernStorage {
   }
 
   // --- Session Runtime ---
-  getSession(conversationId: string): SessionRuntime {
+  getSession(conversationId: string, strict = false): SessionRuntime {
     const p = this.subPath('sessions', `${safeId(conversationId)}.json`);
     const existing = readJsonSafe<SessionRuntime>(p);
+    if (strict && !existing && fs.existsSync(p)) throw new Error('无法读取存档变量，已取消复制');
     if (existing) {
       return {
         ...existing,
@@ -940,6 +946,42 @@ export class TavernStorage {
       // chmod is best-effort on Windows
     }
     return merged;
+  }
+
+  // 正常打开时允许缺失或损坏的附件，复制时不能把损坏的资料悄悄当成空白。
+  duplicateStoryData(source: string, target: string): void {
+    const read = <T>(folder: string): T | null => {
+      if (fs.existsSync(this.subPath(folder, `${safeId(target)}.json`))) {
+        throw new Error('新存档已有附加数据，请重新复制');
+      }
+      const file = this.subPath(folder, `${safeId(source)}.json`);
+      if (!fs.existsSync(file)) return null;
+      const value = readJsonSafe<T>(file);
+      if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        throw new Error(`无法读取原存档的 ${folder}，已取消复制`);
+      }
+      return value;
+    };
+    const analysis = read<Lorebook>('chat-lorebooks');
+    const analyzer = read<StoryAnalyzerState>('analyzer-state');
+    const director = read<StoryDirectorState>('director');
+    const tables = read<StoryTableDatabaseState>('table-db');
+    try {
+      if (analysis) this.saveChatAnalysisLorebook(target, { ...analysis, id: `chat-analysis-${target}` });
+      if (analyzer) this.saveStoryAnalyzerState(target, { ...analyzer, storyKey: target });
+      if (director) this.saveStoryDirectorState(target, director);
+      if (tables) this.saveStoryTableDatabase(target, { ...tables, storyKey: target });
+    } catch (error) {
+      this.deleteStoryData(target);
+      throw error;
+    }
+  }
+
+  deleteStoryData(storyKey: string): void {
+    this.deleteChatAnalysisLorebook(storyKey);
+    this.deleteStoryAnalyzerState(storyKey);
+    this.deleteStoryDirectorState(storyKey);
+    this.deleteStoryTableDatabase(storyKey);
   }
 
   // --- Per-Playthrough Dynamic Analysis Lorebook (`chat-lorebooks/<storyKey>.json`) ---

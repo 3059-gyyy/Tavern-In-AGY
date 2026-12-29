@@ -9,6 +9,7 @@ interface ChatExport {
   turns: StoryTurn[];
   choices?: StoryTurn[];
   variables?: Record<string, unknown>;
+  slotName?: string;
 }
 
 function replyExtra(turn: StoryTurn) {
@@ -17,12 +18,12 @@ function replyExtra(turn: StoryTurn) {
 
 /** Export the saved messages, before any display regexes or extension DOM edits. */
 export function serializeSillyTavernChat({
-  characterName, userName, legacyUserName, greetings, greetingIndex, turns, choices, variables,
+  characterName, userName, legacyUserName, greetings, greetingIndex, turns, choices, variables, slotName,
 }: ChatExport): string {
   const created = turns[0]?.createdAt ?? new Date().toISOString();
   const lines = [JSON.stringify({
     user_name: userName, character_name: characterName, create_date: created,
-    chat_metadata: variables ? { variables } : {},
+    chat_metadata: { variables, tavern_slot_name: slotName },
   })];
   const opening = Math.max(0, Math.min(greetingIndex, greetings.length - 1));
   if (greetings[opening]?.trim()) {

@@ -220,6 +220,10 @@ export function registerImportActions(deps: Dependencies, consumeUploadPayload: 
           [targetCardId]: slotId,
         },
       };
+      // 导入旧格式或其他酒馆的文件时保留空槽已有的自定义名称。
+      if (parsed.slotName && !config.chatSlotNames?.[storyKey]) {
+        nextPatch.chatSlotNames = { ...config.chatSlotNames, [storyKey]: parsed.slotName };
+      }
       if (parsed.greetingIndex !== undefined) {
         nextPatch.activeGreetingIndices = {
           ...(config.activeGreetingIndices ?? {}),
