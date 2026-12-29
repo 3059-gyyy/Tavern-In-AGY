@@ -857,13 +857,13 @@ describe('sandbox-shim inline script escape safety', () => {
       );
       const enhancedMsg = enhancedDispatch.injectSteps?.[0].systemMessage.systemMessage ?? '';
       // Triple linkage: writer, post-commit analyzer and the Step 1 plot planner all switch together.
-      expect(enhancedMsg).toContain('TypeName="story-analyzer-enhanced"');
+      expect(enhancedMsg).toContain('TypeName="story-analyzer-enhanced-flash", Role="Story Background Analyzer", Model="flash"');
       expect(enhancedMsg).toContain('Role="Story Plot Planner"');
       // The plot planner dispatches on its own agent definition, not the analyzer's.
       expect(enhancedMsg).toContain('invoke_subagent(TypeName="story-plot-planner-enhanced", Role="Story Plot Planner"');
       expect(enhancedMsg).toContain('TypeName="story-writer-enhanced"');
       expect(enhancedMsg).toContain('[PENDING_ANALYSIS:');
-      // Tiers default to inherit; the prompt carries no task cap of its own.
+      // Writer and planner default to inherit, while the analyzer defaults to flash.
       expect(enhancedMsg).toContain('Role="Story Plot Planner", Model="inherit"');
       expect(enhancedMsg).toContain('Role="Story Turn Writer", Model="inherit"');
       expect(enhancedMsg).toContain('[BUDGET_EXHAUSTED]');

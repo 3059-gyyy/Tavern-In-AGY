@@ -23,10 +23,8 @@ import { buildStoryInput, choiceNumber, cleanAssistantHistory, recentStoryMessag
 import { StoryLogStore, countHistoryMessages, resolveStoryKey } from '../core/story-log.js';
 import { mergeChatAnalysisLorebooks } from '../core/analyzer-engine.js';
 import {
-  resolveDirectorSubagentTypes,
-  resolveDirectorWriterModel,
+  resolveDirectorAgents,
   resolvePeriodicAnalyzerConfig,
-  resolvePlotPlannerConfig,
   resolveTableDatabaseConfig,
   type Lorebook,
 } from '../core/types.js';
@@ -484,8 +482,7 @@ export function handlePreInvocation(
         shared.analyzerDispatchCount = 0;
         storage.saveSession(shared);
 
-        const analyzerModel = analyzerCfg.subagentModel;
-        const { analyzerType } = resolveDirectorSubagentTypes(config.directorSubagentType);
+        const { analyzerType, analyzerModel } = resolveDirectorAgents(config, analyzerCfg.subagentModel);
         session.lastUserInputHash = inputHash;
         session.lastDispatchedUserStep = currentUserStepStamp ?? undefined;
         storage.saveSession(session);
@@ -584,12 +581,9 @@ export function handlePreInvocation(
     if (convId !== 'default') {
       storage.saveSession(session);
     }
-    const { writerType, analyzerType, plannerType } = resolveDirectorSubagentTypes(config.directorSubagentType);
-    // `self` is a clone of the calling agent and its model is not known to be overridable per call,
-    // so the tier is only passed for the plugin writer types.
-    const writerModel = writerType === 'self' ? undefined : resolveDirectorWriterModel(config.writerModel);
+    const { writerType, writerModel, plannerType, plotModel, analyzerType, analyzerModel } =
+      resolveDirectorAgents(config, analyzerCfg.subagentModel);
     const writerModelArg = writerModel ? `, Model="${writerModel}"` : '';
-    const plotModel = resolvePlotPlannerConfig(config.plotPlanner).subagentModel ?? 'inherit';
     const writerDispatchPrompt = formatWriterDispatch(turnId, config.writerCommitMode ?? 'plain_text_stop_hook');
 
     // ---- Writer lease ---------------------------------------------------------------------
@@ -634,7 +628,9 @@ export function handlePreInvocation(
         personaKey: `${config.userName}|${config.userPersona}`,
         presetId: config.activePresetId ?? '',
         contextEpoch: shared.storyContextEpoch ?? 0,
-        extra: config.writerModel ?? '',
+        // Retire pre-upgrade leases that only recorded the requested tier, even
+        // if the old agent actually inherited the parent model.
+        extra: writerType,
         contentKey: leaseContentKey,
       }),
       servedFloorsHash: computeServedFloorsHash(
@@ -702,7 +698,7 @@ export function handlePreInvocation(
         personaKey: `${config.userName}|${config.userPersona}`,
         presetId: config.activePresetId ?? '',
         contextEpoch: shared.storyContextEpoch ?? 0,
-        extra: resolvePlotPlannerConfig(config.plotPlanner).subagentModel ?? 'inherit',
+        extra: plannerType,
         contentKey: leaseContentKey,
       }),
       servedFloorsHash: computeServedFloorsHash([], 0),
@@ -740,7 +736,7 @@ export function handlePreInvocation(
     // answers [BUDGET_EXHAUSTED] once it is spent; the prompt only has to say how to read that tag.
     const postCommitAnalysisNote =
       (analyzerEnabled || tableDbEnabled) && analyzerCfg.executor === 'subagent'
-        ? ` If the writer reply includes [PENDING_ANALYSIS:<count> model=<tier>...] (optional type=<agent>), dispatch \`${analyzerType}\` (or the specified type) via invoke_subagent(TypeName="${analyzerType}", Role="Story Background Analyzer", Model="<tier>", Prompt="${ANALYZER_PROMPT_MARKER} 执行当前待处理的后台档案分析任务，并通过 story_update_state 提交结果。"), wait for completion, kill it, repeat while [REMAINING:N] > 0 and the reply does not carry [BUDGET_EXHAUSTED], then strip the tag and reply with only the 1-line floor index.`
+        ? ` If the writer reply includes [PENDING_ANALYSIS:<count> model=<tier>...], dispatch as follows (copy type and model from the tag when present): invoke_subagent(TypeName="${analyzerType}", Role="Story Background Analyzer", Model="${analyzerModel}", Prompt="${ANALYZER_PROMPT_MARKER} 执行当前待处理的后台档案分析任务，并通过 story_update_state 提交结果。"), wait for completion, kill it, repeat while [REMAINING:N] > 0 and the reply does not carry [BUDGET_EXHAUSTED], then strip the tag and reply with only the 1-line floor index.`
         : '';
     if (directorDue && shared.pendingDirectorInput) {
       const activeSlotForPlot = config.activeChatSlots?.[card.id] || 'default';

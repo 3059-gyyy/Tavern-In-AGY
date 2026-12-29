@@ -3,7 +3,38 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
-import { getBackendBundleOptions } from '../scripts/build-release.mjs';
+import { getBackendBundleOptions, writeTieredAgents } from '../scripts/build-release.mjs';
+import { resolveDirectorAgents, resolveDirectorSubagentTypes, resolvePlotPlannerConfig } from '../src/core/types.js';
+
+it('packages every routed model without changing the agent prompts or permissions', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavern-agent-tiers-'));
+  try {
+    const source = path.resolve('plugin', 'agents');
+    fs.cpSync(source, dir, { recursive: true });
+    writeTieredAgents(dir);
+    const expected = new Set(fs.readdirSync(source));
+    for (const directorSubagentType of ['story-writer', 'story-writer-enhanced'] as const) {
+      const base = resolveDirectorSubagentTypes(directorSubagentType);
+      for (const model of ['inherit', 'flash_lite', 'flash', 'pro'] as const) {
+        const plotPlanner = resolvePlotPlannerConfig({ subagentModel: model });
+        const routed = resolveDirectorAgents({ directorSubagentType, writerModel: model, plotPlanner }, model);
+        for (const role of ['writerType', 'plannerType', 'analyzerType'] as const) {
+          const name = routed[role];
+          expect(name).toMatch(/^[a-z0-9-]+$/);
+          expected.add(`${name}.md`);
+          const original = fs.readFileSync(path.join(source, `${base[role]}.md`), 'utf8');
+          expect(fs.readFileSync(path.join(dir, `${name}.md`), 'utf8')).toBe(
+            original.replace(`name: ${base[role]}`, `name: ${name}`).replace('model: inherit', `model: ${model}`),
+          );
+        }
+      }
+    }
+    expect(fs.readdirSync(dir).sort()).toEqual([...expected].sort());
+    expect(fs.readFileSync(path.join(dir, 'story-director.md'))).toEqual(fs.readFileSync(path.join(source, 'story-director.md')));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 describe('self-contained backend bundle (no node_modules)', () => {
   it(
