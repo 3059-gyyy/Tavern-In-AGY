@@ -1,5 +1,12 @@
 import { captureExtensionCallback, hasExtensionCapture, trackExtensionEffect } from './compat/extension-effects';
 
+// 这里只提供本地 ST 路由的占位值。iframe 和扩展模块会内联函数源码，不能捕获外部变量。
+export function getRequestHeaders(options?: { omitContentType?: boolean }): Record<string, string> {
+  const headers: Record<string, string> = { 'X-CSRF-Token': 'tavern-local' };
+  if (!options?.omitContentType) headers['Content-Type'] = 'application/json';
+  return headers;
+}
+
 export const IFRAME_EVENT_TYPES = {
   MESSAGE_IFRAME_RENDER_STARTED: 'message_iframe_render_started',
   MESSAGE_IFRAME_RENDER_ENDED: 'message_iframe_render_ended',

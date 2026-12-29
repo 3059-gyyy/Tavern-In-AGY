@@ -5,6 +5,7 @@
 import type { NativeWorldInfo } from './world-info';
 import { ST_COMPAT_VERSION } from '../core/types';
 import { callAppTool, type AppRpcClient } from './app-rpc';
+import { getRequestHeaders } from './st-context';
 import { base64ToUint8Array, blobToBase64 } from './compat/binary';
 import { createStChatRoutes, saveStSettings, type StSaveDeps } from './compat/st-rest-save';
 
@@ -542,7 +543,7 @@ export function createStApiFetch(
     const pathname = extractPathname(raw, baseUrl);
     // 本地兼容路由没有 ST 服务端会话。只为同源的旧客户端提供请求头占位值。
     if (pathname === '/csrf-token' && (init?.method ?? request?.method ?? 'GET').toUpperCase() === 'GET') {
-      return Response.json({ token: 'tavern-local' });
+      return Response.json({ token: getRequestHeaders()['X-CSRF-Token'] });
     }
     const mediaRoute = pathname ? matchUserMediaRoute(pathname) : null;
     const avatarRoute = pathname?.startsWith('/characters/');

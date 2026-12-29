@@ -18,6 +18,7 @@ const extension = `
   import { getContext } from '../../../../scripts/extensions.js';
   const p = window.generationProbe;
   p.formatters = [messageFormatting, script.messageFormatting];
+  p.uploadHeaders = () => script.getRequestHeaders({ omitContentType: true });
   const ctx = getContext();
   p.saveReply = ctx.saveChat;
   p.bindBooks = () => {
@@ -164,6 +165,11 @@ async function scenario(name: string) {
       window.fetch = (...args) => inner(...args);
       const res = await window.fetch('/csrf-token');
       check(res.ok && helper().requestCount === 1, 'layered request failed to reach host exactly once');
+      const { token } = await res.json();
+      const headers = state.uploadHeaders();
+      check(token && headers['X-CSRF-Token'] === token && !('Content-Type' in headers), 'invalid upload headers');
+      check(context().getRequestHeaders()['X-CSRF-Token'] === token &&
+        helper().getRequestHeaders()['X-CSRF-Token'] === token, 'inconsistent local token');
     } finally {
       window.fetch = original;
     }

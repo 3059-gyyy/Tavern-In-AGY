@@ -86,7 +86,7 @@ import {
   blockingActivityItems, describeUpdateStatus, isMajorVersionChange, resolveUpdateStatus,
   warningActivityItems,
 } from './update-view';
-import { createContextEventSource, createFunctionToolRegistry, ST_EVENT_TYPES } from './st-context';
+import { createContextEventSource, createFunctionToolRegistry, getRequestHeaders, ST_EVENT_TYPES } from './st-context';
 import { countStoryFloors, splitTurnsByRecentFloors } from '../core/memory-engine';
 import { TavernFrontendHost, type CardFrontendPayload } from './TavernFrontendHost';
 import { MvuZodRuntimeHost, type MvuZodRuntimeHandle } from './MvuZodRuntimeHost';
@@ -1975,7 +1975,7 @@ export function AppView() {
         window.postMessage({ type: 'tavern:updateScopedVars', widgetId: '', scope: 'chat', data: nextData,
           target: { cardId: cardKey || 'default', chatSlot: slotKey } }, '*');
       },
-      eventSource, eventTypes: ST_EVENT_TYPES, getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
+      eventSource, eventTypes: ST_EVENT_TYPES, getRequestHeaders,
       ...extensionPrompts.api, stopGeneration,
       ToolManager: toolRegistry.ToolManager,
       registerFunctionTool: toolRegistry.registerFunctionTool,

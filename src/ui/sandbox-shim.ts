@@ -3,7 +3,7 @@
 // 新增脚本可参考 compat/helper-scripts.ts 的 buildInlineHelperTags，在这里接入生成结果。
 // iframe 读不到宿主模块的局部变量，不要让内嵌脚本直接引用它们。
 
-import { IFRAME_EVENT_TYPES, ST_EVENT_TYPES } from './st-context';
+import { getRequestHeaders, IFRAME_EVENT_TYPES, ST_EVENT_TYPES } from './st-context';
 import { createChatApiFetch } from './sandbox-api-proxy';
 import { buildSandboxExportBridgeScript } from './export-bridge';
 import { sandboxJQueryScript } from './compat/panel-bridge';
@@ -822,6 +822,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     }
   }
   const LISTENERS = new Map();
+  const getRequestHeaders = ${getRequestHeaders.toString()};
   const apiRequests = new Map();
   const rawDocBaseUri = (typeof document !== 'undefined' && document && typeof document.baseURI === 'string')
     ? document.baseURI
@@ -928,6 +929,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
           if (parsedUrl.origin === sandboxBaseParsed.origin || parsedUrl.origin === 'https://tavern.local') {
             pathOnly = parsedUrl.pathname;
           }
+        }
+        if (pathOnly === '/csrf-token' && String(init?.method ?? input?.method ?? 'GET').toUpperCase() === 'GET') {
+          return Promise.resolve(Response.json({ token: getRequestHeaders()['X-CSRF-Token'] }));
         }
         if (
           pathOnly.startsWith('/api/') &&
@@ -3338,7 +3342,6 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   }
   const eventTypes = ${safeJsonForInlineScript(ST_EVENT_TYPES)};
   const eventSource = { on: eventOn, once: eventOnce, makeFirst: eventMakeFirst, makeLast: eventMakeLast, off: eventRemoveListener, removeListener: eventRemoveListener, emit: eventEmit, emitAndWait: eventEmitAndWait };
-  const getRequestHeaders = () => ({ 'Content-Type': 'application/json' });
   const fallbackSettings = {
     regexBinding: {},
     variables: { global: {} },

@@ -370,8 +370,12 @@ describe('classic helper script stages', () => {
     const ctx = frame.SillyTavern.getContext();
     expect(ctx.characters[ctx.characterId]).toMatchObject({ avatar: 'Alice.png', data: { extensions: { world: 'AliceBook' } } });
     expect(ctx.chatId).toBe('slot2');
-    expect(ctx.getRequestHeaders()).toEqual({ 'Content-Type': 'application/json' });
     expect(frame.getRequestHeaders).toBe(ctx.getRequestHeaders);
+    const { token } = await (await frame.fetch('/csrf-token')).json();
+    expect(token).toBeTruthy();
+    expect(ctx.getRequestHeaders()).toEqual({ 'Content-Type': 'application/json', 'X-CSRF-Token': token });
+    expect(frame.getRequestHeaders({ omitContentType: true })).toEqual({ 'X-CSRF-Token': token });
+    expect(await (await frame.fetch('https://other.example/csrf-token')).text()).toBe('native');
     expect(ctx.eventTypes.WORLDINFO_UPDATED).toBe('worldinfo_updated');
     const listener = vi.fn(), once = vi.fn();
     ctx.eventSource.on('worldinfo_updated', listener);

@@ -182,6 +182,19 @@ describe('read-only sidebar optimization actions', () => {
     expect(off.cache.size).toBe(0);
   });
 
+  it('skips retransmitting a large helper but still loads scripts beyond the shared cache budget', async () => {
+    const base = { cardId: 'card', cardName: 'Card', htmlTemplates: [], customExtensions: {} };
+    const large = { id: 'a', name: 'a', contentHash: 'h1', enabled: true, content: 'a'.repeat(6 * 1024 * 1024) };
+    const extra = { id: 'b', name: 'b', contentHash: 'h2', enabled: true, content: 'b'.repeat(3 * 1024 * 1024) };
+    const first = await loadFrontendWithScriptCache(async () => ({ ...base, helperScripts: [large, extra] }), new Map());
+    const read = vi.fn().mockResolvedValue({
+      ...base, helperScripts: [{ ...large, omittedContent: true, content: '' }, extra],
+    });
+    const next = await loadFrontendWithScriptCache(read, first.cache);
+    expect(read).toHaveBeenCalledExactlyOnceWith({ a: 'h1' });
+    expect(next.payload.helperScripts.map(script => script.content.length)).toEqual([large.content.length, extra.content.length]);
+  });
+
   it('retries without hashes when an omission cannot be hydrated', async () => {
     const base: CardFrontendPayload = { cardId: 'card', cardName: 'Card', htmlTemplates: [], customExtensions: {}, helperScripts: [] };
     const script = { id: 'g', name: 'global', enabled: true, contentHash: 'new' };
