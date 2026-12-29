@@ -195,7 +195,7 @@ export function MvuZodRuntimeHost({
   const scriptsSignature = useMemo(
     () =>
       frontend
-        ? JSON.stringify([frontend.cardId, frontend.presetId, runtimeRevision, panelScope, enabledScripts.map(s => [s.id, s.name, s.contentHash, s.content.length, s.button, s.writerAdapter])])
+        ? JSON.stringify([frontend.cardId, frontend.presetId, runtimeRevision, panelScope, enabledScripts.map(s => [s.id, s.name, s.source, s.contentHash, s.content.length, s.button, s.writerAdapter])])
         : '',
     [frontend, enabledScripts, runtimeRevision, panelScope],
   );
@@ -462,8 +462,16 @@ export function MvuZodRuntimeHost({
   const srcDoc = useMemo(() => {
     if (!frontend || (!panelScope && enabledScripts.length === 0)) return '';
     bakedStatJsonRef.current = stableStringify(statData ?? {});
+    // 嵌套侧栏的外层窗口可能跨域。全局助手在注册菜单时就会查找 top，
+    // 此时用户还没选择写手适配。只在外层不可读时替换普通全局助手的窗口。
+    let needsSidebarWindow = false;
+    if (panelScope && window.top !== window) {
+      try { void window.top?.document; } catch { needsSidebarWindow = true; }
+    }
     const stageScripts = enabledScripts.map(script => ({
-      ...script, useHostWindow: Boolean(panelScope && script.source === 'global' && script.writerAdapter),
+      ...script,
+      useHostWindow: Boolean(panelScope && script.source === 'global' && (script.writerAdapter || needsSidebarWindow)),
+      allowHostExport: Boolean(panelScope && script.source === 'global' && script.writerAdapter),
     }));
     const html = buildHelperScriptsStageHtml(stageScripts, {
       userName,
