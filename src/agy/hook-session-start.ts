@@ -328,6 +328,7 @@ export function handleSessionStart(
   const { userInput, history, scanMessages: recentTurnTexts } = buildStoryInput(
     turns, pendingDirectorInput || '', config, card, storyKeyForAnalysis,
   );
+  session.sessionStartHasHiddenTurns = history.length !== turns.length;
   const resumedStoryBlock = (depthPrompts: { depth: number; text: string }[]) => storyLog.formatForForkResume(
     history,
     card.name,

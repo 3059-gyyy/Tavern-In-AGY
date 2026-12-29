@@ -95,6 +95,7 @@ export interface ResumeBudgetOptions {
 export function countHistoryMessages(turns: readonly StoryTurn[]): number {
   let count = 0;
   for (const t of turns) {
+    if (t.hidden) continue;
     if (t.userMessage) count += 1;
     if (!t.userOnly) count += 1;
   }
@@ -563,6 +564,56 @@ export class StoryLogStore {
     return turns;
   }
 
+  setTurnsHidden(
+    storyKey: string, expectedRevision: string,
+    { turnIds, range, hidden }: { turnIds?: string[]; range?: string; hidden: boolean },
+  ): StoryTurn[] {
+    if (this.getFileRevision(storyKey)?.revision !== expectedRevision) {
+      throw new Error('存档已变更，请刷新后再操作');
+    }
+    const turns = this.readTurns(storyKey, true);
+    if (this.pendingSwipe(storyKey, turns)) throw new Error('请先恢复未完成的重 Roll');
+    const targets = new Set<number>();
+    if (turnIds?.length) {
+      const ids = new Set(turnIds);
+      const seen = new Set<string>();
+      for (const turn of turns) {
+        if (!ids.has(turn.turnId)) continue;
+        if (seen.has(turn.turnId)) throw new Error('存档回复编号重复，已取消保存');
+        seen.add(turn.turnId);
+        targets.add(turn.index);
+      }
+      if (seen.size !== ids.size) throw new Error('目标回复已变化，请刷新后再操作');
+    }
+    if (range !== undefined) {
+      // 先用真实楼数约束区间，不能按用户输入的上界无限展开。
+      for (const segment of range.trim().replace(/\s*-\s*/g, '-').split(/[,，\s]+/)) {
+        const match = /^(\d+)(?:-(\d+))?$/.exec(segment);
+        if (!match) throw new Error('请输入楼层或范围，例如 1-10，12');
+        const first = Number(match[1]);
+        const last = Number(match[2] ?? match[1]);
+        const lo = Math.min(first, last);
+        const hi = Math.max(first, last);
+        if (lo < 1 || hi > turns.length) throw new Error('楼层范围超出当前存档');
+        for (let i = lo; i <= hi; i++) targets.add(i);
+      }
+    }
+    if (!targets.size) throw new Error('请选择要修改的楼层');
+    const changed: StoryTurn[] = [];
+    for (const [i, turn] of turns.entries()) {
+      if (turn.index !== i + 1) throw new Error('存档楼号异常，已取消保存');
+      if (!targets.has(turn.index) || Boolean(turn.hidden) === hidden) continue;
+      const next = { ...turn };
+      if (hidden) next.hidden = true;
+      else delete next.hidden;
+      turns[i] = next;
+      changed.push(next);
+    }
+    // 仅更新当前候选的标记。replaceTurns 会删掉整份候选库和对应的表格快照。
+    if (changed.length) this.rewrite(storyKey, turns, expectedRevision);
+    return changed;
+  }
+
   /**
    * Counts non-empty JSONL turn lines by scanning raw UTF-8 bytes directly without JSON.parse.
    */
@@ -625,11 +676,12 @@ export class StoryLogStore {
     let deepestIncluded = 0;
     const remaining = () => (opts.depthPrompts ?? [])
       .filter(p => p.depth > deepestIncluded).map(p => p.text).join('\n');
-    if (turns.length === 0) return remaining();
+    const visibleTurns = turns.filter((t) => !t.hidden);
+    if (visibleTurns.length === 0) return remaining();
     const maxContextTokens = opts.maxContextTokens ?? 150_000;
     const maxContextBytes = opts.maxContextBytes ?? 480_000;
     const candidateTurns =
-      opts.maxTurns && opts.maxTurns > 0 ? turns.slice(-opts.maxTurns) : turns;
+      opts.maxTurns && opts.maxTurns > 0 ? visibleTurns.slice(-opts.maxTurns) : visibleTurns;
 
     const memCfg = resolveMemoryPluginConfig(opts.memoryPlugin);
     const resumeMacroCtx = (turn: StoryTurn) => ({

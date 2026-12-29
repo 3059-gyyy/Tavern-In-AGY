@@ -1176,6 +1176,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
     latestOptions: session.latestOptions,
     earlierFloorCount: countStoryFloors(bootstrapEarlierTurns),
     storyTurns: bootstrapStoryTurns,
+    hiddenTurnCount: opts?.slimForPanelOpen ? undefined : storyTurns.reduce((count, turn) => count + (turn.hidden ? 1 : 0), 0),
     pendingSwipe: opts?.slimForPanelOpen ? undefined : storyLog.pendingSwipe(storyKey, storyTurns),
     chatSlots,
     activeChatSlot,
@@ -1920,6 +1921,7 @@ actions.registerMediaActions({ ...actionContext, sanitizeExportFilename, resolve
 actions.registerImportActions(actionContext, consumeUploadPayload);
 actions.registerRegexActions(actionContext, consumeUploadPayload);
 actions.registerPresetActions(actionContext, consumeUploadPayload);
+actions.registerContextPreviewAction(actionContext);
 actions.registerHelperActions(actionContext, consumeUploadPayload);
 actions.registerSettingsActions(actionContext, consumeUploadPayload);
 actions.registerUpdateActions({

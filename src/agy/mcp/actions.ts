@@ -8,6 +8,7 @@ export { registerMediaActions } from './media.js';
 export { registerImportActions } from './imports.js';
 export { registerRegexActions } from './regex.js';
 export { registerPresetActions } from './presets.js';
+export { registerContextPreviewAction } from './context-preview.js';
 export { registerHelperActions } from './helpers.js';
 export { registerSettingsActions } from './settings.js';
 export { registerUpdateActions, readUpdateLockState } from './updates.js';

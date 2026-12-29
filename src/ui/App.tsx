@@ -51,6 +51,7 @@ import { createMessageFormatter } from './compat/message-formatting';
 import { useReaderScroll } from './reader/useReaderScroll';
 import { ReaderExtensionMenu } from './reader/ReaderExtensionMenu';
 import { ReaderComposer } from './reader/ReaderComposer';
+import { useTurnVisibility, updateEarlierVisibility } from './reader/TurnVisibility';
 import { readerControls } from './reader/reader-controls';
 import { useReaderEdits } from './reader/useReaderEdits';
 import * as zod4 from 'zod4';
@@ -290,6 +291,7 @@ export function AppView() {
   const [earlierPage, setEarlierPage] = useState<HistoryPage | null>(null);
   const [loadingEarlier, setLoadingEarlier] = useState(false);
   const historyRequest = useRef<symbol | null>(null);
+  const preserveHistoryPage = useRef<StoryTurnItem[] | null>(null);
 
   const [composerText, setComposerText] = useState<string>('');
   const stageHelperInput = useCallback((text: string) => {
@@ -827,8 +829,11 @@ export function AppView() {
 
   useLayoutEffect(() => {
     historyRequest.current = null;
-    setExtraFloors(0);
-    setEarlierPage(null);
+    if (preserveHistoryPage.current !== data?.storyTurns) {
+      setExtraFloors(0);
+      setEarlierPage(null);
+    }
+    preserveHistoryPage.current = null;
     setLoadingEarlier(false);
     return () => { historyRequest.current = null; };
   }, [data?.storyTurns, data?.config.activeCardId, data?.activeChatSlot, data?.config.visibleFloorLimit]);
@@ -1107,6 +1112,14 @@ export function AppView() {
         if (name === 'story_app_bootstrap' || name === 'story_app_replace_worldbook' || name === 'story_app_save_worldinfo' || name.includes('lorebook') || name.startsWith('story_app_import_') || name.startsWith('story_app_delete_')) {
           worldbookCacheRef.current.clear();
         }
+        if (name === 'story_app_set_hidden_turns') {
+          const current = latestDataForProxyRef.current;
+          // 保存期间切了卡、切了档或收到了更新的楼层时，旧回执不能覆盖当前正文。
+          if (!current || current.config.activeCardId !== sc.config.activeCardId ||
+              current.activeChatSlot !== sc.activeChatSlot || current.storyRevision !== data?.storyRevision) return;
+          preserveHistoryPage.current = sc.storyTurns;
+          setEarlierPage(page => updateEarlierVisibility(page, sc.hiddenChangedIndices ?? [], args.hidden === true));
+        }
         const prevCardId = latestDataForProxyRef.current?.config.activeCardId;
         const prevSlot = latestDataForProxyRef.current?.activeChatSlot;
         // 清空默认档后仍叫 default。撤销旧聊天的延迟写入，并让扩展重新取上下文。
@@ -1230,7 +1243,7 @@ export function AppView() {
       return false;
     }
     if (!text) return false;
-    if (sendingRef.current || pendingSend || (swiping.current && !swipeBase)) {
+    if (sendingRef.current || visibility.writing.current || pendingSend || (swiping.current && !swipeBase)) {
       if (origin?.helper) setHelperNotice('上一轮仍在处理中，本次行动未发送。');
       return false;
     }
@@ -2812,7 +2825,7 @@ export function AppView() {
   }
 
   async function swipeReply(direction: -1 | 1) {
-    if (!data || swiping.current || pendingSend || sendingRef.current || updateFlowLocked) return;
+    if (!data || visibility.writing.current || swiping.current || pendingSend || sendingRef.current || updateFlowLocked) return;
     const restoreFocus = typeof document !== 'undefined' && document.activeElement === composerRef.current;
     let triggeredGeneration = false;
     swiping.current = true;
@@ -2846,7 +2859,10 @@ export function AppView() {
     }
   }
 
+  const visibility = useTurnVisibility(data, callTool, setStatusMsg,
+    () => sendingRef.current || swiping.current || selectingGreeting.current || Boolean(pendingSend));
   const controls = readerControls({
+    savingVisibility: visibility.saving,
     canMessage, rollingBack, updateFlowLocked, waiting: Boolean(pendingSend),
     editingPlayer: Boolean(playerEdit), editingTurn: Boolean(editingTurnId),
     editingOpening, jumpingGreeting, pendingSwipe: Boolean(data?.pendingSwipe),
@@ -3552,6 +3568,7 @@ export function AppView() {
           }}
           history={{ hiddenFloors, visibleFloorLimit, loadingEarlier, loadEarlierFloors }}
           turns={{
+            changeVisibility: visibility.change,
             entries: visible.fullEntries, recentCount: recent.fullEntries.length, companionMode, controls, latestReplyRef,
             hasDraft: Boolean(composerText.trim()), userDisplayRegexScripts, floorStatMap, storedChat,
             loadFloorSnapshot, submitPlayerEdit, prepareReplay,
@@ -3578,7 +3595,7 @@ export function AppView() {
           }}
           generationReceipt={generationReceipt?.scope === proxyScope ? generationReceipt : undefined}
           toolbar={{
-            data, hasCard: Boolean(activeCard), statusMsg, setStatusMsg, callTool, appRef,
+            data, hasCard: Boolean(activeCard), statusMsg, setStatusMsg, callTool, appRef, changeVisibility: visibility.change,
             extensionMenu: hostMountEnabled ? extMenuHasItems : undefined,
             handleImportChatHistory, prepareReplay, handleSelectDirectorSubagent,
             switchingWriter: enhancedConfirmBusy || subagentSwitching,

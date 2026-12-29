@@ -3,10 +3,13 @@ import { callAppTool } from '../app-rpc';
 import type { AppClient, AppToolCall, BootstrapData, StoryTurnItem } from '../app-model';
 import { ReaderIcon, ReaderMenu } from '../ReaderMenu';
 import { DeleteSlotButton } from './DeleteHistoryButton';
+import { ContextEstimate } from './ContextEstimate';
+import { TurnVisibilityRange, type ChangeVisibility } from './TurnVisibility';
 import type { ReaderControls } from './reader-controls';
 
 export interface ToolbarProps {
-  data: Pick<BootstrapData, 'config' | 'chatSlots' | 'activeChatSlot' | 'storyTurns'>;
+  data: Pick<BootstrapData, 'config' | 'chatSlots' | 'activeChatSlot' | 'storyTurns' | 'storyRevision' | 'panelPreview' | 'hiddenTurnCount'>;
+  changeVisibility: ChangeVisibility;
   appRef: React.RefObject<AppClient | null>;
   hasCard: boolean;
   statusMsg: string;
@@ -20,9 +23,9 @@ export interface ToolbarProps {
 }
 
 export function ReaderToolbar({
-  data, appRef, hasCard, statusMsg, setStatusMsg, callTool, handleImportChatHistory, prepareReplay,
-  handleSelectDirectorSubagent, switchingWriter, extensionMenu, companionMode, controls, onRestore,
-}: ToolbarProps & { companionMode: boolean; controls: ReaderControls; onRestore: () => void }) {
+  data, appRef, hasCard, changeVisibility, statusMsg, setStatusMsg, callTool, handleImportChatHistory, prepareReplay,
+  handleSelectDirectorSubagent, switchingWriter, extensionMenu, visible = true, companionMode, controls, onRestore,
+}: ToolbarProps & { visible?: boolean; companionMode: boolean; controls: ReaderControls; onRestore: () => void }) {
   const { canMessage, rollingBack } = controls;
   const activeSlot = data.chatSlots?.find(slot => slot.slotId === (data.activeChatSlot || 'default'));
   const activeSlotLabel = activeSlot?.label || '存档';
@@ -128,6 +131,9 @@ export function ReaderToolbar({
             </button>
             {activeSlot && <DeleteSlotButton slot={activeSlot} disabled={controls.blockSlots}
               callTool={callTool} setStatusMsg={setStatusMsg} />}
+            <TurnVisibilityRange key={JSON.stringify([data.config.activeCardId, data.activeChatSlot, data.storyRevision])}
+              count={data.hiddenTurnCount ?? 0} change={changeVisibility}
+              disabled={controls.blockVisibility || !data.storyRevision || !data.storyTurns.length} />
           </ReaderMenu>
         )}
         <button
@@ -227,7 +233,12 @@ export function ReaderToolbar({
           </div>
         </ReaderMenu>
       </div>
-      {!companionMode && <div className="composer-status" title={statusMsg}>{statusMsg}</div>}
+      {!companionMode && (
+        <div className="composer-status">
+          <span className="composer-message" title={statusMsg}>{statusMsg}</span>
+          {visible && hasCard && <ContextEstimate appRef={appRef} data={data} />}
+        </div>
+      )}
     </div>
   );
 }

@@ -129,7 +129,7 @@ export function ReaderComposer({
           发送
         </button>
       </div>
-      <ReaderToolbar {...toolbar} companionMode={companionMode} controls={controls} onRestore={onRestore} />
+      <ReaderToolbar {...toolbar} visible={visible} companionMode={companionMode} controls={controls} onRestore={onRestore} />
     </div>
   );
 }

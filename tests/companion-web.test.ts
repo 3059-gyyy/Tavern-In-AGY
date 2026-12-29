@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   bytesToHex,
   chacha20Poly1305Open,
@@ -248,6 +248,21 @@ describe('CompanionWebManager E2E encrypted HTTP + auth + relay + security flow'
     expect(bootPlain?.structuredContent?.companionWebStatus?.running).toBe(true);
     expect(bootPlain?.structuredContent?.companionWebStatus?.pairCode).toBeNull();
     expect(bootPlain?.structuredContent?.companionWebStatus?.qrSvg).toBeNull();
+
+    // 预览若广播 revision，伴侣版会不断刷新 bootstrap 并重新请求打开的插槽。
+    const notify = vi.spyOn(mgr, 'notifyStateChanged');
+    for (const action of ['story_app_preview_context', 'story_app_set_hidden_turns']) {
+      const req = encryptCompanionJson(encKey, { action, params: {} }, 'rpc:req');
+      const res = await fetch(`${base}/api/rpc`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
+        body: JSON.stringify({ e2e: req }),
+      });
+      expect(res.status).toBe(200);
+      await res.json();
+      expect(notify).toHaveBeenCalledTimes(action === 'story_app_preview_context' ? 0 : 1);
+    }
+    notify.mockRestore();
 
     // 4. Restricted actions blocked & sensitive config keys stripped on story_app_update_config
     for (const blockedAction of [

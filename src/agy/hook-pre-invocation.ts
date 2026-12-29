@@ -917,11 +917,12 @@ export function handlePreInvocation(
     session.sessionStartPersonaSignature !== personaSignature;
   const pendingFork = needsStart && pendingForkPeek?.cardId === card.id ? storage.consumePendingFork() : null;
   const storyLog = new StoryLogStore(storage.rootDir);
-  // Ordinary non-director turns still use the host transcript without reading the entire save.
+  // 转录在隐藏后仍保留原文。仅有隐藏楼层的存档需要每轮从 JSONL 取扫描窗口。
   const selection = choiceNumber(lastUserInput);
   const turns = pendingFork?.turns ?? loadedTurns ??
-    (needsStart || selection ? storyLog.readTurns(storyKey) : undefined);
-  const context = turns && buildStoryInput(turns, lastUserInput, config, card, storyKey);
+    (needsStart || selection || session.sessionStartHasHiddenTurns ? storyLog.readTurns(storyKey) : undefined);
+  const context = turns && buildStoryInput(turns, lastUserInput, config, card, storyKey, { recentOnly: !needsStart });
+  if (needsStart && context && turns) session.sessionStartHasHiddenTurns = context.history.length !== turns.length;
   let promptInput = context?.userInput ?? lastUserInput;
   if (promptInput === lastUserInput && selection && !pendingFork && !turns?.length) {
     const previous = [...transcript].reverse().find(message => message.assistant);
@@ -929,9 +930,11 @@ export function handlePreInvocation(
   }
   if ((scopeSwitched || pendingFork) && context) session.recentMessages = recentStoryMessages(context.history, 10);
   const nextRecent = [...session.recentMessages, promptInput].slice(-20);
-  const scanMessages = transcript.length && !pendingFork
-    ? [...transcript.slice(-10).map(m => m.assistant ? cleanAssistantHistory(m.text) : m.text).filter(Boolean), promptInput]
-    : nextRecent;
+  const scanMessages = session.sessionStartHasHiddenTurns && context
+    ? context.scanMessages
+    : transcript.length && !pendingFork
+      ? [...transcript.slice(-10).map(m => m.assistant ? cleanAssistantHistory(m.text) : m.text).filter(Boolean), promptInput]
+      : nextRecent;
 
   const hasFreshNonDirectorScriptPrompts =
     Array.isArray(shared.stagedScriptPrompts) &&

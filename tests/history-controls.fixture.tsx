@@ -19,12 +19,22 @@ const boot = {
   })),
 };
 const calls: any[] = [];
+const visibility: any[] = [];
 let client: App;
 const host = {
   async connect(this: App) { client = this; }, async close() {}, getHostCapabilities() { return { message: {} }; },
   getHostContext() { return {}; }, async sendSizeChanged() {},
   async callServerTool(req: any) {
     const { action, params } = req.arguments;
+    if (action === 'story_app_set_hidden_turns') {
+      visibility.push(params);
+      const hidden = params.hidden;
+      return { structuredContent: {
+        ...boot, hiddenTurnCount: hidden ? 1 : 0, hiddenChangedCount: 1, hiddenChangedIndices: [1],
+        storyRevision: hidden ? 'hidden' : 'v1',
+        storyTurns: boot.storyTurns.map(turn => ({ ...turn, hidden: hidden && turn.index === 1 })),
+      } };
+    }
     if (['story_app_set_scoped_vars', 'story_app_set_chat_variables', 'story_app_delete_chat_slot', 'story_app_rollback_turn', 'story_app_save_chat_history',
       'story_app_export_chat_history'].includes(action)) calls.push({ action, ...params });
     if (action === 'story_app_save_chat_history') return { structuredContent: { savedPath: 'Downloads/test.jsonl' } };
@@ -54,6 +64,25 @@ async function run() {
   const picker = () => document.querySelector<HTMLInputElement>('.composer-toolbar input[type=file]')!;
   if (!picker().accept.includes('.jsonl')) throw Error('desktop file filter missing');
   const menu = document.querySelector<HTMLButtonElement>('.composer-toolbar .reader-menu-trigger')!;
+  menu.click();
+  const range = document.querySelector<HTMLInputElement>('[aria-label="隐藏楼层范围"]')!;
+  for (const value of ['1', '1-', '1-1']) {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(range, value);
+    range.dispatchEvent(new Event('input', { bubbles: true }));
+    await until(() => !button('隐藏').disabled);
+    if (!range.closest(':popover-open')) throw Error('typing dismissed the save menu');
+  }
+  button('隐藏').click();
+  await until(() => button('取消隐藏') && document.querySelector('.story-paper[data-hidden-turn]'));
+  const batch = visibility[0];
+  if (!batch.hidden || batch.range !== '1-1' || batch.expected.cardId !== 'hero' ||
+      batch.expected.chatSlot !== 'default' || batch.expected.revision !== 'v1') throw Error('wrong hide target');
+  document.querySelector<HTMLButtonElement>('.story-paper[data-hidden-turn] .reader-menu-trigger')!.click();
+  button('取消隐藏').click();
+  await until(() => !button('取消隐藏'));
+  if (visibility[1].turnIds[0] !== 't1' || visibility[1].hidden || visibility[1].expected.revision !== 'hidden') {
+    throw Error('restore missed the selected turn or used a stale revision');
+  }
   menu.click();
   button('清空记录').click();
   await until(() => document.querySelector('dialog[open]'));

@@ -9,6 +9,7 @@ import { StoryFloor } from '../StoryFloor';
 import { DeleteHistoryButton } from './DeleteHistoryButton';
 import { EditIcon } from './EditIcon';
 import type { FloorView } from './floor-view';
+import { TurnVisibilityButton, type ChangeVisibility } from './TurnVisibility';
 import type { ReaderControls } from './reader-controls';
 
 export interface TurnListProps {
@@ -17,6 +18,7 @@ export interface TurnListProps {
   recentCount: number;
   companionMode: boolean;
   controls: ReaderControls;
+  changeVisibility: ChangeVisibility;
   hasDraft: boolean;
   userDisplayRegexScripts: RegexScript[];
   floorStatMap: ReadonlyMap<string, Record<string, unknown>>;
@@ -63,6 +65,8 @@ export function TurnList({ view, turns }: { view: FloorView; turns: TurnListProp
           statData: floorStatMap.get(t.turnId) ?? data.statData ?? {},
         },
       }) !== userText;
+    const visibility = <TurnVisibilityButton turn={t} change={turns.changeVisibility}
+      disabled={controls.blockVisibility || !data.storyRevision} />;
     const removeFloor = (
       <DeleteHistoryButton key={data.storyRevision ?? data.storyTurns.at(-1)?.turnId}
         label={later ? '删除本楼及之后' : '删除本楼'}
@@ -123,8 +127,8 @@ export function TurnList({ view, turns }: { view: FloorView; turns: TurnListProp
                 <EditIcon />
               </button>
             )}
-            {t.userOnly && removeFloor}
-            <span className="muted">{userDisplayName}：</span>
+            {t.userOnly && <div className="floor-actions floor-actions-visible">{visibility}{removeFloor}</div>}
+            <span className="muted">{userDisplayName}{t.hidden ? ' · 已隐藏' : ''}：</span>
             {userRegexHit ? (
               <FloorRenderer
                 {...renderer}
@@ -148,12 +152,14 @@ export function TurnList({ view, turns }: { view: FloorView; turns: TurnListProp
           </div>
         ))}
         {!t.userOnly && <div className={assistantId != null ? 'story-paper mes' : 'story-paper'}
+          data-hidden-turn={t.hidden || undefined}
           ref={depth === 0 ? turns.latestReplyRef : undefined}
           {...(assistantId != null && { mesid: String(assistantId), is_user: 'false', is_system: 'false', ch_name: activeCard?.name })}>
           <div className="row">
             <span className="muted">
               #{t.index} · {activeCard?.name ?? '角色'}
               {t.statsSnapshot?.location ? ` · ${t.statsSnapshot.location}` : ''}
+              {t.hidden ? ' · 已隐藏（跳过历史注入）' : ''}
             </span>
             <div className="floor-actions floor-actions-visible">
               {!isEditing ? (
@@ -200,6 +206,7 @@ export function TurnList({ view, turns }: { view: FloorView; turns: TurnListProp
                 </>
               )}
               <ReaderMenu kind="floor" inline={companionMode} title="楼层操作">
+                {visibility}
                 <button
                   className="btn btn-xs"
                   disabled={controls.blockHistory}
