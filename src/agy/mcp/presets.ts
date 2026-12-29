@@ -1,17 +1,16 @@
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
-import { resolveRegexScripts } from '../../core/regex-engine.js';
 import { fromTavernPreset, toTavernPreset } from '../../core/tavern-helper-compat.js';
-import type { LorebookEntry, Preset, TavernHelperScript } from '../../core/types.js';
+import type { Preset, TavernHelperScript } from '../../core/types.js';
 import { findPresetByNameOrInUse, withRegexScripts } from './asset-metadata.js';
-import { getActiveStoryKey, type ActionContext } from './context.js';
+import type { ActionContext } from './context.js';
 import { APP_ONLY_META } from './registry.js';
 import { parseJsonText, type ConsumeUpload } from './uploads.js';
 
-type Dependencies = Pick<ActionContext, 'registerAppAction' | 'storage' | 'storyLog' | 'buildBootstrapPayload' | 'syncAppResourceMetadata'>;
+type Dependencies = Pick<ActionContext, 'registerAppAction' | 'storage' | 'buildBootstrapPayload' | 'syncAppResourceMetadata'>;
 
 export function registerPresetActions(deps: Dependencies, consumeUploadPayload: ConsumeUpload) {
-  const { registerAppAction, storage, storyLog, buildBootstrapPayload, syncAppResourceMetadata } = deps;
+  const { registerAppAction, storage, buildBootstrapPayload, syncAppResourceMetadata } = deps;
 
   registerAppAction(
     'story_app_toggle_preset_prompt',
@@ -59,68 +58,6 @@ export function registerPresetActions(deps: Dependencies, consumeUploadPayload: 
       if (!preset) throw new Error(`Preset not found: ${presetId}`);
       const item = preset.prompts.find((p) => p.identifier === identifier);
       if (!item) throw new Error(`Prompt item not found: ${identifier}`);
-      if (item.marker) {
-        const cfg = storage.getConfig();
-        const card = cfg.activeCardId ? storage.getCard(cfg.activeCardId) ?? undefined : undefined;
-        const lbs = storage.listLorebooks();
-        const allEntries: LorebookEntry[] = [];
-        for (const lbId of cfg.activeLorebookIds ?? []) {
-          const lb = lbs.find((b) => b.id === lbId);
-          if (lb?.entries) allEntries.push(...lb.entries);
-        }
-        if (card?.embeddedLorebook?.entries) {
-          allEntries.push(...card.embeddedLorebook.entries);
-        }
-        const collectLore = (wantPos: LorebookEntry['position']) =>
-          allEntries
-            .filter((e) => e.enabled && e.constant && e.position === wantPos && e.content)
-            .map((e) => `[${e.comment || '条目'}]\n${e.content}`)
-            .join('\n\n');
-        let preview = '';
-        if (identifier === 'personaDescription') {
-          preview = cfg.userPersona || '（当前未填写玩家人设）';
-        } else if (identifier === 'charDescription') {
-          preview = card?.description || '（当前角色卡无描述）';
-        } else if (identifier === 'charPersonality') {
-          preview = card?.personality || '（当前角色卡无性格设定）';
-        } else if (identifier === 'scenario') {
-          preview = card?.scenario || '（当前角色卡无场景设定）';
-        } else if (identifier === 'dialogueExamples') {
-          preview = card?.messageExample || '（无对话示例）';
-        } else if (identifier === 'worldInfoBefore') {
-          preview = collectLore('before_char') || '（当前无常驻的「角色定义前」世界书条目；关键词触发条目会在命中时注入）';
-        } else if (identifier === 'worldInfoAfter') {
-          preview = collectLore('after_char') || '（当前无常驻的「角色定义后」世界书条目；关键词触发条目会在命中时注入）';
-        } else if (identifier === 'chatHistory') {
-          const storyKey = getActiveStoryKey(cfg);
-          const turns = storyLog.readTurns(storyKey);
-          const hiddenCount = turns.filter((t) => Boolean(t.hidden)).length;
-          const promptRegex = resolveRegexScripts(storage.getGlobalRegexScripts(), preset, card).filter(
-            (r) => !r.disabled && Boolean(r.findRegex?.trim()) && !r.markdownOnly,
-          );
-          const hist = storyLog.formatForForkResume(
-            turns,
-            card?.name || 'Character',
-            cfg.userName || 'User',
-            { memoryPlugin: cfg.memoryPlugin },
-            promptRegex,
-          );
-          const inChatEntries = allEntries
-            .filter((e) => e.enabled && e.constant && e.position === 'in_chat' && e.content)
-            .sort((a, b) => (b.depth ?? 4) - (a.depth ?? 4));
-          const inChatBlock = inChatEntries.length > 0
-            ? `${inChatEntries.map((e) => `[世界书 @D${e.depth ?? 4} · ${e.role || 'system'} · ${e.comment || '条目'}]\n${e.content}`).join('\n\n')}\n\n--- 以下为有效聊天记录 ---\n\n`
-            : '';
-          const header = `[有效聊天记录预览 · 共 ${turns.length} 楼，已隐藏 ${hiddenCount} 楼，已应用发送正则]\n\n`;
-          preview = header + inChatBlock + (hist || '（当前无有效聊天记录）');
-        } else {
-          preview = '（该插槽由系统在生成时动态填充）';
-        }
-        return {
-          content: [{ type: 'text', text: 'ok' }],
-          structuredContent: { presetId, item: { ...item, content: preview } },
-        };
-      }
       return {
         content: [{ type: 'text', text: 'ok' }],
         structuredContent: { presetId, item },

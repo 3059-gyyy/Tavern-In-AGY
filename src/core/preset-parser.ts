@@ -277,6 +277,8 @@ export interface PresetSlots {
 export interface CompilePresetOptions {
   /** Optional EJS template renderer executed before macro evaluation on every prompt block */
   ejsRender?: (raw: string) => string;
+  /** Observe the already rendered slot without re-running macros or changing their order. */
+  onSlot?: (identifier: string, content: string) => void;
 }
 
 export interface PositionedPromptBlock {
@@ -372,6 +374,7 @@ export function compilePreset(
       if (slotValue && slotValue.trim().length > 0) {
         const renderedSlot = renderBlock(slotValue);
         if (renderedSlot) {
+          options.onSlot?.(item.identifier, renderedSlot);
           if (afterChatHistory) {
             trailingPostBlocks.push(renderedSlot);
           } else {

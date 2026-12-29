@@ -13,6 +13,7 @@ import { evaluateMacros, type MacroContext } from './macro-engine.js';
 import {
   compareInChatDepthBlocks,
   compilePreset,
+  type CompilePresetOptions,
   type PositionedPromptBlock,
 } from './preset-parser.js';
 import { scanLorebooks } from './lorebook-engine.js';
@@ -167,6 +168,8 @@ export function assembleSessionStart(params: {
   regexScripts?: RegexScript[];
   /** SillyTavern depth of Turn #0 opening greeting (default: 1 when currentUserInput is set, else 0) */
   greetingDepth?: number;
+  /** 预览不执行 EJS、不登记记忆契约；插槽只观察正常组装顺序中的已渲染片段。 */
+  preview?: Pick<CompilePresetOptions, 'onSlot'>;
 }): SessionStartBundle {
   const {
     config,
@@ -182,6 +185,7 @@ export function assembleSessionStart(params: {
     directorLedgerText,
     regexScripts,
     greetingDepth,
+    preview,
   } = params;
   const allBooks = card.embeddedLorebook ? [card.embeddedLorebook, ...lorebooks] : lorebooks;
   const userName = config.userName || 'User';
@@ -235,7 +239,7 @@ export function assembleSessionStart(params: {
   };
 
   const ejsRender = (raw: string): string =>
-    renderEjsTemplate(raw, {
+    preview ? raw : renderEjsTemplate(raw, {
       statData,
       vars: ctx.vars,
       scopedVariables: scopedForEjs,
@@ -289,7 +293,7 @@ export function assembleSessionStart(params: {
 
   if (preset) {
     // Pass raw slots so compilePreset evaluates EJS + macros exactly once in true prompt_order
-    const compiled = compilePreset(preset, ctx, rawSlots, { ejsRender });
+    const compiled = compilePreset(preset, ctx, rawSlots, { ejsRender, onSlot: preview?.onSlot });
     if (compiled.staticText) {
       parts.push(compiled.staticText);
     }
@@ -369,6 +373,7 @@ export function assembleSessionStart(params: {
     .sort(compareInChatDepthBlocks);
 
   // 1. Opening Scene (#0) + Prior Story History (turns up to second-to-last message)
+  const historyStart = parts.length;
   const firstDepth = greetingDepth ?? Infinity;
   for (const prompt of extension.preUser) {
     if (prompt.depth > firstDepth) parts.push(prompt.text);
@@ -412,6 +417,7 @@ export function assembleSessionStart(params: {
   if (preUserDepthBlocks.length > 0) {
     parts.push(preUserDepthBlocks.map((b) => b.text).join('\n'));
   }
+  const historyEnd = parts.length;
 
   const compactState = formatCompactState(session.state, card.name);
   if (compactState) {
@@ -437,10 +443,13 @@ export function assembleSessionStart(params: {
   }
 
   // 4. Depth = 0 In-Chat injections (World Info @D0 + Preset @D0), sorted by Role (user -> assistant -> system) + order asc
+  const postInputStart = parts.length;
   if (postUserDepthBlocks.length > 0) {
     parts.push(postUserDepthBlocks.map((b) => b.text).join('\n'));
   }
   parts.push(...extension.postUser);
+  // 展示开场、历史和深度注入，跳过独立的实时状态、作者注释和下一条用户输入。
+  preview?.onSlot?.('chatHistory', [...parts.slice(historyStart, historyEnd), ...parts.slice(postInputStart)].join('\n\n---\n\n'));
 
   // 5. Relative blocks below `chatHistory` (Post-History Instructions / JB / Assistant Prefill) — true tail anchor
   if (deferredTrailingPostHistory) {
@@ -448,7 +457,9 @@ export function assembleSessionStart(params: {
   }
 
   const memoryContract = buildMemoryPromptInstruction(config.memoryPlugin);
-  session.memoryContractInjected = !!memoryContract && (config.memoryPlugin?.usePresetSummary ? 'preset' : true);
+  if (!preview) {
+    session.memoryContractInjected = !!memoryContract && (config.memoryPlugin?.usePresetSummary ? 'preset' : true);
+  }
   if (memoryContract) {
     parts.push(memoryContract);
   }
