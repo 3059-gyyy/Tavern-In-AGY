@@ -609,7 +609,8 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         if (written && record) {
           record.assignedFunction = typeof value === 'function' ? value : undefined;
           const scriptId = scriptParentIds.get(receiver);
-          record.hostExport = scriptId ? { scriptId, value } : undefined;
+          record.hostExport = scriptId && window.__TAVERN_SCRIPT_REGISTRY__?.get(scriptId)?.allowHostExport === true
+            ? { scriptId, value } : undefined;
         }
         return written;
       },

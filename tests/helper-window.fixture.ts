@@ -14,6 +14,18 @@ async function exercise() {
       window.otherTop = window.top !== window.parent;
       window.addEventListener('replace', () => { parent.helperApi = parent.helperApi; });
     ` },
+    { id: 'toolbar', name: 'toolbar', enabled: true, source: 'global', content: `
+      // Some helpers scan up to window.top before registering their configuration buttons.
+      const root = window.top;
+      const menu = root.document.getElementById('extensionsMenu');
+      if (root !== parent || root !== top || !menu) throw Error('wrong menu host');
+      const button = root.document.createElement('button');
+      button.textContent = 'settings';
+      button.onclick = () => { menu.dataset.open = 'yes'; };
+      menu.appendChild(button);
+      root.toolbarApi = { ready: true };
+      window.addEventListener('pagehide', () => button.remove());
+    ` },
     { id: 'nested', name: 'nested', enabled: true, source: 'global', writerAdapter: 'twintail', content: `
       if (!window.otherTop || self !== window || this !== window || globalThis !== window) throw Error('wrong local window');
       if (top !== parent || window.top !== top || window.parent !== parent || parent.parent !== top) throw Error('wrong root');
@@ -34,6 +46,9 @@ async function exercise() {
       parent.postMessage('ready', '*');
     ` },
   ];
+  const menu = document.createElement('div');
+  menu.id = 'extensionsMenu';
+  document.body.append(menu);
   const runtime = createRef<MvuZodRuntimeHandle>();
   const root = createRoot(document.getElementById('root')!);
   const initialized = new Promise<void>((resolve, reject) => {
@@ -54,6 +69,8 @@ async function exercise() {
   if (window.fetch === original || await (await window.fetch('/unused')).text() !== 'hooked') throw Error('fetch not patched');
   const host = window as Window & { helperProbe?: number; helperApi?: object };
   const read = runtime.current!.getScriptHostExport;
+  menu.querySelector('button')?.click();
+  if (menu.dataset.open !== 'yes' || read('toolbar', 'toolbarApi')) throw Error('unbound toolbar failed');
   const api = host.helperApi;
   if (!api || read('nested', 'helperApi') !== api || read('basic', 'helperApi')) throw Error('wrong owner');
   host.helperApi = {};
@@ -67,6 +84,7 @@ async function exercise() {
   await Promise.resolve();
   window.dispatchEvent(new Event('check'));
   if (window.fetch !== original || 'helperProbe' in host || 'helperApi' in host || read('nested', 'fetch')) throw Error('missing cleanup');
+  if (menu.childElementCount || 'toolbarApi' in host) throw Error('toolbar not removed');
   root.unmount();
 
   const isolated = document.createElement('iframe');

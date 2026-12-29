@@ -21,6 +21,8 @@ export function safeJsonForInlineScript(value: unknown): string {
 export type InlineHelperScript = Pick<TavernHelperScript, 'name' | 'content' | 'id' | 'button' | 'info'> & {
   /** 仅在组装运行时传入，让脚本把酒馆侧栏视为最外层窗口。 */
   useHostWindow?: boolean;
+  /** 仅手动绑定的写手适配脚本可导出接口。 */
+  allowHostExport?: boolean;
 };
 
 type BuiltinHelperModule = 'zod' | 'lodash' | 'jquery' | 'yaml' | 'mvu_zod' | 'mvu';
@@ -253,9 +255,9 @@ export function buildInlineHelperTags(scripts: InlineHelperScript[], macros?: He
   });
   const slotCounts = new Map<string, number>();
   for (const match of registrations) if (match) slotCounts.set(match[2], (slotCounts.get(match[2]) ?? 0) + 1);
-  const metadata = resolved.map(({ id, name, button, info, useHostWindow }) => [
+  const metadata = resolved.map(({ id, name, button, info, useHostWindow, allowHostExport }) => [
     id,
-    { id, name, info: typeof info === 'string' ? info : '', inferButtons: !button, buttons: button?.buttons ?? [], useHostWindow },
+    { id, name, info: typeof info === 'string' ? info : '', inferButtons: !button, buttons: button?.buttons ?? [], useHostWindow, allowHostExport },
   ]);
   const tags = [`<script>window.__TAVERN_SCRIPT_REGISTRY__ = new Map(${safeJsonForInlineScript(metadata)});</script>`];
   for (const [index, script] of resolved.entries()) {
