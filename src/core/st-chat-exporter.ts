@@ -12,7 +12,7 @@ interface ChatExport {
 }
 
 function replyExtra(turn: StoryTurn) {
-  return { reasoning: turn.thought, tavern_memory_summary: turn.memorySummary };
+  return { reasoning: turn.thought, tavern_memory_summary: turn.memorySummary, tavern_hidden_turn: turn.hidden };
 }
 
 /** Export the saved messages, before any display regexes or extension DOM edits. */
@@ -36,7 +36,7 @@ export function serializeSillyTavernChat({
       lines.push(JSON.stringify({
         name: turn.userName || legacyUserName || userName, is_user: true, is_system: false,
         send_date: turn.createdAt, mes: turn.userMessage ?? '',
-        extra: turn.userOnly ? { tavern_user_only: true } : {},
+        extra: turn.userOnly ? { tavern_user_only: true, tavern_hidden_turn: turn.hidden } : {},
       }));
     }
     if (turn.userOnly) continue;

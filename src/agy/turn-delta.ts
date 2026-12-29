@@ -4,7 +4,7 @@ import { getActiveStoryKey, StoryLogStore } from '../core/story-log.js';
 import { clearStagedSubmission } from '../core/story-turn-handoff.js';
 import { layoutExtensionPrompts } from '../core/extension-prompt-layout.js';
 import { matchesPromptSnapshot } from './submission-scope.js';
-import { LORE_SCAN_RECENT_TURNS, scanLorebooks } from '../core/lorebook-engine.js';
+import { scanLorebooks } from '../core/lorebook-engine.js';
 import { CURRENT_USER_INPUT_NOTICE, formatCompactState } from '../core/prompt-assembler.js';
 import { evaluateMacros, type MacroContext } from '../core/macro-engine.js';
 import { renderEjsTemplate } from '../core/ejs-engine.js';
@@ -85,13 +85,14 @@ export function buildTurnDelta(params: BuildTurnDeltaParams): TurnDelta | null {
 
   const turns = (() => {
     try {
-      // Keep one extra turn to resolve a choice at the start of the scan window.
-      return storyLog.readTurns(storyKey).slice(-LORE_SCAN_RECENT_TURNS - 1);
+      return storyLog.readTurns(storyKey);
     } catch {
       return [];
     }
   })();
-  const { userInput, scanMessages } = buildStoryInput(turns, shared.lastUserInputForCommit ?? '', config, card, storyKey);
+  const { userInput, scanMessages } = buildStoryInput(
+    turns, shared.lastUserInputForCommit ?? '', config, card, storyKey, { recentOnly: true },
+  );
   const parts: string[] = [];
   parts.push(`[Current Story Turn · Delta]\nturnId: ${turnId}`);
   // The leased writer already has the card and history. Preserve the ST positions as

@@ -279,6 +279,30 @@ describe('writer and planner leases across turns', () => {
     expect(afterCard).toContain('[Story Director · Turn Router · Replace]');
   });
 
+  it('replaces the writer on hide and restore without losing the saved floor', async () => {
+    const turnId = turnIdOf(markerOf('敲门'));
+    bootWriter(turnId);
+    await call('story_commit_turn', { turnId, narrative: '屋中密信' });
+    const log = new StoryLogStore(dataDir);
+    const setHidden = (hidden: boolean) => call('story_app_call', {
+      action: 'story_app_set_hidden_turns',
+      params: {
+        range: '1', hidden,
+        expected: { cardId: 'hero', chatSlot: 'default', revision: log.getFileRevision('hero')!.revision },
+      },
+    });
+    await setHidden(true);
+    const next = markerOf('进门');
+    expect(next).toContain('Turn Router · Replace');
+    const second = turnIdOf(next);
+    expect(JSON.stringify(bootWriter(second, 'writer-2'))).not.toMatch(/屋中密信|敲门/);
+    await call('story_commit_turn', { turnId: second, narrative: '寻物' });
+    await setHidden(false);
+    const restored = markerOf('再看一遍');
+    expect(restored).toContain('Turn Router · Replace');
+    expect(JSON.stringify(bootWriter(turnIdOf(restored), 'writer-3'))).toContain('屋中密信');
+  });
+
   it('retires the lease when a floor the writer already served was rolled back', async () => {
     const first = markerOf('第一句');
     const turnId = turnIdOf(first);

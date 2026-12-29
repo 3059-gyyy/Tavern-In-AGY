@@ -236,6 +236,8 @@ export interface PromptPaddingConfig {
 
 export interface PendingForkContext {
   cardId: string;
+  /** 同一份外部 JSONL 可以反复导入到不同槽位，回复 ID 并不跨存档唯一。 */
+  storyKey?: string;
   turns: StoryTurn[];
   state: LiveCharacterState;
   statData?: Record<string, unknown>;
@@ -330,6 +332,8 @@ export interface SessionRuntime {
   sessionStartCardId?: string;
   sessionStartStoryKey?: string;
   sessionStartContextEpoch?: number;
+  /** 有隐藏楼层时，非导演模式从存档读取扫描窗口，宿主转录仍含隐藏前的原文。 */
+  sessionStartHasHiddenTurns?: boolean;
   /** Changes when the active save or its history is replaced. */
   storyContextEpoch?: number;
   sessionStartPresetId?: string;

@@ -153,52 +153,49 @@ export function registerHistoryActions(deps: Dependencies) {
       title: 'Hide or Unhide Story Turns',
       description: 'Mark specified turns (by turnIds or 1-based range like "1-10") as hidden from prompt context without deleting them.',
       inputSchema: {
-        turnIds: z.array(z.string()).optional(),
-        range: z.string().optional(),
+        turnIds: z.array(z.string().min(1)).optional(),
+        range: z.string().max(256, '楼层范围过长，请分批操作').optional(),
         hidden: z.boolean(),
+        expected: z.object({
+          cardId: z.string().min(1), chatSlot: z.string().min(1), revision: z.string().min(1),
+        }),
       },
       _meta: APP_ONLY_META,
     },
-    async ({ turnIds, range, hidden }) => {
+    ({ expected, ...selection }) => {
       const config = storage.getConfig();
-      const storyKey = getActiveStoryKey(config);
-      const turns = storyLog.readTurns(storyKey);
-      const idSet = new Set(turnIds ?? []);
-      const indexSet = new Set<number>();
-      if (typeof range === 'string' && range.trim()) {
-        for (const part of range.split(/[,，\s]+/)) {
-          const seg = part.trim();
-          if (!seg) continue;
-          const match = seg.match(/^(\d+)(?:-(\d+))?$/);
-          if (!match) continue;
-          const a = parseInt(match[1], 10);
-          const b = match[2] ? parseInt(match[2], 10) : a;
-          const lo = Math.min(a, b);
-          const hi = Math.max(a, b);
-          for (let i = lo; i <= hi; i++) indexSet.add(i);
-        }
+      if (config.activeCardId !== expected.cardId ||
+          (config.activeChatSlots?.[expected.cardId] || 'default') !== expected.chatSlot ||
+          getHeavySubsystems().imDispatcher.isDirectorBusy(storage)) {
+        throw new Error('当前存档已切换或正在生成，请稍后刷新');
       }
-      let changed = 0;
-      const updated = turns.map((turn) => {
-        if (idSet.has(turn.turnId) || indexSet.has(turn.index)) {
-          changed += 1;
-          if (hidden) return { ...turn, hidden: true };
-          const { hidden: _omitted, ...rest } = turn;
-          return rest;
-        }
-        return turn;
-      });
-      if (changed > 0) {
-        storyLog.replaceTurns(storyKey, updated);
+      const storyKey = getActiveStoryKey(config);
+      const changed = storyLog.setTurnsHidden(storyKey, expected.revision, selection);
+      if (changed.length) {
+        // 保留旧租约 ID，导演下轮会按 epoch 退役写手和规划器。这里不能回滚 MVU 或表格。
         const session = storage.getSession(DEFAULT_SESSION_ID);
-        if (session.writerLease) {
-          session.writerLease = undefined;
-          storage.saveSession(session);
+        session.storyContextEpoch = (session.storyContextEpoch ?? 0) + 1;
+        if (!session.pendingPlotPlan?.storyKey || session.pendingPlotPlan.storyKey === storyKey) {
+          session.pendingPlotPlan = undefined;
+        }
+        storage.saveSession(session);
+        // 已预约的分支持有独立快照，仅同步相同回复的可见性。
+        const fork = storage.peekPendingFork();
+        if (fork?.cardId === expected.cardId && (!fork.storyKey || fork.storyKey === storyKey)) {
+          const ids = new Set(changed.map(t => t.turnId));
+          if (fork.turns.some(t => ids.has(t.turnId))) {
+            for (const t of fork.turns) if (ids.has(t.turnId)) t.hidden = selection.hidden || undefined;
+            storage.setPendingFork(fork);
+          }
         }
       }
       return {
-        content: [{ type: 'text', text: hidden ? `已隐藏 ${changed} 楼` : `已恢复 ${changed} 楼` }],
-        structuredContent: buildBootstrapPayload(),
+        content: [{ type: 'text', text: selection.hidden ? `已隐藏 ${changed.length} 楼` : `已恢复 ${changed.length} 楼` }],
+        structuredContent: {
+          ...buildBootstrapPayload(),
+          hiddenChangedCount: changed.length,
+          hiddenChangedIndices: changed.map(turn => turn.index),
+        },
       };
     },
   );
@@ -333,9 +330,11 @@ export function registerHistoryActions(deps: Dependencies) {
       const config = storage.getConfig();
       const cardId = config.activeCardId || 'default';
       const session = storage.getSession(DEFAULT_SESSION_ID);
-      const turns = storyLog.readTurns(getActiveStoryKey(config));
+      const storyKey = getActiveStoryKey(config);
+      const turns = storyLog.readTurns(storyKey);
       storage.setPendingFork({
         cardId,
+        storyKey,
         turns,
         state: { ...session.state },
         statData: session.statData ?? {},

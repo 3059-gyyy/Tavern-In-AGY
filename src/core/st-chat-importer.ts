@@ -267,7 +267,7 @@ export function parseSillyTavernChatJsonl(
   let pendingUserName: string | undefined;
   const defaultUserName = userName ?? readUserName(options.fallbackUserName);
 
-  const commitTurn = (userMessage: string | undefined, aiMsg: RawStMessage | null) => {
+  const commitTurn = (userMessage: string | undefined, aiMsg: RawStMessage | null, hidden: boolean) => {
     const rawNarrative = aiMsg && typeof aiMsg.mes === 'string' ? aiMsg.mes : '';
     const extractedMem = extractMemorySummary(rawNarrative);
     const persistedNarrative =
@@ -284,6 +284,7 @@ export function parseSillyTavernChatJsonl(
       ...(userMessage !== undefined ? { userMessage } : {}),
       ...(pendingUserName ? { userName: pendingUserName } : {}),
       ...(aiMsg === null ? { userOnly: true } : {}),
+      ...(hidden ? { hidden: true } : {}),
       narrative: persistedNarrative,
       createdAt,
     };
@@ -320,6 +321,7 @@ export function parseSillyTavernChatJsonl(
         const memory = extractMemorySummary(text);
         return {
           ...turn, turnId: `${turn.turnId}-swipe-${i}`, createdAt: parseIsoTimestamp(info?.send_date, ts),
+          hidden: extraField({ extra }, 'tavern_hidden_turn') === true || undefined,
           narrative: memory.matchedTag === 'memory_summary' ? memory.strippedText : text,
           memorySummary: typeof summary === 'string' ? summary : memory.summary,
           thought: extractReasoning({ extra }),
@@ -331,8 +333,10 @@ export function parseSillyTavernChatJsonl(
     turnIndex += 1;
   };
 
-  const flushTurn = (aiMsg: RawStMessage | null) => {
-    commitTurn(pendingUserParts.length > 0 ? pendingUserParts.join('\n\n') : undefined, aiMsg);
+  const flushTurn = (aiMsg: RawStMessage | null, source = aiMsg) => {
+    // 隐藏是当前候选整轮的属性。沿用 extra 往返，is_system 仍按原规则跳过。
+    const hidden = source !== null && extraField(source, 'tavern_hidden_turn') === true;
+    commitTurn(pendingUserParts.length > 0 ? pendingUserParts.join('\n\n') : undefined, aiMsg, hidden);
     pendingUserParts = [];
     pendingUserDate = undefined;
     pendingUserName = undefined;
@@ -348,7 +352,7 @@ export function parseSillyTavernChatJsonl(
       if (pendingUserDate === undefined) {
         pendingUserDate = msg.send_date;
       }
-      if (extraField(msg, 'tavern_user_only') === true) flushTurn(null);
+      if (extraField(msg, 'tavern_user_only') === true) flushTurn(null, msg);
     } else {
       flushTurn(msg);
     }
