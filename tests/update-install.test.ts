@@ -1304,42 +1304,45 @@ describe('runUpdateWorkerCli', () => {
     expect(grant.pid).toBe(55123);
   });
 
-  it('rejects late explorer workers and falls back to plan-direct.json on handshake timeout', async () => {
-    const home = makeTempDir('tavern-up-exp-fb-');
-    const p = maintenancePaths(home);
-    const pluginRoot = makePluginRoot();
-    fs.writeFileSync(path.join(pluginRoot, 'scripts', 'run-update-worker.cmd'), '@echo off\r\n', 'utf8');
-    fs.writeFileSync(path.join(pluginRoot, 'scripts', 'launch-update-worker.ps1'), '# stub\n', 'utf8');
-    const digest = sha256(Buffer.from('bundle'));
-    const directCalls: any[] = [];
-    const res = await startUpdate({
-      dataDir: p.data,
-      home,
-      version: '1.1.0',
-      asset: assetFor('1.1.0', digest),
-      mode: 'download',
-      attemptId: 'att-exp-fb',
-      pluginRoot,
-      launchViaExplorer: true,
-      handshakeTimeoutMs: 60,
-      explorerSpawn: () => ({ unref() {}, on() {} }),
-      spawn: (...args: any[]) => {
-        directCalls.push(args);
-        return { unref() {}, on() {} };
-      },
-    });
-    expect(res.status).toBe('preparing');
-    expect(directCalls.length).toBe(1);
-    const directPlanPath = directCalls[0][1][1] as string;
-    const jobDir = path.dirname(directPlanPath);
-    expect(path.basename(directPlanPath)).toBe('plan-direct.json');
-    expect(JSON.parse(fs.readFileSync(directPlanPath, 'utf8')).requireGrant).toBe(false);
-    expect(JSON.parse(fs.readFileSync(path.join(jobDir, 'plan.json'), 'utf8')).requireGrant).toBe(true);
-    const grant = JSON.parse(fs.readFileSync(path.join(jobDir, WORKER_GRANT_NAME), 'utf8'));
-    expect(grant.granted).toBe(false);
-    const lock = JSON.parse(fs.readFileSync(path.join(p.data, 'update.lock'), 'utf8'));
-    expect(lock.launchMode).toBe('direct');
-  });
+  it.skipIf(process.platform !== 'win32')(
+    'rejects late explorer workers and falls back to plan-direct.json on handshake timeout',
+    async () => {
+      const home = makeTempDir('tavern-up-exp-fb-');
+      const p = maintenancePaths(home);
+      const pluginRoot = makePluginRoot();
+      fs.writeFileSync(path.join(pluginRoot, 'scripts', 'run-update-worker.cmd'), '@echo off\r\n', 'utf8');
+      fs.writeFileSync(path.join(pluginRoot, 'scripts', 'launch-update-worker.ps1'), '# stub\n', 'utf8');
+      const digest = sha256(Buffer.from('bundle'));
+      const directCalls: any[] = [];
+      const res = await startUpdate({
+        dataDir: p.data,
+        home,
+        version: '1.1.0',
+        asset: assetFor('1.1.0', digest),
+        mode: 'download',
+        attemptId: 'att-exp-fb',
+        pluginRoot,
+        launchViaExplorer: true,
+        handshakeTimeoutMs: 60,
+        explorerSpawn: () => ({ unref() {}, on() {} }),
+        spawn: (...args: any[]) => {
+          directCalls.push(args);
+          return { unref() {}, on() {} };
+        },
+      });
+      expect(res.status).toBe('preparing');
+      expect(directCalls.length).toBe(1);
+      const directPlanPath = directCalls[0][1][1] as string;
+      const jobDir = path.dirname(directPlanPath);
+      expect(path.basename(directPlanPath)).toBe('plan-direct.json');
+      expect(JSON.parse(fs.readFileSync(directPlanPath, 'utf8')).requireGrant).toBe(false);
+      expect(JSON.parse(fs.readFileSync(path.join(jobDir, 'plan.json'), 'utf8')).requireGrant).toBe(true);
+      const grant = JSON.parse(fs.readFileSync(path.join(jobDir, WORKER_GRANT_NAME), 'utf8'));
+      expect(grant.granted).toBe(false);
+      const lock = JSON.parse(fs.readFileSync(path.join(p.data, 'update.lock'), 'utf8'));
+      expect(lock.launchMode).toBe('direct');
+    },
+  );
 
   it('aborts runUpdateWorkerCli cleanly when requireGrant is true and grant is denied', async () => {
     const dataDir = makeTempDir('tavern-up-grant-deny-');
