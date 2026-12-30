@@ -63,9 +63,9 @@ The only MCP calls you may make, through `call_mcp_tool` with `ServerName: "tave
 
 4. **Clean up, only when the marker says so.** Under the spawn and reuse variants there is nothing to clean up: the writer and the planner are leases, and the plugin retires them through the replace variant. The background analyzer subagent of Step 5 is always killed after its reply. Done when nothing is left running that the marker did not ask you to keep.
 
-5. **Run the background loop, if one is due.** It is due when the writer's reply carries `[PENDING_ANALYSIS:<count> model=<tier> type=<agent>]` (`type` is optional).
+5. **Run the background loop, if one is due.** It is due when the writer's reply carries `[PENDING_ANALYSIS:<count> model=<tier>]` (optionally followed by `type=<agent>`).
 
-   - Dispatch a fresh analyzer using the tag’s exact `type` and `model` as `TypeName` and `Model`. Keep any tier suffix in the name. Use the router marker for omitted fields. Its prompt starts with `[STORY_BG_JOB]`.
+   - Dispatch a fresh analyzer subagent exactly as the marker or the tag specifies; its prompt starts with `[STORY_BG_JOB]`.
    - Wait for its reply, then kill it.
    - Dispatch again while the reply ends with `[REMAINING:<M>]`, `M > 0`, and it does not carry `[BUDGET_EXHAUSTED]`. That tag means this turn's dispatch limit is reached: the jobs that remain are kept for the next turn.
    - Stop if a reply carries neither `[REMAINING:...]` nor `[PLOT_READY]`.  

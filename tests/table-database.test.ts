@@ -584,8 +584,8 @@ describe('All 8 (TableDB, QRF, RUBY) Combinations, Ordering & Zero-Footprint Aud
       { conversationId: 'conv-qrf-solo', lastUserInput: '翻开柜台上的旧账本' },
       storage,
     ).injectSteps?.[0]?.systemMessage.systemMessage ?? '';
-    expect(tieredMsg).toContain('TypeName="story-plot-planner-flash", Role="Story Plot Planner", Model="flash"');
-    expect(tieredMsg).toContain('TypeName="story-writer-pro", Role="Story Turn Writer", Model="pro"');
+    expect(tieredMsg).toContain('Role="Story Plot Planner", Model="flash"');
+    expect(tieredMsg).toContain('Role="Story Turn Writer", Model="pro"');
   });
 
   it('shows the planner a world-book index, hands named entries to the writer, and never injects them twice', () => {

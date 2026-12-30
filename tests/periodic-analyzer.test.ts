@@ -51,7 +51,6 @@ import {
 import { beginTurnHandoff } from '../src/core/story-turn-handoff.js';
 import { handleSessionStart } from '../src/agy/hook-session-start.js';
 import { handlePreInvocation } from '../src/agy/hook-pre-invocation.js';
-import { commitStoryTurn } from '../src/agy/commit-turn.js';
 
 const tempDirs: string[] = [];
 
@@ -594,21 +593,6 @@ describe('Periodic Analyzer (clean-room RUBY v1/v2/v3 parity)', () => {
     expect(state.bookmarks.task_1).toBe(5);
   });
 
-  it('carries the selected analyzer definition in the writer receipt', async () => {
-    const storage = createTempStorage();
-    const card = makeSyntheticRubyCard();
-    storage.saveCard(card);
-    storage.saveConfig({
-      activeCardId: card.id,
-      directorSubagentType: 'story-writer-enhanced',
-      periodicAnalyzer: { ...storage.getConfig().periodicAnalyzer!, enabled: true, subagentModel: 'flash_lite' },
-    });
-    const result = await commitStoryTurn({ userMessage: '进门', narrative: '画室里静悄悄的。' }, storage);
-    expect(result.ok && result.analyzerNotice).toContain(
-      '[PENDING_ANALYSIS:1 model=flash_lite type=story-analyzer-enhanced-flash-lite]',
-    );
-  });
-
   it('executes full subagent director -> story-analyzer -> story_update_state -> next SessionStart loop', () => {
     const storage = createTempStorage();
     const card = makeSyntheticRubyCard();
@@ -710,7 +694,7 @@ describe('Periodic Analyzer (clean-room RUBY v1/v2/v3 parity)', () => {
     );
     const routerMsg = preManual.injectSteps?.[0]?.systemMessage.systemMessage ?? '';
     expect(routerMsg).toContain('Story Director · Analysis Router');
-    expect(routerMsg).toContain('TypeName="story-analyzer-flash", Role="Story Background Analyzer", Model="flash"');
+    expect(routerMsg).toContain('Model="flash"');
     expect(routerMsg).toContain('Do NOT dispatch story-writer');
 
     // Rollback sync clamps state

@@ -225,8 +225,7 @@ npm run update
    - **开启 RP 模式方式**：Antigravity **不存在 `/agents` 斜杠命令**，AGY 2.0 桌面端主窗口输入框下也没有独立 Agent 下拉框；正确操作是在需要玩 RP 的窗口发送 **`/rp`** 绑定单窗口导演模式并打开侧边栏，退出发送 **`/rp off`**（其他普通编程窗口 100% 零注入）。
 3. **Subagent 模型档位限制**：
    - `invoke_subagent.Model` 与 Agent frontmatter 的 `model:` **只接受 4 个抽象枚举**：`inherit` / `flash_lite` / `flash` / `pro`，无法填具体模型代号（如 `4 neon`、`4 hydrogen`）。
-   - 如果定义声明 `model: inherit`，只传 `Model` 仍可能沿用主窗口模型。源码安装和发布打包时，`writeTieredAgents` 从普通版和加强版的写手、剧情规划、后台分析定义生成固定档位副本。只需维护 `plugin/agents` 下的原件。
-   - `resolveDirectorAgents` 分别读取三个角色的档位，派发时让 `TypeName` 与 `Model` 匹配，例如 `story-writer-pro` 对应 `pro`，`story-plot-planner-flash-lite` 对应 `flash_lite`。具体模型由 AGY 映射。要跟随主窗口，选择 `inherit` 保留原定义名。内置 `self` 始终跟随主窗口。
+   - 若想实现「导演用 `4 hydrogen` + 写手用强模型」，只能主窗口左下角手动选 `4 hydrogen` 并让导演派发时传 `Model: "pro"`（具体 `pro` 档映射哪款模型以客户端实测为准）；若要精确锁定 `4 neon` / `4 carbon`，则主窗口选目标模型并保持 `Model: "inherit"`。
 4. **空白欢迎页（Welcome back）无 `message` 能力**：
    - 当左侧还是新窗口欢迎页、未发送过任何消息时，没有 `owning conversation`，宿主下发给侧边栏的 `hostCapabilities` 不含 `message`（输入框会禁用）；先在左侧发第一句建立对话后刷新/重开侧边栏即可解锁。
 5. **共享 Session 与 Conversation Session 同步**：

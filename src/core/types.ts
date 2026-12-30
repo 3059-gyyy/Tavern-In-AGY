@@ -61,11 +61,10 @@ export interface TavernHelperScript {
   button?: { enabled: boolean; buttons: TavernHelperScriptButton[] };
 }
 
-import {
-  type PendingPlotPlan,
-  type PlotPlannerConfig,
-  type TableDatabaseConfig,
-  resolvePlotPlannerConfig,
+import type {
+  PendingPlotPlan,
+  PlotPlannerConfig,
+  TableDatabaseConfig,
 } from './table-db-types.js';
 export * from './table-db-types.js';
 
@@ -1333,27 +1332,6 @@ export function resolveDirectorSubagentTypes(
 
 export function resolveDirectorWriterModel(raw?: DirectorWriterModel | string): DirectorWriterModel {
   return raw === 'flash' || raw === 'flash_lite' || raw === 'pro' ? raw : 'inherit';
-}
-
-// AGY may honor the definition's model over the invocation's Model. Keep both in
-// sync with the files produced by writeTieredAgents. A built-in self has no file.
-export function resolveDirectorAgents(
-  config: Pick<TavernConfig, 'directorSubagentType' | 'writerModel' | 'plotPlanner' | 'periodicAnalyzer'>,
-  analyzerModel = resolvePeriodicAnalyzerConfig(config.periodicAnalyzer).subagentModel,
-) {
-  const base = resolveDirectorSubagentTypes(config.directorSubagentType);
-  const writerModel = base.writerType === 'self' ? undefined : resolveDirectorWriterModel(config.writerModel);
-  const plotModel = resolvePlotPlannerConfig(config.plotPlanner).subagentModel ?? 'inherit';
-  const name = (type: string, model?: DirectorWriterModel) =>
-    !model || model === 'inherit' ? type : `${type}-${model.replace('_', '-')}`;
-  return {
-    writerType: name(base.writerType, writerModel),
-    writerModel,
-    plannerType: name(base.plannerType, plotModel),
-    plotModel,
-    analyzerType: name(base.analyzerType, analyzerModel),
-    analyzerModel,
-  };
 }
 
 export function createDefaultConfig(): TavernConfig {

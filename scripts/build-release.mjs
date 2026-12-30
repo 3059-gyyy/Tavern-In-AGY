@@ -137,26 +137,6 @@ export function getBackendBundleOptions(projectRoot) {
   };
 }
 
-// AGY can keep the parent model when an agent declares "inherit", even with an
-// explicit invoke_subagent Model. Derive the tiered definitions from the same
-// prompts and tool policies for both source installs and release packages.
-export function writeTieredAgents(agentsDir) {
-  for (const role of ['story-writer', 'story-plot-planner', 'story-analyzer']) {
-    for (const base of [role, `${role}-enhanced`]) {
-      const source = fs.readFileSync(path.join(agentsDir, `${base}.md`), 'utf8');
-      const header = source.match(/^---\r?\n[\s\S]*?\r?\n---(?=\r?\n|$)/)?.[0];
-      if (!header || !header.split(/\r?\n/).includes(`name: ${base}`) || !/^model: inherit$/m.test(header)) {
-        throw new Error(`Unexpected agent frontmatter in ${base}.md`);
-      }
-      for (const model of ['flash_lite', 'flash', 'pro']) {
-        const name = `${base}-${model.replace('_', '-')}`;
-        const variant = header.replace(/^name: .+$/m, `name: ${name}`).replace(/^model: inherit$/m, `model: ${model}`);
-        fs.writeFileSync(path.join(agentsDir, `${name}.md`), variant + source.slice(header.length), { flag: 'wx' });
-      }
-    }
-  }
-}
-
 export async function buildReleaseBundle({ projectRoot, buildUi = true, outDir } = {}) {
   const root = path.resolve(projectRoot || path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'));
   const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
@@ -208,7 +188,6 @@ export async function buildReleaseBundle({ projectRoot, buildUi = true, outDir }
     for (const item of PLUGIN_COPY_ITEMS) {
       copyItem(path.join(root, 'plugin', item), path.join(prebuiltDir, item));
     }
-    writeTieredAgents(path.join(prebuiltDir, 'agents'));
     for (const file of INSTALLER_COPY_FILES) {
       copyItem(path.join(root, file), path.join(prebuiltDir, file));
     }

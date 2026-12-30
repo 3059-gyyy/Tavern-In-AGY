@@ -12,7 +12,7 @@ import {
 } from '../core/story-director.js';
 import { computeServedFloorsHash } from '../core/writer-lease.js';
 import {
-  resolveDirectorAgents,
+  resolveDirectorSubagentTypes,
   resolvePlotPlannerConfig,
   type LiveCharacterState,
   type MvuCommand,
@@ -291,11 +291,12 @@ export async function commitStoryTurn(
       .then(() => emitImProcessStage(storage, 'background_done'))
       .catch(() => undefined);
   }
-  const { analyzerType, analyzerModel } = resolveDirectorAgents(config, analyzerEval.subagentModel);
-  const analyzerTypeSuffix = analyzerType === 'story-analyzer' ? '' : ` type=${analyzerType}`;
+  const { analyzerType: analyzerSubagentType } = resolveDirectorSubagentTypes(config.directorSubagentType);
+  const analyzerTypeSuffix =
+    analyzerSubagentType === 'story-analyzer-enhanced' ? ` type=${analyzerSubagentType}` : '';
   const analyzerNotice =
     analyzerEval.mode === 'subagent' && analyzerEval.queuedCount > 0
-      ? ` [PENDING_ANALYSIS:${analyzerEval.queuedCount} model=${analyzerModel}${analyzerTypeSuffix}]`
+      ? ` [PENDING_ANALYSIS:${analyzerEval.queuedCount} model=${analyzerEval.subagentModel ?? 'flash'}${analyzerTypeSuffix}]`
       : analyzerEval.mode === 'external_api' && analyzerEval.queuedCount > 0
         ? ` (后台记忆库/档案同步已启动: ${analyzerEval.queuedCount} 项)`
         : '';

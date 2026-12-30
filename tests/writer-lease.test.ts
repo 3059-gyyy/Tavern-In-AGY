@@ -361,19 +361,6 @@ describe('writer and planner leases across turns', () => {
     expect(second).toContain('喵～');
   });
 
-  it('reuses the selected writer tier and replaces it when the tier changes', () => {
-    storage.saveConfig({ directorSubagentType: 'story-writer-enhanced', writerModel: 'flash_lite' });
-    const first = markerOf('第一句');
-    expect(first).toContain('TypeName="story-writer-enhanced-flash-lite", Role="Story Turn Writer", Model="flash_lite"');
-    bootWriter(turnIdOf(first));
-    expect(markerOf('第二句')).toContain(`send_message(Recipient="${writerConv}"`);
-
-    storage.saveConfig({ writerModel: 'pro' });
-    const third = markerOf('第三句');
-    expect(third).toContain(`manage_subagents(Action="kill", ConversationIds=["${writerConv}"])`);
-    expect(third).toContain('TypeName="story-writer-enhanced-pro", Role="Story Turn Writer", Model="pro"');
-  });
-
   it('retires the lease once it served the configured number of turns', () => {
     const first = markerOf('第一句');
     bootWriter(turnIdOf(first));
@@ -679,11 +666,10 @@ describe('writer and planner leases across turns', () => {
     expect((await call('story_get_state')).turnCount).toBe(0);
   });
 
-  it.each(['turn threshold', 'model change'])('reuses the plot planner and retires it on %s', async (reason) => {
+  it('leases the plot planner too: reuses it, counts committed plans and retires it at the turn threshold', async () => {
     storage.saveConfig({
       plotPlanner: {
         ...resolvePlotPlannerConfig(),
-        subagentModel: 'flash',
         enabled: true,
         contextTurns: 6,
         includeTableDbContext: false,
@@ -704,7 +690,7 @@ describe('writer and planner leases across turns', () => {
     // Turn 1: no planner yet → both the planner and the writer are spawned.
     const first = markerOf('第一句');
     expect(first).toContain('[Story Director · Two-Stage Plot + Turn Router]');
-    expect(first).toContain('TypeName="story-plot-planner-flash", Role="Story Plot Planner", Model="flash"');
+    expect(first).toContain('Role="Story Plot Planner"');
     expect(first).toContain('Role="Story Turn Writer"');
 
     const plotBoot = handleSessionStart(
@@ -742,19 +728,14 @@ describe('writer and planner leases across turns', () => {
     });
     expect(storage.getSession('default').plannerLease?.turnsServed).toBe(2);
 
-    // Turn 3: either change retires only the planner. The writer stays leased.
-    if (reason === 'model change') {
-      storage.saveConfig({ plotPlanner: { ...storage.getConfig().plotPlanner!, subagentModel: 'pro' } });
-    } else {
-      storage.saveConfig({ plannerLeaseMaxTurns: 2, writerLeaseMaxTurns: 8 });
-    }
+    // Turn 3: the planner reached its turn threshold → killed and respawned; the writer stays leased.
+    storage.saveConfig({ plannerLeaseMaxTurns: 2, writerLeaseMaxTurns: 8 });
     // The director runs on a floor cycle (interval 1): advance one committed floor so it is due.
     new StoryLogStore(path.join(dataDir)).appendTurn('hero', { userMessage: '第二句', narrative: '第二层正文。' });
     const third = markerOf('第三句');
     expect(third).toContain('[Story Director · Two-Stage Plot + Turn Router]');
     expect(third).toContain(`manage_subagents(Action="kill", ConversationIds=["${plannerConv}"])`);
-    const tier = reason === 'model change' ? 'pro' : 'flash';
-    expect(third).toContain(`TypeName="story-plot-planner-${tier}", Role="Story Plot Planner", Model="${tier}"`);
+    expect(third).toContain('Role="Story Plot Planner"');
     expect(third).toContain(`send_message(Recipient="${writerConv}"`);
     expect(storage.getSession('default').plannerLease).toBeUndefined();
   });
