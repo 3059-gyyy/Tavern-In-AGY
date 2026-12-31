@@ -15,7 +15,7 @@ import {
   resolveDirectorWriterModel,
   type TavernConfig,
 } from '../../core/types.js';
-import { changeUserPersona, personaRevision, readUserPersonas, resolvePersonaForCard } from '../../core/user-personas.js';
+import { changeUserPersona, personaRevision, readUserPersonas } from '../../core/user-personas.js';
 import { clearAllLeases } from '../../core/writer-lease.js';
 import { DEFAULT_SESSION_ID, getActiveStoryKey, type ActionContext } from './context.js';
 import { APP_ONLY_META } from './registry.js';
@@ -157,12 +157,6 @@ export function registerSettingsActions(deps: Dependencies, consumeUploadPayload
       if (patch.panelFullscreenShortcut !== undefined) {
         mergedPatch.panelFullscreenShortcut = patch.panelFullscreenShortcut.trim();
       }
-      if (patch.activeCardId !== undefined && patch.activeCardId !== prev.activeCardId && patch.activeCardId) {
-        const boundPersona = resolvePersonaForCard(prev, patch.activeCardId);
-        if (boundPersona) {
-          Object.assign(mergedPatch, boundPersona);
-        }
-      }
       const next = storage.saveConfig(mergedPatch);
       if ((patch.enabled === false && prev.enabled) ||
           (patch.directorMode !== undefined && patch.directorMode !== prev.directorMode)) {
@@ -295,12 +289,17 @@ export function registerSettingsActions(deps: Dependencies, consumeUploadPayload
     },
     async ({ change, revision }) => {
       const current = storage.getConfig();
+      // 切到未绑定的卡不会改变玩家列表版本，另一个窗口仍可能拿着旧卡的绑定按钮。
+      if ((change?.type === 'bind' || change?.type === 'unbind') &&
+          (!current.activeCardId || change.cardId !== current.activeCardId || storage.getCard(change.cardId)?.id !== change.cardId)) {
+        throw new Error('当前角色卡已切换或删除，请刷新侧栏后再试');
+      }
       const next = change ? storage.saveConfig(changeUserPersona(current, change, revision)) : current;
       const library = readUserPersonas(next);
       return {
         content: [{ type: 'text', text: 'ok' }],
         structuredContent: {
-          ...library, revision: personaRevision(library), legacyUserName: next.legacyUserName,
+          ...library, revision: personaRevision(library), legacyUserName: next.legacyUserName, activeCardId: next.activeCardId,
         },
       };
     },

@@ -6,6 +6,7 @@ import { parsePresetJson } from '../../core/preset-parser.js';
 import { parseSillyTavernChatJsonl } from '../../core/st-chat-importer.js';
 import { resolveStoryKey } from '../../core/story-log.js';
 import type { CharacterCard, TavernConfig } from '../../core/types.js';
+import { resolvePersonaForCard } from '../../core/user-personas.js';
 import { clearAllLeases } from '../../core/writer-lease.js';
 import { DEFAULT_SESSION_ID, getActiveStoryKey, type ActionContext } from './context.js';
 import { APP_ONLY_META } from './registry.js';
@@ -192,7 +193,8 @@ export function registerImportActions(deps: Dependencies, consumeUploadPayload: 
       }
 
       const greetings = [card.firstMessage, ...(card.alternateGreetings ?? [])];
-      const parsed = parseSillyTavernChatJsonl(rawText, { greetings, fallbackUserName: config.userName || 'User' });
+      const fallbackUserName = resolvePersonaForCard(config, targetCardId)?.userName || config.userName || 'User';
+      const parsed = parseSillyTavernChatJsonl(rawText, { greetings, fallbackUserName });
 
       const currentSlotId = config.activeChatSlots?.[targetCardId] || 'default';
       const currentStoryKey = resolveStoryKey(targetCardId, currentSlotId);
@@ -208,7 +210,7 @@ export function registerImportActions(deps: Dependencies, consumeUploadPayload: 
       }
 
       storyLog.replaceTurns(storyKey, parsed.turns.map(turn => ({
-        ...turn, userName: turn.userName || parsed.userName || config.userName || 'User',
+        ...turn, userName: turn.userName || parsed.userName || fallbackUserName,
       })), parsed.replyChoices);
       // Reset old TableDB snapshots on this replaced slot so unrelated snapshots never contaminate imported history
       storage.deleteStoryTableDatabase(storyKey);

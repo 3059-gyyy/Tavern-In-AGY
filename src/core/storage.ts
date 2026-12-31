@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { githubRepository } from './extension-source.js';
-import { readUserPersonas } from './user-personas.js';
+import { readUserPersonas, resolvePersonaForCard, withoutCardBinding } from './user-personas.js';
 import {
   addCardMediaOrigins,
   extractOriginsFromText,
@@ -439,8 +439,11 @@ export class TavernStorage {
   // 只传本次变更的字段。这里重新读盘后按顶层键合并，回传整个旧配置会覆盖其他窗口的修改。
   // 更新嵌套设置时，调用方先合并该设置内需要保留的字段。
   saveConfig(patch: Partial<TavernConfig>): TavernConfig {
-    const merged = { ...this.getConfig(), ...patch };
-    if (merged.userPersonas && !patch.userPersonas && (patch.userName !== undefined || patch.userPersona !== undefined)) {
+    // 侧栏、助手 /go、IM 和导入都在此切卡。切卡和更新玩家必须一次落盘，供新档初始化使用。
+    const current = this.getConfig();
+    const bound = patch.userPersonas ? undefined : resolvePersonaForCard(current, patch.activeCardId);
+    const merged = { ...current, ...patch, ...bound };
+    if (merged.userPersonas && !bound && !patch.userPersonas && (patch.userName !== undefined || patch.userPersona !== undefined)) {
       // A legacy caller updated only the scalar projection; keep its selected profile in sync.
       merged.userPersonas = readUserPersonas(merged);
     }
@@ -630,6 +633,9 @@ export class TavernStorage {
     const cfgPatch: Partial<TavernConfig> = {};
     if (cfg.activeCardId === id) {
       cfgPatch.activeCardId = null;
+    }
+    if (cfg.userPersonas?.cardBindings?.[id]) {
+      cfgPatch.userPersonas = withoutCardBinding(readUserPersonas(cfg), id);
     }
     if (cfg.activeChatSlots && id in cfg.activeChatSlots) {
       const nextSlots = { ...cfg.activeChatSlots };

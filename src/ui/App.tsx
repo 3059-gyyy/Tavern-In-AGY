@@ -192,10 +192,13 @@ export function AppView() {
   const onPersonaSnapshot = useCallback((snapshot: PersonaSnapshot) => {
     const active = snapshot.profiles.find(p => p.id === snapshot.activeId);
     if (!active) return;
-    setData(prev => prev && ({
-      ...prev,
-      config: { ...prev.config, userName: active.name, userPersona: active.description, legacyUserName: snapshot.legacyUserName },
-    }));
+    setData(prev => {
+      if (!prev || (snapshot.activeCardId !== undefined && snapshot.activeCardId !== prev.config.activeCardId)) return prev;
+      return {
+        ...prev,
+        config: { ...prev.config, userName: active.name, userPersona: active.description, legacyUserName: snapshot.legacyUserName },
+      };
+    });
   }, []);
   const [statusMsg, setStatusMsg] = useState<string>('正在连接 TavernInAGY 本地引擎...');
   const fullscreenSettings = usePanelFullscreen(

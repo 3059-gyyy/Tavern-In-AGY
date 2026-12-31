@@ -5,7 +5,6 @@ import { resolveStoryKey } from '../../core/story-log.js';
 import { clearTurnHandoff } from '../../core/story-turn-handoff.js';
 import { toTavernRegex } from '../../core/tavern-helper-compat.js';
 import { createDefaultState } from '../../core/types.js';
-import { resolvePersonaForCard } from '../../core/user-personas.js';
 import { embeddedWorldInfoIndex, helperContentHash, isHtmlBeautifyRegex } from './asset-metadata.js';
 import { DEFAULT_SESSION_ID, getActiveStoryKey, type ActionContext } from './context.js';
 import { APP_ONLY_META } from './registry.js';
@@ -341,9 +340,7 @@ export function registerCardActions(deps: Dependencies) {
       if (!matched) {
         return { content: [{ type: 'text', text: `character not found: ${name}` }], structuredContent: { ok: false, error: `找不到角色卡: ${name}` } };
       }
-      const prevConfig = storage.getConfig();
-      const boundPersona = resolvePersonaForCard(prevConfig, matched.id);
-      const nextConfig = storage.saveConfig({ activeCardId: matched.id, ...(boundPersona ?? {}) });
+      const nextConfig = storage.saveConfig({ activeCardId: matched.id });
       syncSessionToStoryKey(nextConfig, getActiveStoryKey(nextConfig));
       return {
         content: [{ type: 'text', text: `switched to ${matched.name}` }],

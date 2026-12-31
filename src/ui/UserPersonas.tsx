@@ -4,6 +4,7 @@ import type { UserPersona, UserPersonaChange, UserPersonaLibrary } from '../core
 export interface PersonaSnapshot extends UserPersonaLibrary {
   revision: string;
   legacyUserName?: string;
+  activeCardId?: string | null;
 }
 
 interface Props {
@@ -43,7 +44,7 @@ export function UserPersonas({ open, pending, refresh, activeCardId, cards = [],
     return () => {
       if (sequence === requestSequence.current) ++requestSequence.current;
     };
-  }, [open, editing, busy, reload, refresh, request, onSnapshot]);
+  }, [open, editing, busy, reload, refresh, activeCardId, request, onSnapshot]);
 
   if (!open) return null;
   function edit(persona: UserPersona | null) {
@@ -73,7 +74,8 @@ export function UserPersonas({ open, pending, refresh, activeCardId, cards = [],
       setBusy(false);
     }
   }
-  const locked = busy || pending;
+  const staleCard = shelf?.activeCardId !== undefined && shelf.activeCardId !== activeCardId;
+  const locked = busy || pending || (!editing && staleCard);
   return (
     <section className="main-scroll persona-panel" aria-label="玩家人设">
       <div className="row">
@@ -122,7 +124,8 @@ export function UserPersonas({ open, pending, refresh, activeCardId, cards = [],
         </form>
       ) : (
         <>
-          <div className="persona-help">未绑定的角色卡共用当前玩家；点击「绑定当前角色」可在切换角色时自动切到对应玩家。</div>
+          <div className="persona-help">切换角色卡时自动使用绑定的玩家。未绑定时沿用当前玩家。切换人设不影响已有楼层。</div>
+          {staleCard && <div className="muted" role="status">角色卡已变更，请点右上角「刷新」同步。</div>}
           <ul className="persona-list">
             {shelf.profiles.map(profile => {
               const active = profile.id === shelf.activeId;
@@ -152,7 +155,7 @@ export function UserPersonas({ open, pending, refresh, activeCardId, cards = [],
                   </div>
                   <p>{profile.description || '还没有填写人设描述'}</p>
                   {boundCardNames.length > 0 && (
-                    <div className="muted" style={{ fontSize: 11.5, marginTop: 4 }}>
+                    <div className="muted persona-bindings">
                       已绑定角色：{boundCardNames.join('、')}
                     </div>
                   )}

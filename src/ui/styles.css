@@ -479,6 +479,16 @@ body {
   box-shadow: inset 2px 0 var(--ink-accent);
 }
 
+.persona-list .row, .persona-list .persona-actions {
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
+.persona-list .persona-bindings {
+  font-size: 12px;
+  margin-top: 4px;
+}
+
 .persona-list p {
   margin-top: 4px;
   display: -webkit-box;
