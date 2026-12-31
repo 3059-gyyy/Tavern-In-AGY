@@ -15,7 +15,7 @@ import {
   resolveDirectorWriterModel,
   type TavernConfig,
 } from '../../core/types.js';
-import { changeUserPersona, personaRevision, readUserPersonas } from '../../core/user-personas.js';
+import { changeUserPersona, personaRevision, readUserPersonas, resolvePersonaForCard } from '../../core/user-personas.js';
 import { clearAllLeases } from '../../core/writer-lease.js';
 import { DEFAULT_SESSION_ID, getActiveStoryKey, type ActionContext } from './context.js';
 import { APP_ONLY_META } from './registry.js';
@@ -157,6 +157,12 @@ export function registerSettingsActions(deps: Dependencies, consumeUploadPayload
       if (patch.panelFullscreenShortcut !== undefined) {
         mergedPatch.panelFullscreenShortcut = patch.panelFullscreenShortcut.trim();
       }
+      if (patch.activeCardId !== undefined && patch.activeCardId !== prev.activeCardId && patch.activeCardId) {
+        const boundPersona = resolvePersonaForCard(prev, patch.activeCardId);
+        if (boundPersona) {
+          Object.assign(mergedPatch, boundPersona);
+        }
+      }
       const next = storage.saveConfig(mergedPatch);
       if ((patch.enabled === false && prev.enabled) ||
           (patch.directorMode !== undefined && patch.directorMode !== prev.directorMode)) {
@@ -281,6 +287,8 @@ export function registerSettingsActions(deps: Dependencies, consumeUploadPayload
           z.object({ type: z.literal('edit'), id: z.string(), name: z.string(), description: z.string() }),
           z.object({ type: z.literal('activate'), id: z.string() }),
           z.object({ type: z.literal('delete'), id: z.string() }),
+          z.object({ type: z.literal('bind'), id: z.string(), cardId: z.string() }),
+          z.object({ type: z.literal('unbind'), cardId: z.string() }),
         ]).optional(),
       },
       _meta: APP_ONLY_META,

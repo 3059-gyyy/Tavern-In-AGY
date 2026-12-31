@@ -1,6 +1,23 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { SessionRuntime, TavernConfig, UserPersonaLibrary, UserPersonaChange } from './types.js';
 
+function cleanCardBindings(
+  raw: Record<string, string> | undefined,
+  profiles: UserPersonaLibrary['profiles'],
+): Record<string, string> | undefined {
+  if (!raw) return undefined;
+  const validIds = new Set(profiles.map(p => p.id));
+  const out: Record<string, string> = {};
+  let count = 0;
+  for (const [cardId, personaId] of Object.entries(raw)) {
+    if (cardId && validIds.has(personaId)) {
+      out[cardId] = personaId;
+      count += 1;
+    }
+  }
+  return count > 0 ? out : undefined;
+}
+
 // The old scalar fields remain the public projection, including for older plugin builds.
 // Legacy libraries are materialized only on a write, never by opening the panel.
 export function readUserPersonas(config: TavernConfig): UserPersonaLibrary {
@@ -11,9 +28,12 @@ export function readUserPersonas(config: TavernConfig): UserPersonaLibrary {
   };
   const saved = config.userPersonas;
   if (!saved) return { activeId: active.id, profiles: [active] };
+  const profiles = saved.profiles.map(profile => profile.id === active.id ? active : profile);
+  const cardBindings = cleanCardBindings(saved.cardBindings, profiles);
   return {
     activeId: active.id,
-    profiles: saved.profiles.map(profile => profile.id === active.id ? active : profile),
+    profiles,
+    ...(cardBindings ? { cardBindings } : {}),
   };
 }
 
@@ -27,11 +47,27 @@ export function activePersonaSignature(config: TavernConfig): string | undefined
   return createHash('sha256').update(JSON.stringify([config.userName, config.userPersona])).digest('hex');
 }
 
+export function resolvePersonaForCard(config: TavernConfig, cardId: string | null | undefined) {
+  if (!cardId) return undefined;
+  const library = readUserPersonas(config);
+  const boundId = library.cardBindings?.[cardId];
+  if (!boundId || boundId === library.activeId) return undefined;
+  const bound = library.profiles.find(p => p.id === boundId);
+  if (!bound) return undefined;
+  return {
+    userPersonas: { ...library, activeId: bound.id },
+    userName: bound.name,
+    userPersona: bound.description,
+    legacyUserName: config.legacyUserName || config.userName || 'User',
+  };
+}
+
 export function changeUserPersona(config: TavernConfig, change: UserPersonaChange, revision?: string) {
   const library = readUserPersonas(config);
   if (revision !== personaRevision(library)) throw new Error('玩家列表已更新，请刷新后再试');
   let { profiles, activeId } = library;
-  if (change.type !== 'create' && !profiles.some(p => p.id === change.id)) {
+  let nextBindings: Record<string, string> | undefined = library.cardBindings ? { ...library.cardBindings } : undefined;
+  if (change.type !== 'create' && change.type !== 'unbind' && !profiles.some(p => p.id === change.id)) {
     throw new Error('此人设已不存在');
   }
   if (change.type === 'create' || change.type === 'edit') {
@@ -46,14 +82,24 @@ export function changeUserPersona(config: TavernConfig, change: UserPersonaChang
     }
   } else if (change.type === 'activate') {
     activeId = change.id;
+  } else if (change.type === 'bind') {
+    const cardId = change.cardId.trim();
+    if (!cardId) throw new Error('请先选择角色卡');
+    nextBindings = { ...(nextBindings ?? {}), [cardId]: change.id };
+    activeId = change.id;
+  } else if (change.type === 'unbind') {
+    if (nextBindings && change.cardId in nextBindings) {
+      delete nextBindings[change.cardId];
+    }
   } else {
     if (change.id === activeId) throw new Error('请先切换到其他人设，再删除当前玩家');
     profiles = profiles.filter(p => p.id !== change.id);
   }
   const active = profiles.find(p => p.id === activeId);
   if (!active) throw new Error('当前玩家不存在，请刷新后再试');
+  const cardBindings = cleanCardBindings(nextBindings, profiles);
   return {
-    userPersonas: { activeId, profiles },
+    userPersonas: { activeId, profiles, ...(cardBindings ? { cardBindings } : {}) },
     userName: active.name,
     userPersona: active.description,
     // Do not rewrite old story files just because the player switched personas.

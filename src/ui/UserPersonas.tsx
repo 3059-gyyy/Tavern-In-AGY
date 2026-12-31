@@ -10,11 +10,13 @@ interface Props {
   open: boolean;
   pending: boolean;
   refresh: number;
+  activeCardId?: string | null;
+  cards?: ReadonlyArray<{ id: string; name: string }>;
   request: (change?: UserPersonaChange, revision?: string) => Promise<PersonaSnapshot>;
   onSnapshot: (snapshot: PersonaSnapshot) => void;
 }
 
-export function UserPersonas({ open, pending, refresh, request, onSnapshot }: Props) {
+export function UserPersonas({ open, pending, refresh, activeCardId, cards = [], request, onSnapshot }: Props) {
   const [shelf, setShelf] = useState<PersonaSnapshot>();
   const [draft, setDraft] = useState<UserPersona | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -120,10 +122,14 @@ export function UserPersonas({ open, pending, refresh, request, onSnapshot }: Pr
         </form>
       ) : (
         <>
-          <div className="persona-help">所有角色卡共用当前玩家。切换后从下一轮生效，不改写已有楼层。</div>
+          <div className="persona-help">未绑定的角色卡共用当前玩家；点击「绑定当前角色」可在切换角色时自动切到对应玩家。</div>
           <ul className="persona-list">
             {shelf.profiles.map(profile => {
               const active = profile.id === shelf.activeId;
+              const boundToCurrent = Boolean(activeCardId && shelf.cardBindings?.[activeCardId] === profile.id);
+              const boundCardNames = cards
+                .filter(card => shelf.cardBindings?.[card.id] === profile.id)
+                .map(card => card.name);
               return (
                 <li key={profile.id} aria-current={active}>
                   <div className="row">
@@ -132,10 +138,24 @@ export function UserPersonas({ open, pending, refresh, request, onSnapshot }: Pr
                       {active ? <span>使用中</span> :
                         <button className="btn" disabled={locked}
                           onClick={() => void submit({ type: 'activate', id: profile.id })}>使用</button>}
+                      {activeCardId && (
+                        boundToCurrent ? (
+                          <button className="btn" disabled={locked}
+                            onClick={() => void submit({ type: 'unbind', cardId: activeCardId })}>解绑</button>
+                        ) : (
+                          <button className="btn" disabled={locked}
+                            onClick={() => void submit({ type: 'bind', id: profile.id, cardId: activeCardId })}>绑定当前角色</button>
+                        )
+                      )}
                       <button className="btn" disabled={busy} onClick={() => edit(profile)}>编辑</button>
                     </div>
                   </div>
                   <p>{profile.description || '还没有填写人设描述'}</p>
+                  {boundCardNames.length > 0 && (
+                    <div className="muted" style={{ fontSize: 11.5, marginTop: 4 }}>
+                      已绑定角色：{boundCardNames.join('、')}
+                    </div>
+                  )}
                 </li>
               );
             })}
