@@ -24,7 +24,7 @@ import {
 } from '../core/prompt-assembler.js';
 import { hasEjsInAssets, initEjsSandbox } from '../core/ejs-engine.js';
 import { applyMvuUpdates, computeMvuBlockSignature } from '../core/mvu-engine.js';
-import { pairedSpans } from '../core/paired-history.js';
+import { pairedSpans } from '../core/st-history.js';
 import { resolveRegexScripts } from '../core/regex-engine.js';
 import { buildStoryInput, choiceNumber, cleanAssistantHistory, recentStoryMessages, withSelectedAction } from '../core/story-input.js';
 import { StoryLogStore, countHistoryMessages, resolveStoryKey } from '../core/story-log.js';

@@ -1,4 +1,5 @@
-import { pairedSpans, pairingEnabled } from '../../core/paired-history.js';
+import { pairedSpans } from '../../core/st-history.js';
+import { pairingEnabled } from '../../core/paired-history.js';
 import { z } from 'zod';
 import { mergeReplacedCharacterCard } from '../../core/card-library.js';
 import { addCardMediaOrigins, parseCharacterCardJson, parseCharacterCardPng } from '../../core/card-parser.js';

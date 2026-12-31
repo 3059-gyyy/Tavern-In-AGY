@@ -1,4 +1,4 @@
-import { pairedSpans } from '../../core/paired-history.js';
+import { pairedSpans } from '../../core/st-history.js';
 import { z } from 'zod';
 import { mergeChatAnalysisLorebooks } from '../../core/analyzer-engine.js';
 import { resolveRegexScripts } from '../../core/regex-engine.js';

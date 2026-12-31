@@ -7,7 +7,7 @@ import { layoutExtensionPrompts } from '../core/extension-prompt-layout.js';
 import { TavernStorage } from '../core/storage.js';
 import { assembleSessionStart, splitIntoInjectChunks } from '../core/prompt-assembler.js';
 import { hasEjsInAssets, initEjsSandbox } from '../core/ejs-engine.js';
-import { pairedSpans } from '../core/paired-history.js';
+import { pairedSpans } from '../core/st-history.js';
 import { resolveRegexScripts } from '../core/regex-engine.js';
 import { buildStoryInput } from '../core/story-input.js';
 import { StoryLogStore, countHistoryMessages, resolveStoryKey } from '../core/story-log.js';

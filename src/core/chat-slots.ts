@@ -35,9 +35,18 @@ export function updateSlotVariables(
 ) {
   if (!scoped) return false;
   let changed = false;
-  // Copied replies have new IDs. Do not reuse source bindings in the new slot.
-  if (scoped.pairedHistoryByStoryKey && Object.hasOwn(scoped.pairedHistoryByStoryKey, target)) {
-    delete scoped.pairedHistoryByStoryKey[target];
+  // 复制正文会重建候选 ID。只迁移能在副本中定位的消息，章节仍由读取时的内容校验决定。
+  const history = scoped.pairedHistoryByStoryKey;
+  if (copy && history?.[copy.source]) {
+    const book = structuredClone(history[copy.source]);
+    book.leaves = book.leaves.flatMap(leaf => {
+      const turnId = copy.turnIds.get(leaf.turnId);
+      return turnId ? [{ ...leaf, turnId }] : [];
+    });
+    history[target] = book;
+    changed = true;
+  } else if (history && Object.hasOwn(history, target)) {
+    delete history[target];
     changed = true;
   }
   for (const field of ['chatByStoryKey', 'metadataByStoryKey', 'messageFieldsByStoryKey', 'scriptByStoryKey'] as const) {

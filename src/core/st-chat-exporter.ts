@@ -1,3 +1,4 @@
+import { exportHistorySnapshot, type PairedHistory } from './paired-history.js';
 import type { StoryTurn } from './types.js';
 
 interface ChatExport {
@@ -10,6 +11,7 @@ interface ChatExport {
   choices?: StoryTurn[];
   variables?: Record<string, unknown>;
   slotName?: string;
+  pairedHistory?: PairedHistory;
 }
 
 function replyExtra(turn: StoryTurn) {
@@ -18,14 +20,17 @@ function replyExtra(turn: StoryTurn) {
 
 /** Export the saved messages, before any display regexes or extension DOM edits. */
 export function serializeSillyTavernChat({
-  characterName, userName, legacyUserName, greetings, greetingIndex, turns, choices, variables, slotName,
+  characterName, userName, legacyUserName, greetings, greetingIndex, turns, choices, variables, slotName, pairedHistory,
 }: ChatExport): string {
   const created = turns[0]?.createdAt ?? new Date().toISOString();
+  const opening = Math.max(0, Math.min(greetingIndex, greetings.length - 1));
   const lines = [JSON.stringify({
     user_name: userName, character_name: characterName, create_date: created,
-    chat_metadata: { variables, tavern_slot_name: slotName },
+    chat_metadata: {
+      variables, tavern_slot_name: slotName,
+      tavern_paired_history: exportHistorySnapshot(pairedHistory, turns, opening),
+    },
   })];
-  const opening = Math.max(0, Math.min(greetingIndex, greetings.length - 1));
   if (greetings[opening]?.trim()) {
     lines.push(JSON.stringify({
       name: characterName, is_user: false, is_system: false, send_date: created,

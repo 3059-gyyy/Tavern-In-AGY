@@ -1,4 +1,5 @@
-import { deltaPrompts, pairedHistoryKey, pairedSpans, pairingEnabled } from '../core/paired-history.js';
+import { deltaPrompts, pairedHistoryKey, pairedSpans } from '../core/st-history.js';
+import { pairingEnabled } from '../core/paired-history.js';
 import type { CharacterCard, Lorebook, Preset, SessionRuntime, TavernConfig } from '../core/types.js';
 import { TavernStorage } from '../core/storage.js';
 import { getActiveStoryKey, StoryLogStore } from '../core/story-log.js';
@@ -83,8 +84,6 @@ export function buildTurnDelta(params: BuildTurnDeltaParams): TurnDelta | null {
       scope.text !== shared.pendingDirectorInput || !isFreshSubmission(shared.pendingDirectorInputAt))) return null;
   const delivered = pairingEnabled(config) && shared.writerLease?.storyKey === storyKey
     ? shared.writerLease.pairedPromptDigest : undefined;
-  const prompts = deltaPrompts(shared.pendingDirectorScriptPrompts, delivered);
-  const extension = layoutExtensionPrompts(prompts);
 
   const card = config.activeCardId ? storage.getCard(config.activeCardId) : null;
   const preset = config.activePresetId ? storage.getPreset(config.activePresetId) : null;
@@ -97,12 +96,13 @@ export function buildTurnDelta(params: BuildTurnDeltaParams): TurnDelta | null {
       return [];
     }
   })();
-  // Do not rebind a changed prompt until this delta is actually delivered (A → B → A).
-  let pairedPromptDigest = delivered;
-  if (shared.pendingDirectorScriptPrompts?.some(p => p.id === pairedHistoryKey) &&
-      prompts?.length === shared.pendingDirectorScriptPrompts.length) {
-    pairedPromptDigest = pairedSpans(config, shared.scopedVariables, storyKey, turns, prompts).delivered;
-  }
+  // 即使原生注入文本未变，切换候选或重新配对也可能已经让覆盖区间失效。
+  // 只有实际交付后才更新记录，避免 A → B → A 时漏发送。
+  const pending = shared.pendingDirectorScriptPrompts;
+  const pairedPromptDigest = pending?.some(p => p.id === pairedHistoryKey)
+    ? pairedSpans(config, shared.scopedVariables, storyKey, turns, pending).delivered : delivered;
+  const prompts = deltaPrompts(pending, pairedPromptDigest === delivered ? delivered : undefined);
+  const extension = layoutExtensionPrompts(prompts);
   const { userInput, scanMessages } = buildStoryInput(
     turns, shared.lastUserInputForCommit ?? '', config, card, storyKey, { recentOnly: true },
   );

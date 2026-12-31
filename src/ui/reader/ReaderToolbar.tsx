@@ -34,6 +34,7 @@ export function ReaderToolbar({
   const activeSlotLabel = activeSlot?.label || '存档';
   const [exporting, setExporting] = React.useState(false);
   const [pairing, setPairing] = React.useState(false);
+  const [pairRevision, setPairRevision] = React.useState(0);
   const pairHistory: ChangeEventHandler<HTMLInputElement> = async event => {
     const file = event.target.files?.[0];
     event.target.value = '';
@@ -48,6 +49,7 @@ export function ReaderToolbar({
       });
       const count = (result.structuredContent as { matched?: number } | undefined)?.matched;
       if (result.isError || !count) throw Error(result.content?.find(x => x.type === 'text')?.text || '未匹配到摘要');
+      setPairRevision(n => n + 1);
       setStatusMsg('已匹配 ' + count + ' 组摘要，新写手仅使用窗口外符合条件的组');
     } catch (error) {
       setStatusMsg('配对失败，' + (error instanceof Error ? error.message : String(error)));
@@ -268,7 +270,7 @@ export function ReaderToolbar({
       {!companionMode && (
         <div className="composer-status">
           <span className="composer-message" title={statusMsg}>{statusMsg}</span>
-          {visible && hasCard && <ContextEstimate appRef={appRef} data={data} />}
+          {visible && hasCard && <ContextEstimate key={pairRevision} appRef={appRef} data={data} />}
         </div>
       )}
     </div>

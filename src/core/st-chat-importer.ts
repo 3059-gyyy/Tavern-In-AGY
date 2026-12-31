@@ -1,4 +1,5 @@
-import { importedHistory, type PairedHistory } from './paired-history.js';
+import { hasNativeGroups, importedHistory, isBookHidden } from './st-history.js';
+import type { PairedHistory } from './paired-history.js';
 import { normalizeChatSlotName } from './chat-slots.js';
 import { extractMemorySummary } from './memory-engine.js';
 import type { StoryTurn } from './types.js';
@@ -237,6 +238,8 @@ export function parseSillyTavernChatJsonl(
     cursor = 1;
   }
 
+  // 只有明确选择复用并带有原生分组时才恢复扩展压缩的历史。普通系统消息仍然跳过。
+  const restoreCompressed = options.pairedHistory && hasNativeGroups(parsedObjects[0]?.chat_metadata);
   const messages: RawStMessage[] = [];
   let skippedSystemCount = 0;
   for (let i = cursor; i < parsedObjects.length; i += 1) {
@@ -245,8 +248,7 @@ export function parseSillyTavernChatJsonl(
       skippedInvalidLines += 1;
       continue;
     }
-    // ST marks rows it hid for compression. Match those against existing prose only.
-    if (item.is_system === true && !(options.matchTurns && extraField(item, 'bbs_hidden') === true)) {
+    if (item.is_system === true && !(restoreCompressed && isBookHidden(item.extra))) {
       skippedSystemCount += 1;
       continue;
     }
@@ -272,7 +274,9 @@ export function parseSillyTavernChatJsonl(
   let statDataTurnCount = 0;
   let turnIndex = 1;
   const fallbackBaseMs = Date.now();
-  let pendingUserParts: string[] = [];
+  // 同一角色连续发言会合并成一轮，配对必须沿用本次解析实际消费的消息边界。
+  const sources = options.pairedHistory ? [] as { users: RawStMessage[]; reply: RawStMessage | null }[] : undefined;
+  let pendingUserParts: RawStMessage[] = [];
   let pendingUserDate: unknown;
   let pendingUserName: string | undefined;
   const defaultUserName = userName ?? readUserName(options.fallbackUserName);
@@ -346,7 +350,8 @@ export function parseSillyTavernChatJsonl(
   const flushTurn = (aiMsg: RawStMessage | null, source = aiMsg) => {
     // 隐藏是当前候选整轮的属性。沿用 extra 往返，is_system 仍按原规则跳过。
     const hidden = source !== null && extraField(source, 'tavern_hidden_turn') === true;
-    commitTurn(pendingUserParts.length > 0 ? pendingUserParts.join('\n\n') : undefined, aiMsg, hidden);
+    sources?.push({ users: pendingUserParts, reply: aiMsg });
+    commitTurn(pendingUserParts.length ? pendingUserParts.map(row => row.mes).join('\n\n') : undefined, aiMsg, hidden);
     pendingUserParts = [];
     pendingUserDate = undefined;
     pendingUserName = undefined;
@@ -358,7 +363,7 @@ export function parseSillyTavernChatJsonl(
       const name = readUserName(msg.name) ?? defaultUserName;
       if (pendingUserParts.length > 0 && pendingUserName !== name) flushTurn(null);
       pendingUserName = name;
-      pendingUserParts.push(typeof msg.mes === 'string' ? msg.mes : '');
+      pendingUserParts.push(msg);
       if (pendingUserDate === undefined) {
         pendingUserDate = msg.send_date;
       }
@@ -370,8 +375,8 @@ export function parseSillyTavernChatJsonl(
 
   if (pendingUserParts.length > 0) flushTurn(null);
 
-  const pairedHistory = options.pairedHistory && greetingIndex !== undefined && !skippedInvalidLines && !skippedSystemCount
-    ? importedHistory(parsedObjects[0].chat_metadata, messages, options.matchTurns ?? turns, greetingIndex, options.greetings![greetingIndex])
+  const pairedHistory = sources && greetingIndex !== undefined && !skippedInvalidLines && !skippedSystemCount
+    ? importedHistory(parsedObjects[0].chat_metadata, messages[0], sources, turns, options.matchTurns ?? turns, greetingIndex, options.greetings![greetingIndex])
     : undefined;
   return {
     ...(pairedHistory && { pairedHistory }),

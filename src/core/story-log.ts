@@ -814,7 +814,8 @@ export class StoryLogStore {
       const older = split.summarizedTurns;
       const groups = new Map<number, HistorySpan[]>();
       if (memCfg.pairedHistory) {
-        const cutoff = older.at(-9)?.index ?? 0;
+        const protectedSummaries = 8;
+        const cutoff = older.at(-protectedSummaries - 1)?.index ?? 0;
         for (const span of opts.pairedSpans ?? []) {
           // A native parent may straddle the protected tail. Its full text is already
           // supplied, so only suppress the older overlap. Never split a local parent.

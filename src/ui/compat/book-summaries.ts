@@ -1,5 +1,8 @@
+import { useLayoutEffect, useMemo } from 'react';
+import type { ScriptInjectedPrompt } from '../../core/types';
+import type { createHostSlashCommandRegistry } from './host-slash-commands';
 import type { BootstrapData } from '../app-model';
-import type { ChatRow, ChatRowView } from '../chat-rows';
+import type { ChatRow } from '../chat-rows';
 
 type Fields = Record<string, unknown>;
 const fields = (v: unknown): Fields | undefined =>
@@ -12,13 +15,6 @@ export function acceptsBookWindow(data: BootstrapData | null, settings: unknown,
       data.pendingSwipe || !name || !book || book.enabled !== true || book.autoSummaryEnabled !== true ||
       !Array.isArray(book.excludedChars) || book.excludedChars.includes(name)) return false;
   return !!data.managedExtensions?.some(e => e.enabled && e.generateInterceptor === 'bbs_generateInterceptor');
-}
-
-// Only editions advertising preset import in summary-only mode can consume a text-only
-// v1 leaf. Never infer those capabilities from the extension directory or version.
-export function acceptsBookSummaries(settings: unknown) {
-  const book = fields(settings);
-  return book?.summaryOnlyMode === true && book.preferPresetSummary === true;
 }
 
 // Rebinding restores extra, not is_system. Only clear flags this bridge set.
@@ -52,29 +48,40 @@ export function applyBookWindow(rows: ChatRow[], hidden: WeakSet<ChatRow>, comma
   return true;
 }
 
-// The story log stores <memory_summary> separately. Provide the same leaf the extension
-// would have imported from prose, before either generation listener starts a request.
-export function supplyBookSummaries(view: ChatRowView, turns: BootstrapData['storyTurns'],
-  metadata: Fields, uuid: () => string) {
-  const history = fields(metadata.baibai_book)?.summaries;
-  if (history != null && (!Array.isArray(history) || history.some(s => fields(s)?.imported))) return 0;
-  const byId = new Map(turns.map(t => [t.turnId, t]));
-  let count = 0;
-  view.targets.forEach((target, i) => {
-    if (target?.kind !== 'assistant') return;
-    const t = byId.get(target.turnId);
-    const row = view.rows[i];
-    const text = t?.memorySummary?.trim();
-    if (!t || t.hidden || t.userOnly || target.index !== t.index || !text || text.length > 16000 ||
-        row.is_user || row.is_system || row.mes !== t.narrative || row.swipe_id !== 0 ||
-        row.swipes?.length !== 1 || row.swipes[0] !== row.mes || /<summary\b/i.test(row.mes)) return;
-    const extra = row.extra == null ? {} : fields(row.extra);
-    if (!extra || 'bbs_leaf' in extra || extra.bbs_omit || extra.bbs_internal_notice || extra.tavern_hidden_turn) return;
-    row.extra = { ...extra, bbs_leaf: {
-      id: 'leaf_' + uuid(), text, delta: {}, createdAt: Date.now(), swipe: 0,
-      v: 1, source: 'preset', sourceSummary: text,
-    } };
-    count++;
-  });
-  return count;
+// 扩展的隐藏范围只在扩展视图里生效。翻页与切档会重新绑定 extra，
+// 这里不写存档的隐藏字段，也不根据宿主小结替扩展创建消息字段。
+type ExecuteSlash = ReturnType<typeof createHostSlashCommandRegistry>['executeSlashCommandsWithOptions'];
+export function useExtensionHistory(options: {
+  scope: string; rows: ChatRow[]; buffer: ChatRow[]; execute: ExecuteSlash;
+  current: () => { data: BootstrapData | null; name?: string; settings: Fields } | undefined;
+  runtime: { hasGenerationInterceptors(name: string): boolean };
+  flush: () => Promise<void>;
+}) {
+  const { scope, buffer, execute, current, runtime, flush } = options;
+  const hidden = useMemo(() => new WeakSet<ChatRow>(), [scope]);
+  function active() {
+    const view = current();
+    return !!view && acceptsBookWindow(view.data, view.settings.baibai_book, view.name) &&
+      runtime.hasGenerationInterceptors('bbs_generateInterceptor');
+  }
+  function sync(rows: ChatRow[]) {
+    const enabled = active();
+    if (enabled || wasActive.current) restoreBookWindow(rows, hidden, enabled);
+    wasActive.current = enabled;
+  }
+  const wasActive = useMemo(() => ({ current: false }), [scope]);
+  useLayoutEffect(() => { sync(options.rows); });
+
+  const executeSlash: ExecuteSlash = async (...args) => {
+    if (!args[1] && active() && applyBookWindow(buffer, hidden, args[0])) {
+      return { pipe: '', isAborted: false, isError: false };
+    }
+    return execute(...args);
+  };
+  function flushBeforeSend(prompts: ScriptInjectedPrompt[]) {
+    if (!prompts.some(p => p.native && p.id === 'st:baibai_book_memory_history') || !active()) return;
+    // 新分组可能还在防抖队列里，沿用原队列和版本检查。
+    return flush().catch(error => console.warn('摘要配对未保存，沿用原历史', error));
+  }
+  return { sync, executeSlash, flushBeforeSend };
 }

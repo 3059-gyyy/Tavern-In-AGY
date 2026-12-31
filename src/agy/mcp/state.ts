@@ -1,4 +1,5 @@
-import { captureExtensionHistory, pairingEnabled } from '../../core/paired-history.js';
+import { captureExtensionHistory, hasHistoryChanges } from '../../core/st-history.js';
+import { pairingEnabled } from '../../core/paired-history.js';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { countStoryFloors, splitTurnsByRecentFloors } from '../../core/memory-engine.js';
@@ -77,8 +78,7 @@ export function registerVariableActions(deps: Dependencies) {
         if (writeVars) (buckets.chatByStoryKey ??= {})[key] = variables;
         if (writeMeta) (buckets.metadataByStoryKey ??= {})[key] = metadata.value;
         const prior = buckets.pairedHistoryByStoryKey?.[key];
-        if ((nextMessages || writeMeta) && (prior?.source === 'extension' || buckets.metadataByStoryKey?.[key]?.baibai_book ||
-            messages?.some(m => m.value?.extra && typeof m.value.extra === 'object' && 'bbs_leaf' in m.value.extra))) {
+        if ((nextMessages || writeMeta) && hasHistoryChanges(buckets, key, messages)) {
           // A stale extension write must neither block normal metadata saves nor grant a new binding.
           if (pairingEnabled(config) && pairRevision && storyLog.getFileRevision(key)?.revision === pairRevision) {
             captureExtensionHistory(buckets, key, storyLog.readTurns(key), config.activeGreetingIndices?.[key] ?? 0, messages ?? []);

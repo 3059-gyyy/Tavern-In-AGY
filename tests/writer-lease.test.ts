@@ -341,6 +341,12 @@ it.each(['import', 'extension', 'none', 'pair'])('hydrates matching history via 
       const delta = () => buildTurnDelta({ storage, storyKey: 'hero' })!.text;
       expect(delta()).not.toContain(summary);
       expect(delta()).toContain('state text');
+      const pairing = next.scopedVariables!.pairedHistoryByStoryKey!;
+      const originalBook = pairing.hero;
+      delete pairing.hero;
+      storage.saveSession(next);
+      expect(delta()).toContain(summary);
+      pairing.hero = originalBook;
       next.pendingDirectorScriptPrompts = [{ ...prompt, content: 'updated summary' }, state];
       storage.saveSession(next);
       expect(delta()).toContain('updated summary');

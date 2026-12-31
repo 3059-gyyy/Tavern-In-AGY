@@ -2,8 +2,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { deltaPrompts, pairedSpans } from '../src/core/paired-history.js';
+import { updateSlotVariables } from '../src/core/chat-slots.js';
+import { deltaPrompts, pairedSpans } from '../src/core/st-history.js';
 import { parseSillyTavernChatJsonl } from '../src/core/st-chat-importer.js';
+import { serializeSillyTavernChat } from '../src/core/st-chat-exporter.js';
 import { estimateContextTokens, StoryLogStore } from '../src/core/story-log.js';
 import { createDefaultConfig, type StoryTurn } from '../src/core/types.js';
 
@@ -70,6 +72,87 @@ describe('paired multi-turn history', () => {
     }
     console.log('Paired history tokens', estimateContextTokens(base), estimateContextTokens(paired));
     expect(estimateContextTokens(paired)).toBeLessThan(estimateContextTokens(base) / 2);
+  });
+  it('matches the normalized message after extracting an inline summary without accepting changed prose', () => {
+    const data = sample();
+    const row = { ...data.messages[0][1] };
+    data.messages[0] = [data.messages[0][0], row];
+    row.mes += '\n<memory_summary>' + leaf(1).text + '</memory_summary>';
+    delete (row.extra as Record<string, unknown>).tavern_memory_summary;
+    const parsed = parse(data);
+    expect(render(parsed)).toContain(group(0).text);
+    const pair = () => parseSillyTavernChatJsonl(
+      [data.header, { mes: '开始' }, ...data.messages.flat()].map(x => JSON.stringify(x)).join('\n'),
+      { greetings: ['开始'], matchTurns: parsed.turns, pairedHistory: true },
+    );
+    expect(render(pair(), parsed.turns)).toContain(group(0).text);
+    row.mes = '修改' + row.mes;
+    expect(render(pair(), parsed.turns)).not.toContain(group(0).text);
+    expect(render(pair(), parsed.turns)).toContain(group(1).text);
+  });
+  it('uses the importer’s turn boundaries across consecutive player messages', () => {
+    const data = sample();
+    const rows = data.messages.flat();
+    rows.splice(1, 0, { is_user: true, mes: '第二段输入' });
+    const parsed = parseSillyTavernChatJsonl(
+      [data.header, { mes: '开始' }, ...rows].map(x => JSON.stringify(x)).join('\n'),
+      { greetings: ['开始'], pairedHistory: true },
+    );
+    expect(parsed.turns[0].userMessage).toBe('输入1\n\n第二段输入');
+    expect(render(parsed)).toContain(group(0).text);
+    expect(render(parsed)).toContain(group(1).text);
+  });
+  it('remaps copied replies and drops the deleted slot without changing the source', () => {
+    const input = parse();
+    log.replaceTurns('a', input.turns);
+    const copy = log.duplicateSlot('a', 'a');
+    const books: Record<string, NonNullable<typeof input.pairedHistory>> = { a: input.pairedHistory! };
+    const scoped = { pairedHistoryByStoryKey: books };
+    updateSlotVariables(scoped, copy.storyKey, { source: 'a', turnIds: copy.turnIds });
+    const turns = log.readTurns(copy.storyKey);
+    expect(turns[0].turnId).not.toBe(input.turns[0].turnId);
+    expect(pairedSpans(config, scoped, copy.storyKey, turns).spans).toHaveLength(5);
+    expect(pairedSpans(config, scoped, copy.storyKey, input.turns).spans).toEqual([]);
+    turns[0].hidden = true;
+    expect(pairedSpans(config, scoped, copy.storyKey, turns).spans).toHaveLength(4);
+    updateSlotVariables(scoped, copy.storyKey);
+    expect(Object.keys(books)).toEqual(['a']);
+    expect(render(input)).toContain(group(0).text);
+  });
+  it('recognizes a compressed opening and matching rows only on opt-in, including a round trip', () => {
+    const data = sample();
+    data.header.chat_metadata.baibai_book.summaries[0].childIds.unshift('intro');
+    const greeting = { mes: '开始', extra: { bbs_leaf: { id: 'intro', text: '开场' } } };
+    const rows = [greeting, ...data.messages.flat()].map((row, i) => i > 16 ? row : {
+      ...row, is_system: true, extra: { ...('extra' in row ? row.extra : {}), bbs_hidden: true },
+    });
+    const raw = [data.header, ...rows].map(x => JSON.stringify(x)).join('\n');
+    const options = { greetings: ['开始'], pairedHistory: true };
+    expect(parseSillyTavernChatJsonl(raw, { greetings: ['开始'] }).skippedSystemCount).toBe(17);
+    const parsed = parseSillyTavernChatJsonl(raw, options);
+    expect(parsed.turns).toHaveLength(42);
+    expect(render(parsed)).toContain(group(0).text);
+    const text = serializeSillyTavernChat({
+      turns: parsed.turns, characterName: 'C', userName: 'U', greetingIndex: 0, greetings: ['开始'],
+      pairedHistory: parsed.pairedHistory,
+    });
+    expect(render(parseSillyTavernChatJsonl(text, options))).toContain(group(0).text);
+    const foreign = raw.replace('"bbs_hidden":true', '"bbs_hidden":false');
+    expect(parseSillyTavernChatJsonl(foreign, options).skippedSystemCount).toBe(1);
+  });
+  it('exports only verified chapters and rebinds them to the new turn IDs on import', () => {
+    const parsed = parse();
+    parsed.turns[0].narrative = '改过的第一轮';
+    const text = serializeSillyTavernChat({
+      turns: parsed.turns, characterName: 'C', userName: 'U', greetingIndex: 0, greetings: ['开始'],
+      pairedHistory: parsed.pairedHistory,
+    });
+    const restored = (raw = text) => parseSillyTavernChatJsonl(raw, { greetings: ['开始'], pairedHistory: true });
+    expect(text).not.toContain(group(0).text);
+    expect(text).not.toContain('bbs_leaf');
+    expect(render(restored())).toContain(group(1).text);
+    expect(render(restored(text.replace('原文9。', '新内容。')))).not.toContain(group(1).text);
+    expect(parseSillyTavernChatJsonl(text, { greetings: ['开始'] }).pairedHistory).toBeUndefined();
   });
   it('preserves unknown injections and keeps time, scan and recall prompts independent', () => {
     const { turns, pairedHistory } = parse();

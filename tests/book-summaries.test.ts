@@ -3,17 +3,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { StoryLogStore } from '../src/core/story-log.js';
 import { describe, expect, it } from 'vitest';
-import { captureExtensionHistory, pairedSpans } from '../src/core/paired-history.js';
+import { captureExtensionHistory, pairedSpans } from '../src/core/st-history.js';
 import { createDefaultConfig, type ScopedVariablesBuckets, type StoryTurn } from '../src/core/types.js';
 import type { BootstrapData } from '../src/ui/app-model.js';
 import { buildChatRows } from '../src/ui/chat-rows.js';
 import {
-  acceptsBookSummaries, acceptsBookWindow, applyBookWindow, restoreBookWindow, supplyBookSummaries,
+  acceptsBookWindow, applyBookWindow, restoreBookWindow,
 } from '../src/ui/compat/book-summaries.js';
 import { createMessageFields } from '../src/ui/compat/message-fields.js';
 
 const config = { ...createDefaultConfig(), memoryPlugin: { enabled: true, pairedHistory: true, recentFullFloors: 4 } };
-const settings = { enabled: true, autoSummaryEnabled: true, summaryOnlyMode: true, preferPresetSummary: true, excludedChars: [] };
+const settings = { enabled: true, autoSummaryEnabled: true, summaryOnlyMode: true, excludedChars: [] };
 const data = { config, storyRevision: 'r', managedExtensions: [
   { enabled: true, generateInterceptor: 'bbs_generateInterceptor' },
 ] } as unknown as BootstrapData;
@@ -26,30 +26,23 @@ const prompt = (text: string) => [{ native: true, id: 'st:baibai_book_memory_his
   content: 'note\n[历史剧情摘要]\n【time】' + text + '\n〔end〕' }];
 
 describe('managed book compatibility', () => {
-  it('requires an active book and opt-in. Text-only import also requires explicit capability flags', () => {
+  it('requires an active book and opt-in', () => {
     expect(acceptsBookWindow(data, settings, 'C')).toBe(true);
-    expect(acceptsBookSummaries(settings)).toBe(true);
-    expect(acceptsBookSummaries({ ...settings, summaryOnlyMode: false })).toBe(false);
-    expect(acceptsBookSummaries({ ...settings, preferPresetSummary: undefined })).toBe(false);
     expect(acceptsBookWindow(data, { ...settings, excludedChars: ['C'] }, 'C')).toBe(false);
     expect(acceptsBookWindow({ ...data, managedExtensions: [] }, settings, 'C')).toBe(false);
     expect(acceptsBookWindow({ ...data, config: createDefaultConfig() }, settings, 'C')).toBe(false);
     expect(acceptsBookWindow(data, { ...settings, autoSummaryEnabled: false }, 'C')).toBe(false);
   });
-  it('keeps the story untouched and respects manual leaves, imported history, edits and hidden turns', () => {
-    const view = createView();
-    const first = { bbs_leaf: { text: 'manual' } };
-    view.rows[1].extra = first;
-    const add = () => supplyBookSummaries(view, turns, {}, () => 'uuid');
-    expect(supplyBookSummaries(view, turns, { baibai_book: { summaries: [{ imported: true }] } }, () => '')).toBe(0);
-    view.rows[3].mes = 'edit';
-    expect(add()).toBe(0);
-    view.rows[3].mes = 'reply 2';
-    expect(supplyBookSummaries(view, turns.map(t => ({ ...t, hidden: true })), {}, () => '')).toBe(0);
-    expect(add()).toBe(1);
-    expect(add()).toBe(0);
-    expect(view.rows[1].extra).toBe(first);
-    expect(view.rows[3]).toMatchObject({ mes: 'reply 2', extra: { bbs_leaf: { text: 'facts 2', source: 'preset' } } });
+  it('preserves manual leaves and leaves missing summaries to the extension', () => {
+    const { rows } = createView();
+    const first = { bbs_leaf: { text: 'manual' }, bbs_hidden: true };
+    rows[1].extra = first;
+    const hidden = new WeakSet<typeof rows[number]>();
+    restoreBookWindow(rows, hidden, true);
+    restoreBookWindow(rows, hidden, false);
+    expect(rows[1].extra).toBe(first);
+    expect(rows[3].extra).toBeUndefined();
+    expect(rows[3].mes).toBe('reply 2');
   });
   it('mirrors marked ranges only and never removes a foreign hide', () => {
     const { rows } = createView();
@@ -106,7 +99,7 @@ describe('managed book compatibility', () => {
     const fields = createMessageFields();
     fields.bind(view);
     const incomplete = [turns[0], { ...turns[1], memorySummary: undefined }];
-    supplyBookSummaries(view, incomplete, {}, () => 'a');
+    view.rows[1].extra = { bbs_leaf: { id: 'leaf_a', text: 'facts 1', swipe: 0 } };
     view.rows[3].extra = { bbs_leaf: { id: 'b', text: 'native response' } };
     const { changes } = fields.snapshot()();
     const records = Object.fromEntries(changes.map(c => [c.key, c.value!]));
@@ -124,7 +117,10 @@ describe('managed book compatibility', () => {
     captureExtensionHistory(scoped, 'a', incomplete, 0, []);
     const merged = () => pairedSpans(config, scoped, 'a', incomplete, prompt('merged\nmore')).spans;
     expect(merged()).toEqual([{ start: 1, end: 2, text: 'merged\nmore', supplied: true }]);
+    const local = () => pairedSpans(config, scoped, 'a', incomplete).spans;
+    expect(local()).toEqual([{ start: 1, end: 2, text: 'merged\nmore', supplied: false }]);
     open.extra.bbs_leaf.swipe = 1;
+    expect(local()).toEqual([]);
     expect(merged()).toEqual([]);
   });
 });
