@@ -262,6 +262,18 @@ describe('settings tabs', () => {
     expect(html).toMatch(/<button[^>]* disabled=""[^>]*>\+ 开启新周目/);
   });
 
+  it('offers single submission alongside the two existing modes and locks the selection during a send', () => {
+    const data = bootstrap();
+    data.config.writerCommitMode = 'mcp_once';
+    const html = renderToStaticMarkup(createElement(RuntimeSettings, {
+      data, activeCard: null, actions, pendingSend: true, updateFlowLocked: false,
+      writerSwitchLocked: true, handleSelectDirectorSubagent: vi.fn(),
+    }));
+    expect(html).toMatch(/<select[^>]*disabled=""[^>]*><option value="plain_text_stop_hook"/);
+    expect(html).toContain('value="mcp_tool"');
+    expect(html).toContain('value="mcp_once" selected=""');
+  });
+
   it('stacks runtime setting controls below their descriptions on desktop and mobile', () => {
     const html = renderToStaticMarkup(createElement(RuntimeSettings, {
       data: bootstrap(), activeCard: null, actions, pendingSend: false, updateFlowLocked: false,

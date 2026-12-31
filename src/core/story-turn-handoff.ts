@@ -69,6 +69,11 @@ export function clearTurnHandoff(session: SessionRuntime): void {
   session.directorCommittedAt = undefined;
 }
 
+export function usesMcpOnce(config: TavernConfig): boolean {
+  return Boolean(config.enabled && config.directorMode && config.writerCommitMode === 'mcp_once' &&
+    (config.directorSubagentType ?? 'story-writer') === 'story-writer');
+}
+
 // This identifies the parent's invocation, not a secret or a user credential.
 export function formatWriterDispatch(turnId: string, mode: WriterCommitMode = 'mcp_tool'): string {
   if (mode === 'plain_text_stop_hook') {

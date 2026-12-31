@@ -15,7 +15,7 @@ const EXTENDED_STAMP_TAIL_BYTES = 4 * 1024 * 1024; // 4 MiB
  * Reads up to `maxBytes` from the tail of a UTF-8 JSONL file in O(1) time/memory.
  * When reading from a non-zero offset, drops the first partial line to avoid malformed JSON/UTF-8.
  */
-function readTailLines(filePath: string, maxBytes = DEFAULT_TAIL_BYTES): { lines: string[]; truncated: boolean } {
+export function readTailLines(filePath: string, maxBytes = DEFAULT_TAIL_BYTES): { lines: string[]; truncated: boolean } {
   const fd = fs.openSync(filePath, 'r');
   try {
     const { size } = fs.fstatSync(fd);

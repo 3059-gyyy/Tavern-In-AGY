@@ -698,7 +698,8 @@ export function AppView() {
         const current = latestDataForProxyRef.current;
         if (scope && current) {
           if (!accepts(current) || (sc.storyRevision && sc.storyRevision === current.storyRevision)) return;
-          if (!scope.previousRevision || current.storyRevision !== scope.previousRevision) {
+          // A single-submit receipt carries no prose. Fetch the saved floor before advancing the reader revision.
+          if (!sc.committedTurn || !scope.previousRevision || current.storyRevision !== scope.previousRevision) {
             void callToolRef.current?.('story_app_bootstrap', {});
             return;
           }

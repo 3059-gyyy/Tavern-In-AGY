@@ -1,3 +1,4 @@
+import { usesMcpOnce } from './story-turn-handoff.js';
 import crypto from 'node:crypto';
 import type { AgentLease, CharacterCard, LeaseRole, Lorebook, Preset, SessionRuntime, StoryTurn, TavernConfig } from './types.js';
 import { resolveDirectorSubagentTypes, resolveDirectorWriterModel, resolvePlotPlannerConfig } from './types.js';
@@ -46,7 +47,8 @@ export function resolveLeaseAgents(config: TavernConfig) {
     : `${types.writerType}:${writerModel}`;
   const plannerKey = types.plannerType === 'story-plot-planner' && plotModel === 'inherit' ? plotModel
     : `${types.plannerType}:${plotModel}`;
-  return { ...types, writerModel, plotModel, writerKey, plannerKey };
+  // 复用时沿用上游实际派发签名。单次提交的首包约定与旧写手不同。
+  return { ...types, writerModel, plotModel, writerKey: usesMcpOnce(config) ? writerKey + '|mcp_once' : writerKey, plannerKey };
 }
 
 function sha1(text: string): string {

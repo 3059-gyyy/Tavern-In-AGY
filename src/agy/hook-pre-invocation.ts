@@ -1,7 +1,13 @@
 import { runHookProcess } from './hook-process.js';
 import { isDirectMain } from './is-direct-main.js';
 import { activePersonaSignature } from '../core/user-personas.js';
-import { beginTurnHandoff, clearPlotHandoff, clearStagedSubmission, clearTurnHandoff, formatTurnHandoff, formatWriterDispatch } from '../core/story-turn-handoff.js';
+import {
+  beginTurnHandoff, clearPlotHandoff, clearStagedSubmission, clearTurnHandoff,
+  formatTurnHandoff, formatWriterDispatch, usesMcpOnce,
+} from '../core/story-turn-handoff.js';
+import { handleWriterReceipt } from './writer-receipt.js';
+import { writerAction } from './director-instructions.js';
+import { skipDirectorWait } from './director-wait.js';
 import { isFreshSubmission, matchesPromptSnapshot } from './submission-scope.js';
 import {
   clearRpRelayLease,
@@ -90,6 +96,12 @@ export function handlePreInvocation(
   storage = new TavernStorage(),
 ): HookOutput {
   const config = storage.getConfig();
+
+  // Tool completions and parent wake-ups can both arrive without lastUserInput.
+  const receipt = handleWriterReceipt(storage, config, payload);
+  if (receipt) return receipt;
+  const wait = skipDirectorWait(storage, config, payload);
+  if (wait) return wait;
 
   const lastUserInput = (payload.lastUserInput ?? '').trim();
   const convId = payload.conversationId || 'default';
@@ -578,6 +590,9 @@ export function handlePreInvocation(
     shared.directorCommittedAt = undefined;
     session.lastUserInputHash = inputHash;
     session.lastDispatchedUserStep = currentUserStepStamp ?? undefined;
+    session.mcpOnceTurnId = usesMcpOnce(config) && currentUserStepStamp && convId !== 'default'
+      ? turnId : undefined;
+    session.pendingWriterWait = undefined;
     session.lastDispatchedStagedAt = hasFreshStagedInput ? shared.stagedSidePaneInputAt : undefined;
     storage.saveSession(shared);
     if (convId !== 'default') {
@@ -718,6 +733,18 @@ export function handlePreInvocation(
       if (retiredPlannerLease && (!plannerSubagentActive || !shared.pendingDirectorInput || !directorDue)) {
         plannerRetireNote = ` First retire the spent story-plot-planner subagent: ${formatLeaseRetire('planner', retiredPlannerLease.conversationId)}.`;
       }
+    }
+
+    // Only a single, ordinary writer dispatch has an empty follow-up. Keep the
+    // existing router for retirement, planning and outstanding background work.
+    if (session.mcpOnceTurnId === turnId && payload.rootConversationId === convId &&
+        writerType === 'story-writer' && !retiredWriterLease && !plannerRetireNote && !directorDue &&
+        !shared.activeAnalyzerJob && !shared.pendingAnalyzerQueue?.length) {
+      const recipient = reuseWriter ? existingLease?.conversationId : undefined;
+      const { message } = writerAction(config, turnId, recipient);
+      session.pendingWriterWait = { storyKey: leaseStoryKey, recipient };
+      storage.saveSession(session);
+      return { injectSteps: [{ systemMessage: { systemMessage: message } }] };
     }
 
     const writerStep = reuseWriter && existingLease

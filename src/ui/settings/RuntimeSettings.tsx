@@ -112,7 +112,7 @@ export function RuntimeSettings({
           <div>
             <div>子智能体落盘方式</div>
             <div className="muted">
-              默认使用「纯文本直出 + Stop 钩子自动落盘」：子智能体全程零工具调用，直接流式输出纯文本正文，由本地 Stop 钩子自动落盘至侧边栏再返回极简 1 行回执；也可随时切回经典 <code>story_commit_turn</code> 工具提交。跨轮复用的写手在两种方式下都同样有效。
+              默认纯文本直出，由 Stop 钩子保存。经典 MCP 由写手提交后确认。单次提交由本机核实保存后回报楼号，减少写手收尾调用。仅支持普通写手，其他写手或无法核实时按经典 MCP 确认。
             </div>
           </div>
           <select
@@ -120,24 +120,18 @@ export function RuntimeSettings({
             value={data.config.writerCommitMode ?? 'plain_text_stop_hook'}
             disabled={pendingSend}
             onChange={async (e) => {
-              const nextMode =
-                e.target.value === 'mcp_tool'
-                  ? 'mcp_tool'
-                  : 'plain_text_stop_hook';
+              const { value, selectedOptions } = e.target;
+              const nextMode = value === 'mcp_tool' || value === 'mcp_once' ? value : 'plain_text_stop_hook';
+              const label = selectedOptions[0].text;
               const ok = await callTool('story_app_update_config', {
                 writerCommitMode: nextMode,
               });
-              setStatusMsg(
-                ok
-                  ? nextMode === 'plain_text_stop_hook'
-                    ? '已切换为「纯文本直出 + Stop 钩子自动落盘」（默认 · 零工具调用）'
-                    : '已切换为「MCP 工具提交（story_commit_turn）」'
-                  : '切换子智能体落盘方式失败',
-              );
+              setStatusMsg(ok ? `已切换为「${label}」` : '切换子智能体落盘方式失败');
             }}
           >
             <option value="plain_text_stop_hook">纯文本直出 + Stop 钩子自动落盘（默认 · 零工具调用）</option>
             <option value="mcp_tool">MCP 工具提交（经典 · story_commit_turn）</option>
+            <option value="mcp_once">MCP 单次提交（普通写手 · 本机回执）</option>
           </select>
         </div>
         <div className="row runtime-setting-row" style={{ marginTop: 8 }}>

@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { usesMcpOnce } from './story-turn-handoff.js';
 import type {
   CharacterCard,
   LiveCharacterState,
@@ -487,7 +488,9 @@ export function assembleSessionStart(params: {
         '2. 除 `story_commit_turn`（及按需 `story_search_lorebook`）外不要调用任何文件、终端或搜索等开发工具；下方已给出完整调用参数，无需先 `read_file` 读取 `story_commit_turn.json` 等 schema 文件，直接调用即可。',
         '3. 本轮所有输出内容（包括预设要求的起始标签、思考块、正文、`<update>` / `<StatusPlaceHolderImpl/>`、选项及预设指定的摘要标签）均直接写入 `call_mcp_tool(ServerName="tavern-in-agy_tavern-in-agy", ToolName="story_commit_turn", Arguments={"narrative": "...", "userMessage": "...", "location": "...", "timeOfDay": "...", "mood": "...", "outfit": "...", "summary": "..."})` 的 `narrative` 参数内完整提交至侧边栏。',
         '4. 构思时仅在内部思考块简短梳理要点，不在思考块里预写正文，正文直接在 `story_commit_turn.narrative` 里一次性落笔。',
-        '5. 待 `story_commit_turn` 返回成功后，仅回复一行简短楼层索引（如：`✦ 第 #N 楼已落笔至侧边栏（地点 · 情绪）`）。',
+        usesMcpOnce(config) && session.isWriterSubagent
+          ? '5. 保存成功后由本机回执。若仍需你确认，仅回复楼号并保留待分析标记，不要重复提交或复述正文。'
+          : '5. 待 `story_commit_turn` 返回成功后，仅回复一行简短楼层索引（如：`✦ 第 #N 楼已落笔至侧边栏（地点 · 情绪）`）。',
       ].join('\n');
 
   const assembledContent = parts.filter((p) => p.trim().length > 0).join('\n\n---\n\n');
