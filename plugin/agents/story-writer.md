@@ -6,7 +6,6 @@ tools:
 excludeDefaultComponents: false
 mainAgent: false
 subagent: true
-model: inherit
 commandExecutionPolicy: off
 ---
 
