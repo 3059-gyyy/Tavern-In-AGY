@@ -1,3 +1,4 @@
+import type { HistorySpan } from './paired-history.js';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -70,6 +71,7 @@ export function estimateContextTokens(text: string): number {
 }
 
 export interface ResumeBudgetOptions {
+  pairedSpans?: HistorySpan[];
   /** Max estimated context tokens for resumed history (default: 150_000). */
   maxContextTokens?: number;
   /** Hard UTF-8 byte safety ceiling for resumed history (default: 480_000). */
@@ -802,15 +804,50 @@ export class StoryLogStore {
           usedBytes += bBytes;
         }
       }
-      // Older floors are one line each; the structured database is layer 2 and does not replace
-      // them, so every turn outside the window keeps its per-turn summary here.
-      for (let i = split.summarizedTurns.length - 1; i >= 0; i--) {
-        const t = split.summarizedTurns[i];
+      const summaryLine = (t: StoryTurn) => {
         const text =
           (t.memorySummary && t.memorySummary.trim()) ||
           extractMemorySummary(t.narrative).summary ||
           buildFallbackSummary(t, Math.max(160, memCfg.summaryLengthHint));
-        const line = `- [Turn #${t.index}${t.userOnly ? ` · ${t.userName || userName}` : ''}] ${text}`;
+        return `- [Turn #${t.index}${t.userOnly ? ` · ${t.userName || userName}` : ''}] ${text}`;
+      };
+      const older = split.summarizedTurns;
+      const groups = new Map<number, HistorySpan[]>();
+      if (memCfg.pairedHistory) {
+        const cutoff = older.at(-9)?.index ?? 0;
+        for (const span of opts.pairedSpans ?? []) {
+          // A native parent may straddle the protected tail. Its full text is already
+          // supplied, so only suppress the older overlap. Never split a local parent.
+          if (!span.supplied && span.end > cutoff) continue;
+          const end = span.supplied && span.start !== span.end ? Math.min(span.end, cutoff) : span.end;
+          if (end < span.start) continue;
+          const list = groups.get(end) ?? [];
+          list.push(end === span.end ? span : { ...span, end });
+          groups.set(end, list);
+        }
+      }
+      // Work backwards under both budgets. Missing/hidden turns or oversized groups
+      // fall through to smaller groups and then the original per-turn path.
+      history: for (let i = older.length - 1; i >= 0; i--) {
+        const t = older[i];
+        for (const span of (groups.get(t.index) ?? []).sort((a, b) => a.start - b.start)) {
+          const start = i - (span.end - span.start);
+          if (start < 0 || older[start].index !== span.start) continue;
+          if (!span.supplied) {
+            const group = `- [章节总结 · #${span.start}–#${span.end}] ${span.text}`;
+            const cost = estimateContextTokens(group);
+            const size = Buffer.byteLength(group);
+            if (usedTokens + cost > maxContextTokens || usedBytes + size > maxContextBytes) continue;
+            const original = older.slice(start, i + 1).map(summaryLine).join('\n');
+            if (cost >= estimateContextTokens(original) || size > Buffer.byteLength(original)) continue;
+            summaryLines.push(group);
+            usedTokens += cost;
+            usedBytes += size;
+          }
+          i = start;
+          continue history;
+        }
+        const line = summaryLine(t);
         const lineTokens = estimateContextTokens(line);
         const lineBytes = Buffer.byteLength(line, 'utf8');
         if (usedTokens + lineTokens > maxContextTokens || usedBytes + lineBytes > maxContextBytes) {

@@ -266,6 +266,92 @@ describe('writer and planner leases across turns', () => {
     return { submissionId, signal: `第 #${result.nextTurnIndex} 楼 · 开始演绎 [${submissionId}]`, applied: result.writerInputApplied };
   };
 
+it.each(['import', 'extension', 'none', 'pair'])('hydrates matching history via %s, preserving unrelated injections', async source => {
+    const app = (action: string, params: Record<string, unknown>) => call('story_app_call', { action, params });
+    const log = new StoryLogStore(dataDir);
+    const summary = 'Summary of the first two turns';
+    const metadata = { baibai_book: { summaries: [{ id: 'A', level: 1, childIds: ['a', 'b'], text: summary }] } };
+    const extra = (n: number) => ({
+      tavern_memory_summary: 'leaf-' + n + ' ' + 'word '.repeat(30),
+      bbs_leaf: { id: n === 1 ? 'a' : n === 2 ? 'b' : 'c' + n, text: 'leaf-' + n + ' ' + 'word '.repeat(30) },
+    });
+    await app('story_app_update_config', {
+      memoryPlugin: { enabled: true, pairedHistory: true, recentFullFloors: 2 },
+    });
+    const rows = [{ chat_metadata: source === 'import' ? metadata : {} }, { mes: '欢迎来到图书馆' },
+      ...Array.from({ length: 11 }, (_, i) => [
+        { is_user: true, mes: 'input-' + (i + 1) },
+        { mes: 'prose-' + (i + 1), extra: source === 'import' ? extra(i + 1) :
+          { tavern_memory_summary: extra(i + 1).tavern_memory_summary } },
+      ]).flat()];
+    await app('story_app_import_chat_history', { filename: 'history.jsonl', jsonText: rows.map(x => JSON.stringify(x)).join('\n') });
+    const scope = { cardId: 'hero', chatSlot: 'default' };
+    const preview = async () => (await app('story_app_preview_context', { ...scope, presetId: '' })).estimatedContextTokens;
+    const turns = log.readTurns('hero');
+    const original = log.getFileRevision('hero')!.revision;
+    if (source === 'pair') {
+      const before = await preview();
+      const jsonText = rows.map((row, i) => JSON.stringify(!i ? { chat_metadata: metadata } : i === 3 || i === 5
+        ? { ...row, is_system: true, extra: { ...extra((i - 1) / 2), bbs_hidden: true } } : row)).join('\n');
+      const pair = { storyKey: 'hero', revision: original, jsonText };
+      const failed = (params: object) => client.callTool({
+        name: 'story_app_call', arguments: { action: 'story_app_pair_history', params },
+      });
+      expect((await failed({ ...pair, revision: 'old' })).isError).toBe(true);
+      expect((await failed({ ...pair, storyKey: 'other' })).isError).toBe(true);
+      expect(await app('story_app_pair_history', pair)).toMatchObject({ matched: 1 });
+      const saved = await preview();
+      expect(saved).toBeLessThan(before);
+      expect((await failed({ ...pair, jsonText: jsonText.replace('input-1', 'edited') })).isError).toBe(true);
+      expect(await preview()).toBe(saved);
+      expect(log.readTurns('hero')).toEqual(turns);
+      expect(log.listSlots('hero')).toHaveLength(1);
+    }
+    if (source === 'extension') {
+      const before = await preview();
+      const messages = turns.slice(0, 2).map(t => ({
+        key: JSON.stringify(['assistant', t.turnId]), previous: null, value: { extra: extra(t.index) },
+      }));
+      await app('story_app_set_chat_variables', { ...scope, previous: {}, variables: {}, messages, pairRevision: original });
+      await app('story_app_set_chat_variables', {
+        ...scope, previous: {}, variables: {}, metadata: { previous: {}, value: metadata }, pairRevision: original,
+      });
+      expect(await preview()).toBeLessThan(before);
+    }
+    const prompt = { id: 'st:baibai_book_memory_history', native: true, position: 'in_chat', depth: 9999,
+      role: 'system' as const, content: 'Header\n【Day 1】' + summary + '\nFooter' };
+    const state = { ...prompt, id: 'st:baibai_book_memory_state', content: 'state text', depth: 1 };
+    const scripts = source === 'extension' ? [prompt, state] : [];
+    const marker = markerOf('继续');
+    const shared = storage.getSession('default');
+    shared.pendingDirectorScriptPrompts = scripts;
+    storage.saveSession(shared);
+    const boot = JSON.stringify(bootWriter(turnIdOf(marker)));
+    expect(boot.split(summary)).toHaveLength(source === 'none' ? 1 : 2);
+    expect(boot.includes('leaf-1 ')).toBe(source === 'none');
+    expect(boot).toContain('leaf-3 ');
+    expect(boot).toContain('prose-11');
+    expect(log.getFileRevision('hero')!.revision).toBe(original);
+    if (source === 'extension') {
+      expect(boot).toContain('state text');
+      const { buildTurnDelta, markTurnDeltaDelivered } = await import('../src/agy/turn-delta.js');
+      const next = storage.getSession('default');
+      next.pendingDirectorScriptPrompts = scripts;
+      storage.saveSession(next);
+      const delta = () => buildTurnDelta({ storage, storyKey: 'hero' })!.text;
+      expect(delta()).not.toContain(summary);
+      expect(delta()).toContain('state text');
+      next.pendingDirectorScriptPrompts = [{ ...prompt, content: 'updated summary' }, state];
+      storage.saveSession(next);
+      expect(delta()).toContain('updated summary');
+      markTurnDeltaDelivered(storage, buildTurnDelta({ storage, storyKey: 'hero' })!);
+      const back = storage.getSession('default');
+      back.pendingDirectorScriptPrompts = scripts;
+      storage.saveSession(back);
+      expect(delta()).toContain(summary);
+    }
+  });
+
   it('gives only the writer a one-turn replacement, preserving original input for lore, choices and commits', async () => {
     const log = new StoryLogStore(dataDir);
     storage.saveCard({

@@ -14,6 +14,7 @@ import { finishExtensionGeneration, hasGenerationListeners, prepareExtensionGene
 import { beginExtensionCapture } from './compat/extension-effects';
 import { BUILTIN_EXTENSION_NAMES } from './compat/extension-lifecycle';
 import { useExtensionSettings } from './useExtensionSettings';
+import { acceptsBookSummaries, acceptsBookWindow, applyBookWindow, restoreBookWindow, supplyBookSummaries } from './compat/book-summaries';
 import { useChatMetadata } from './useChatMetadata';
 import { useHostModulePatch } from './useHostModulePatch';
 import { useHelperControl } from './useHelperControl';
@@ -1351,13 +1352,25 @@ export function AppView() {
           }
           const helper = helperRuntime?.generationBridge();
           if (helperRuntime && !helper) throw new Error('卡片助手尚未就绪，请稍后重试');
-          const rows = (pendingSwipeView.current ?? chatViewRef.current.view).rows;
-          return prepareExtensionGeneration({
+          const current = chatViewRef.current;
+          const book = current.hasManagedExtensions && bookWindowEnabled();
+          const supplied = book && current.data && acceptsBookSummaries(extensionSettingsRef.current.baibai_book) &&
+            supplyBookSummaries(current.view, current.data.storyTurns, metadata.read(), hostUuidv4);
+          const rows = (pendingSwipeView.current ?? current.view).rows;
+          const prompts = await prepareExtensionGeneration({
             source: eventSource, helper, runtime, resolvePrompts: extensionPrompts.resolve,
             onDiagnostic: recordGenerationStage,
             rows: [...rows, { name: base?.config.userName || 'User', is_user: true, is_system: false, mes: text, message: text }],
             text, type, contextSize: base?.config.writerLeaseMaxContextTokens || 100_000, signal: controller.signal,
           });
+          // A new parent may still be waiting for saveMetadataDebounced. Flush the
+          // same diff queue before staging its native prompt, without a second write.
+          if (book && (supplied || prompts.some(p => p.native && p.id === 'st:baibai_book_memory_history'))) {
+            checkCurrent();
+            await metadata.flushPending().catch(error => console.warn('柏宝书配对未保存，沿用原历史', error));
+            checkCurrent();
+          }
+          return prompts;
         });
       }
       checkCurrent();
@@ -1856,6 +1869,10 @@ export function AppView() {
       };
     }));
   };
+  const bookHidden = useMemo(() => new WeakSet<ChatRow>(), [proxyScope]);
+  const bookWindowEnabled = () => metadata.isCurrent() && !pendingSwipeView.current &&
+    extensionSession.runtime.hasGenerationInterceptors('bbs_generateInterceptor') &&
+    acceptsBookWindow(chatViewRef.current.data, extensionSettingsRef.current.baibai_book, activeCard?.name);
   const readContext = () => {
     const chatId = data?.activeChatSlot || 'default';
     const name1 = data?.config.userName || 'User';
@@ -1870,6 +1887,7 @@ export function AppView() {
       },
     };
     const visible = syncChatBuffer();
+    restoreBookWindow(visible.rows, bookHidden, bookWindowEnabled());
     if (!Array.isArray(extensionSettings.regex)) {
       extensionSettings.regex = [];
     }
@@ -1997,7 +2015,12 @@ export function AppView() {
         }
         return false;
       },
-      executeSlashCommandsWithOptions: slashRegistry.executeSlashCommandsWithOptions,
+      executeSlashCommandsWithOptions: async (...args: Parameters<typeof slashRegistry.executeSlashCommandsWithOptions>) => {
+        if (!args[1] && bookWindowEnabled() && applyBookWindow(chatBuffer, bookHidden, args[0])) {
+          return { pipe: '', isAborted: false, isError: false };
+        }
+        return slashRegistry.executeSlashCommandsWithOptions(...args);
+      },
       executeSlashCommands: slashRegistry.executeSlashCommands,
       chatCompletionSettings: completionSettingsRef.current,
       // The AGY model's tokenizer is not exposed here. UTF-8 bytes give card budget checks a conservative estimate.
@@ -2650,6 +2673,9 @@ export function AppView() {
   const scoped = useScopedVariables(appRef, data, broadcastScopedVars);
   const { scopedVarsRef, activeScopedVars, readChatVariables, acceptChatVariables } = scoped;
   const metadata = useChatMetadata(appRef, data, scoped, chatView, chatReset);
+  useLayoutEffect(() => {
+    restoreBookWindow(chatView.rows, bookHidden, bookWindowEnabled());
+  }, [chatView, bookHidden, settingsState, hasManagedExtensions, data?.config.memoryPlugin, data?.managedExtensions]);
 
   // 只比较已提交的楼层总数。翻页、取消输入和临时候选都不是删除。
   // 助手 iframe 已在同步历史时自行发出本地事件，宿主只通知 ST 扩展。

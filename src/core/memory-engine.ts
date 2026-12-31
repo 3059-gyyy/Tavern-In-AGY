@@ -33,6 +33,7 @@ export function resolveMemoryPluginConfig(
   return {
     enabled: Boolean(raw?.enabled),
     usePresetSummary: raw?.usePresetSummary === true,
+    ...(raw?.pairedHistory === true && { pairedHistory: true }),
     recentFullFloors,
     summaryLengthHint,
     customPrompt: typeof raw?.customPrompt === 'string' ? raw.customPrompt : '',

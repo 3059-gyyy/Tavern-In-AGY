@@ -38,13 +38,14 @@ function check(ok: boolean, reason: string) {
 }
 const tick = () => new Promise(resolve => setTimeout(resolve, 40));
 
+const paired: unknown[] = [];
 function Layout({ width }: { width: number }) {
   const drafts = useSettingsDrafts(null);
   return <div style={{ width }}>
     <style>{styles}</style>
     <Panel visible saved="Ctrl+Alt+Shift+BracketRight" />
     <SummarySettings memCfg={resolveMemoryPluginConfig({ enabled: true, usePresetSummary: true })}
-      turns={[]} drafts={drafts.memory} actions={{ callTool: async () => undefined, setStatusMsg: () => {} }} />
+      turns={[]} drafts={drafts.memory} actions={{ callTool: async (_, args) => { paired.push(args); return undefined; }, setStatusMsg: () => {} }} />
   </div>;
 }
 
@@ -75,7 +76,11 @@ async function run() {
   check(localStorage.getItem(key) === 'Ctrl+1' && select().value === '__custom__', 'missing custom shortcut');
   for (const width of [320, 960]) {
     flushSync(() => root.render(<Layout width={width} />));
-    for (const element of [select(), document.querySelector('[aria-label="沿用预设小总结"]')!]) {
+    const option = document.querySelector<HTMLInputElement>('[aria-label="复用分层摘要"]')!;
+    check(!option.checked && !option.disabled, 'pairing must be opt-in');
+    option.click();
+    check(JSON.stringify(paired.at(-1)) === '{"memoryPlugin":{"pairedHistory":true}}', 'pairing patch');
+    for (const element of [select(), option, document.querySelector('[aria-label="沿用预设小总结"]')!]) {
       const row = element.closest('.row')!;
       check(row.scrollWidth <= row.clientWidth + 1, 'overflow at ' + width + ': ' + row.textContent);
     }

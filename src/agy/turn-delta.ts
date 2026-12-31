@@ -1,3 +1,4 @@
+import { deltaPrompts, pairedHistoryKey, pairedSpans, pairingEnabled } from '../core/paired-history.js';
 import type { CharacterCard, Lorebook, Preset, SessionRuntime, TavernConfig } from '../core/types.js';
 import { TavernStorage } from '../core/storage.js';
 import { getActiveStoryKey, StoryLogStore } from '../core/story-log.js';
@@ -45,6 +46,7 @@ export interface TurnDelta {
   seenLorebookKeys: string[];
   /** Digest of the static prompt blocks (Author's Note + memory contract) this delta carried. */
   staticPromptDigest: string;
+  pairedPromptDigest?: string;
   /** True when the Author's Note / memory contract were re-sent because they changed. */
   staticPromptsDelivered: boolean;
   /** True when script-injected prompts were delivered and should not be sent again this turn. */
@@ -79,7 +81,10 @@ export function buildTurnDelta(params: BuildTurnDeltaParams): TurnDelta | null {
       getActiveStoryKey(config) !== storyKey || !matchesPromptSnapshot(config, storyLog, scope))) return null;
   if (scope?.writerInput && (!config.enabled || !config.directorMode || shared.writerLease?.pendingReuseTurnId !== turnId ||
       scope.text !== shared.pendingDirectorInput || !isFreshSubmission(shared.pendingDirectorInputAt))) return null;
-  const extension = layoutExtensionPrompts(shared.pendingDirectorScriptPrompts);
+  const delivered = pairingEnabled(config) && shared.writerLease?.storyKey === storyKey
+    ? shared.writerLease.pairedPromptDigest : undefined;
+  const prompts = deltaPrompts(shared.pendingDirectorScriptPrompts, delivered);
+  const extension = layoutExtensionPrompts(prompts);
 
   const card = config.activeCardId ? storage.getCard(config.activeCardId) : null;
   const preset = config.activePresetId ? storage.getPreset(config.activePresetId) : null;
@@ -92,6 +97,12 @@ export function buildTurnDelta(params: BuildTurnDeltaParams): TurnDelta | null {
       return [];
     }
   })();
+  // Do not rebind a changed prompt until this delta is actually delivered (A → B → A).
+  let pairedPromptDigest = delivered;
+  if (shared.pendingDirectorScriptPrompts?.some(p => p.id === pairedHistoryKey) &&
+      prompts?.length === shared.pendingDirectorScriptPrompts.length) {
+    pairedPromptDigest = pairedSpans(config, shared.scopedVariables, storyKey, turns, prompts).delivered;
+  }
   const { userInput, scanMessages } = buildStoryInput(
     turns, shared.lastUserInputForCommit ?? '', config, card, storyKey, { recentOnly: true },
   );
@@ -249,6 +260,7 @@ export function buildTurnDelta(params: BuildTurnDeltaParams): TurnDelta | null {
     seenLorebookKeys,
     staticPromptDigest,
     staticPromptsDelivered,
+    pairedPromptDigest,
     scriptPromptsDelivered: Boolean(scope?.writerInput || scriptPromptsText || shared.pendingDirectorScriptPrompts?.some(p => p.native)),
   };
 }
@@ -265,6 +277,7 @@ export function markTurnDeltaDelivered(storage: TavernStorage, delta: TurnDelta)
   shared.lastDeltaPullTurnId = delta.turnId;
   if (shared.writerLease) {
     shared.writerLease.seenLorebookKeys = delta.seenLorebookKeys;
+    shared.writerLease.pairedPromptDigest = delta.pairedPromptDigest;
     if (delta.staticPromptsDelivered) shared.writerLease.staticPromptDigest = delta.staticPromptDigest;
     shared.writerLease.lastUsedAt = Date.now();
   }

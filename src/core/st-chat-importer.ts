@@ -1,8 +1,12 @@
+import { importedHistory, type PairedHistory } from './paired-history.js';
 import { normalizeChatSlotName } from './chat-slots.js';
 import { extractMemorySummary } from './memory-engine.js';
 import type { StoryTurn } from './types.js';
 
 export interface StChatImportOptions {
+  pairedHistory?: boolean;
+  /** Pair against an existing log only. Never store the rows parsed in this mode. */
+  matchTurns?: StoryTurn[];
   /** Opening greetings of the target card (`[firstMessage, ...alternateGreetings]`) for #0 deduplication */
   greetings?: string[];
   /** Name to use only when neither a message nor the file header specifies one. */
@@ -12,6 +16,7 @@ export interface StChatImportOptions {
 }
 
 export interface ImportedStChatResult {
+  pairedHistory?: PairedHistory;
   turns: StoryTurn[];
   replyChoices?: StoryTurn[];
   greetingIndex?: number;
@@ -240,7 +245,8 @@ export function parseSillyTavernChatJsonl(
       skippedInvalidLines += 1;
       continue;
     }
-    if (item.is_system === true) {
+    // ST marks rows it hid for compression. Match those against existing prose only.
+    if (item.is_system === true && !(options.matchTurns && extraField(item, 'bbs_hidden') === true)) {
       skippedSystemCount += 1;
       continue;
     }
@@ -364,7 +370,11 @@ export function parseSillyTavernChatJsonl(
 
   if (pendingUserParts.length > 0) flushTurn(null);
 
+  const pairedHistory = options.pairedHistory && greetingIndex !== undefined && !skippedInvalidLines && !skippedSystemCount
+    ? importedHistory(parsedObjects[0].chat_metadata, messages, options.matchTurns ?? turns, greetingIndex, options.greetings![greetingIndex])
+    : undefined;
   return {
+    ...(pairedHistory && { pairedHistory }),
     turns,
     ...(replyChoices ? { replyChoices } : {}),
     greetingIndex,

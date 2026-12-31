@@ -1,3 +1,4 @@
+import { captureExtensionHistory, pairingEnabled } from '../../core/paired-history.js';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { countStoryFloors, splitTurnsByRecentFloors } from '../../core/memory-engine.js';
@@ -23,6 +24,7 @@ export function registerVariableActions(deps: Dependencies) {
       inputSchema: {
         cardId: z.string(), chatSlot: z.string(), previous: z.record(z.unknown()), variables: z.record(z.unknown()),
         revision: z.string().min(1).optional(),
+        pairRevision: z.string().optional(),
         messages: z.array(z.object({
           key: z.string().min(1).max(300), previous: z.record(z.unknown()).nullable(), value: z.record(z.unknown()).nullable(),
         })).optional(),
@@ -30,7 +32,7 @@ export function registerVariableActions(deps: Dependencies) {
       },
       _meta: APP_ONLY_META,
     },
-    async ({ cardId, chatSlot, previous, variables, revision, metadata, messages }) => {
+    async ({ cardId, chatSlot, previous, variables, revision, metadata, messages, pairRevision }) => {
       const config = storage.getConfig();
       if (cardId !== config.activeCardId || chatSlot !== (config.activeChatSlots?.[cardId] || 'default')) {
         throw new Error('聊天存档已切换');
@@ -74,6 +76,16 @@ export function registerVariableActions(deps: Dependencies) {
         if (nextMessages) (buckets.messageFieldsByStoryKey ??= {})[key] = nextMessages;
         if (writeVars) (buckets.chatByStoryKey ??= {})[key] = variables;
         if (writeMeta) (buckets.metadataByStoryKey ??= {})[key] = metadata.value;
+        const prior = buckets.pairedHistoryByStoryKey?.[key];
+        if ((nextMessages || writeMeta) && (prior?.source === 'extension' || buckets.metadataByStoryKey?.[key]?.baibai_book ||
+            messages?.some(m => m.value?.extra && typeof m.value.extra === 'object' && 'bbs_leaf' in m.value.extra))) {
+          // A stale extension write must neither block normal metadata saves nor grant a new binding.
+          if (pairingEnabled(config) && pairRevision && storyLog.getFileRevision(key)?.revision === pairRevision) {
+            captureExtensionHistory(buckets, key, storyLog.readTurns(key), config.activeGreetingIndices?.[key] ?? 0, messages ?? []);
+          } else if (prior?.source === 'extension') {
+            delete buckets.pairedHistoryByStoryKey![key];
+          }
+        }
         storage.saveSession(session);
       }
       return { content: [], structuredContent: { saved: true } };

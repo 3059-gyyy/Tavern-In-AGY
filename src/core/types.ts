@@ -198,6 +198,8 @@ export interface MemoryPluginConfig {
   enabled: boolean;
   /** Let the preset alone decide whether and how to write a summary. */
   usePresetSummary?: boolean;
+  /** Read verified multi-turn summaries on resume. Never generate them. */
+  pairedHistory?: boolean;
   /** Number of latest floors (each user input = 1 floor, each assistant narrative = 1 floor) sent in full prose */
   recentFullFloors: number;
   /** Target character length hint for the per-turn summary (default 200) */
@@ -255,6 +257,7 @@ export interface ScopedVariablesSnapshot {
 }
 
 export interface ScopedVariablesBuckets {
+  pairedHistoryByStoryKey?: Record<string, import('./paired-history.js').PairedHistory>;
   messageFieldsByStoryKey?: Record<string, Record<string, Record<string, unknown>>>;
   metadataByStoryKey?: Record<string, Record<string, unknown>>;
   chatByStoryKey?: Record<string, Record<string, unknown>>;
@@ -312,6 +315,7 @@ export interface AgentLease {
   servedFloorsHash: string;
   /** World-book entry keys the leased subagent has already seen, so the delta only sends new ones. */
   seenLorebookKeys?: string[];
+  pairedPromptDigest?: string;
   /** Digest of the static prompt blocks (Author's Note + memory contract) the lease already holds. */
   staticPromptDigest?: string;
   /** Planner lease only: section digests (e.g. `index`) of the task prompt it already holds, for incremental tasks. */

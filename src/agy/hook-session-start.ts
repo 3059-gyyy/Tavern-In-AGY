@@ -7,6 +7,7 @@ import { layoutExtensionPrompts } from '../core/extension-prompt-layout.js';
 import { TavernStorage } from '../core/storage.js';
 import { assembleSessionStart, splitIntoInjectChunks } from '../core/prompt-assembler.js';
 import { hasEjsInAssets, initEjsSandbox } from '../core/ejs-engine.js';
+import { pairedSpans } from '../core/paired-history.js';
 import { resolveRegexScripts } from '../core/regex-engine.js';
 import { buildStoryInput } from '../core/story-input.js';
 import { StoryLogStore, countHistoryMessages, resolveStoryKey } from '../core/story-log.js';
@@ -326,11 +327,15 @@ export function handleSessionStart(
     turns, pendingDirectorInput || '', config, card, storyKeyForAnalysis,
   );
   session.sessionStartHasHiddenTurns = history.length !== turns.length;
+  const sameSlot = !pendingFork || pendingFork.storyKey === storyKeyForAnalysis;
+  const paired = pairedSpans(config, sameSlot ? shared.scopedVariables : undefined, storyKeyForAnalysis,
+    turns, scriptInjectedPrompts);
   const resumedStoryBlock = (depthPrompts: { depth: number; text: string }[]) => storyLog.formatForForkResume(
     history,
     card.name,
     config.legacyUserName || config.userName || 'User',
-    { maxContextTokens: 150_000, memoryPlugin: config.memoryPlugin, depthOffset: resumeDepthOffset, depthPrompts },
+    { maxContextTokens: 150_000, memoryPlugin: config.memoryPlugin, pairedSpans: paired.spans,
+      depthOffset: resumeDepthOffset, depthPrompts },
     activeRegexScripts,
   );
 
@@ -422,6 +427,7 @@ export function handleSessionStart(
       }),
       servedFloorsHash: computeServedFloorsHash(existingTurns, servedFloor),
       seenLorebookKeys: [...bundle.triggeredLorebookKeys, ...dynamicConstKeys],
+      pairedPromptDigest: paired.delivered,
       staticPromptDigest: computeStaticPromptDigest(config),
       servedFloor,
       spawnedAt: Date.now(),
