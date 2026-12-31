@@ -117,7 +117,7 @@ if (typeof window !== 'undefined') {
 // Preserve imports used by existing consumers of the panel entry point.
 export * from './upload';
 
-const UI_VERSION = '0.16.0';
+const UI_VERSION = '0.16.1';
 
 export function AppView() {
   const companionMode = isCompanionWebMode();
