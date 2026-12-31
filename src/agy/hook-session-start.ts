@@ -23,11 +23,10 @@ import {
   loadActiveTableDbLorebook,
 } from './table-db-runner.js';
 import { readRecentTranscriptTexts } from './transcript-reader.js';
-import { computeLeaseContentKey, computeLeaseSignature, computeServedFloorsHash, computeStaticPromptDigest, constantEntryToken } from '../core/writer-lease.js';
+import { computeLeaseContentKey, computeLeaseSignature, computeServedFloorsHash, computeStaticPromptDigest, constantEntryToken, resolveLeaseAgents } from '../core/writer-lease.js';
 import { formatDirectorLedgerText } from '../core/story-director.js';
 import {
   resolvePeriodicAnalyzerConfig,
-  resolvePlotPlannerConfig,
   resolveTableDatabaseConfig,
   type Lorebook,
   type ScriptInjectedPrompt,
@@ -160,7 +159,7 @@ export function handleSessionStart(
               personaKey: `${config.userName}|${config.userPersona}`,
               presetId: config.activePresetId ?? '',
               contextEpoch: leaseSession.storyContextEpoch ?? 0,
-              extra: resolvePlotPlannerConfig(config.plotPlanner).subagentModel ?? 'inherit',
+              extra: resolveLeaseAgents(config).plannerKey,
               contentKey: computeLeaseContentKey({ card, preset, lorebooks }),
             }),
             servedFloorsHash: computeServedFloorsHash([], 0),
@@ -417,7 +416,7 @@ export function handleSessionStart(
         personaKey: `${config.userName}|${config.userPersona}`,
         presetId: preset?.id ?? '',
         contextEpoch: leaseSession.storyContextEpoch ?? 0,
-        extra: config.writerModel ?? '',
+        extra: resolveLeaseAgents(config).writerKey,
         contentKey: computeLeaseContentKey({ card, preset, lorebooks }),
       }),
       servedFloorsHash: computeServedFloorsHash(existingTurns, servedFloor),

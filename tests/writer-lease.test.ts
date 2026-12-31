@@ -16,6 +16,7 @@ import { handlePreToolUse } from '../src/agy/hook-pre-tool-use.js';
 import { handleStopHook } from '../src/agy/hook-stop.js';
 import { readLatestAssistantReplyFromTranscript } from '../src/agy/transcript-reader.js';
 import {
+  computeLeaseContentKey,
   computeLeaseSignature,
   computeServedFloorsHash,
   evaluateLease,
@@ -157,6 +158,7 @@ describe('writer and planner leases across turns', () => {
   let server: (typeof import('../src/agy/mcp-server.js'))['server'];
   const mainWindow = 'rp-window';
   const writerConv = 'sub-writer-1';
+  const switchPlanner = 'sub-plot-switch';
 
   const pre = (lastUserInput: string) =>
     handlePreInvocation({ conversationId: mainWindow, lastUserInput, invocationNum: 1 }, storage);
@@ -190,7 +192,7 @@ describe('writer and planner leases across turns', () => {
     // The lease measures the subagent's context in its host transcript, so give the fake
     // conversations a transcript inside a stubbed home directory.
     vi.stubEnv('USERPROFILE', homeDir);
-    for (const id of [mainWindow, writerConv]) {
+    for (const id of [mainWindow, writerConv, switchPlanner]) {
       const dir = path.join(homeDir, '.gemini', 'antigravity', 'brain', id, '.system_generated', 'logs');
       fs.mkdirSync(dir, { recursive: true });
       fs.writeFileSync(
@@ -359,6 +361,60 @@ describe('writer and planner leases across turns', () => {
     // Every dispatch marker carries the progress-note rule for the main window.
     expect(first).toContain('喵～');
     expect(second).toContain('喵～');
+  });
+
+  it.each(['inherit', 'pro'] as const)('checks a pre-upgrade %s writer before waking it', async (writerModel) => {
+    const config = storage.saveConfig({ writerModel });
+    const turnId = turnIdOf(markerOf('进门'));
+    bootWriter(turnId);
+    await call('story_commit_turn', { turnId, narrative: '门边放着花盆。' });
+    const shared = storage.getSession('default');
+    // The prior version recorded the requested tier even when the manifest forced inheritance.
+    shared.writerLease!.contextSignature = computeLeaseSignature({
+      storyKey: 'hero', cardId: 'hero', personaKey: `${config.userName}|${config.userPersona}`,
+      contextEpoch: shared.storyContextEpoch, extra: writerModel,
+      contentKey: computeLeaseContentKey({ card: storage.getCard('hero')!, preset: null, lorebooks: [] }),
+    });
+    storage.saveSession(shared);
+    const next = markerOf('查看花盆');
+    if (writerModel === 'inherit') {
+      expect(next).toContain(`send_message(Recipient="${writerConv}"`);
+    } else {
+      expect(next).toContain('TypeName="story-writer", Role="Story Turn Writer", Model="pro"');
+      const fresh = bootWriter(turnIdOf(next), 'replacement-writer');
+      const prompt = fresh.injectSteps?.map(s => s.systemMessage.systemMessage).join('');
+      expect(prompt?.split('门边放着花盆。')).toHaveLength(2);
+      expect(markerOf('观察窗户')).toContain('send_message(Recipient="replacement-writer"');
+    }
+  });
+
+  it.each(['self', 'story-writer-enhanced'] as const)('replaces only changed agents when switching a Flash writer to %s', async (directorSubagentType) => {
+    storage.saveConfig({
+      writerModel: 'flash',
+      plotPlanner: { ...resolvePlotPlannerConfig(), enabled: true, interval: 1, subagentModel: 'flash_lite' },
+    });
+    const first = markerOf('推门进店');
+    expect(first).toContain('TypeName="story-writer", Role="Story Turn Writer", Model="flash"');
+    const boot = handleSessionStart({
+      conversationId: switchPlanner, rootConversationId: mainWindow, lastUserInput: '[STORY_PLOT_JOB] 执行前置剧情规划',
+    }, storage);
+    const jobId = boot.injectSteps?.map(s => s.systemMessage.systemMessage).join('').match(/- jobId:\s*(\S+)/)?.[1];
+    expect(jobId).toBeTruthy();
+    await call('story_update_state', { analysisCommit: { jobId, content: '<plot>问路</plot>' } });
+    bootWriter(turnIdOf(first));
+    await call('story_commit_turn', { turnId: turnIdOf(first), narrative: '店里站着一位老人。' });
+
+    await call('story_app_call', { action: 'story_app_update_config', params: { directorSubagentType } });
+    const second = markerOf('走向老人');
+    expect(second).toContain(`manage_subagents(Action="kill", ConversationIds=["${writerConv}"])`);
+    expect(second).not.toContain(`send_message(Recipient="${writerConv}"`);
+    if (directorSubagentType === 'self') {
+      expect(second).toContain('TypeName="self", Role="Story Turn Writer", Prompt=');
+      expect(second).toContain(`send_message(Recipient="${switchPlanner}"`);
+    } else {
+      expect(second).toContain('TypeName="story-writer-enhanced", Role="Story Turn Writer", Model="flash"');
+      expect(second).toContain('TypeName="story-plot-planner-enhanced", Role="Story Plot Planner", Model="flash_lite"');
+    }
   });
 
   it('retires the lease once it served the configured number of turns', () => {
