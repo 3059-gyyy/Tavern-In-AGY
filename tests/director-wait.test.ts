@@ -51,9 +51,11 @@ describe('director after a single MCP dispatch', () => {
       expect(f.shared()).toEqual(before);
       expect(f.pre().terminationBehavior).toBeUndefined();
       if (step === 1 && transport !== 'desktop') f.boot();
-      if (step !== 1) expect(JSON.stringify(f.pre(writer, transport === 'CLI' ? event.args.Message : JSON.parse(event.args.Message)))).toContain('Current Story Turn');
+      const command = step === 1 ? event.args.Prompt : event.args.Message;
+      const childInput = transport === 'CLI' ? command : JSON.parse(command);
+      if (step !== 1) expect(JSON.stringify(f.pre(writer, childInput))).toContain('Current Story Turn');
       await f.commit();
-      expect(f.pre(writer)).toEqual({ terminationBehavior: 'terminate' });
+      expect(f.pre(writer, childInput)).toEqual({ terminationBehavior: 'terminate' });
       expect(JSON.stringify(f.pre())).toContain(step === 1 ? '第 #1 楼已保存' : '第 #2 楼已保存');
       expect(f.pre()).toEqual({});
     }

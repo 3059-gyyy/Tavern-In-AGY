@@ -71,7 +71,7 @@ export function writerFixture() {
     return pre(root, input).injectSteps?.[0]?.systemMessage.systemMessage ?? '';
   };
   const boot = () => handleSessionStart({
-    conversationId: writer, rootConversationId: root, lastUserInput: formatWriterDispatch(turn(), 'mcp_tool'),
+    conversationId: writer, rootConversationId: root, lastUserInput: formatWriterDispatch(turn(), storage.getConfig().writerCommitMode),
   }, storage);
   const tool = (args: object) => handlePreToolUse({
     conversationId: writer, rootConversationId: root,

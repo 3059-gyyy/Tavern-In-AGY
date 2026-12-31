@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import { clearPendingAnalyzerQueue, MAX_BACKGROUND_DISPATCHES_PER_TURN } from '../src/agy/analyzer-runner.js';
 import { handlePreToolUse } from '../src/agy/hook-pre-tool-use.js';
+import { handleStopHook } from '../src/agy/hook-stop.js';
 import { createDefaultConfig, resolvePeriodicAnalyzerConfig, resolveTableDatabaseConfig } from '../src/core/types.js';
 import { prose, root, story, writer, writerFixture } from './mcp-once.fixture.js';
 
@@ -111,6 +113,25 @@ describe('MCP single submission', () => {
     expect(f.log.readTurns(story)).toHaveLength(1);
   });
 
+  it('preserves the save if the parent wakes before the writer post-tool hook', async () => {
+    f.dispatch();
+    f.boot();
+    await f.commit();
+    expect(f.pre(root, '继续')).toEqual({});
+    expect(f.pre(writer)).toEqual({ terminationBehavior: 'terminate' });
+    expect(JSON.stringify(f.pre(root, '继续'))).toContain('第 #1 楼已保存');
+    expect(f.pre(root, '继续')).toEqual({});
+    expect(f.log.readTurns(story)).toHaveLength(1);
+  });
+
+  it('does not stop a new instruction sent to the same writer after saving', async () => {
+    f.dispatch();
+    f.boot();
+    await f.commit();
+    expect(f.pre(writer, '上一轮的记录有问题，请检查。').terminationBehavior).toBeUndefined();
+    expect(f.pre().injectSteps).toBeUndefined();
+  });
+
   it('binds eager and JSON-quoted lazy tools to the actual writer and preserves the payload', () => {
     f.dispatch();
     f.boot();
@@ -210,6 +231,26 @@ describe('MCP single submission', () => {
     expect(f.pre().injectSteps).toBeUndefined();
   });
 
+  it.each(['canceled', 'in flight', 'over budget'])('skips analysis when the queue is %s by receipt time', async state => {
+    f.storage.saveConfig({
+      tableDatabase: resolveTableDatabaseConfig({ enabled: true, autoUpdateFrequency: 1 }),
+      periodicAnalyzer: resolvePeriodicAnalyzerConfig({ executor: 'subagent' }),
+    });
+    f.dispatch();
+    f.boot();
+    await f.commit();
+    expect(f.pre(writer).terminationBehavior).toBe('terminate');
+    const shared = f.shared();
+    const pending = shared.pendingAnalyzerQueue?.[0];
+    expect(pending).toBeDefined();
+    if (state === 'canceled') clearPendingAnalyzerQueue(f.storage);
+    if (state === 'in flight') f.storage.saveSession({ ...shared, activeAnalyzerJob: { ...pending!, jobId: 'running' } });
+    if (state === 'over budget') f.storage.saveSession({ ...shared, analyzerDispatchCount: MAX_BACKGROUND_DISPATCHES_PER_TURN });
+    const note = f.pre().injectSteps?.[0].systemMessage.systemMessage;
+    expect(note).toContain('第 #1 楼已保存');
+    expect(note).not.toContain('invoke_subagent');
+  });
+
   it.each(['story-writer-enhanced', 'self'] as const)('keeps ordinary MCP for %s', async directorSubagentType => {
     f.storage.saveConfig({ directorSubagentType });
     f.dispatch();
@@ -229,4 +270,24 @@ describe('MCP single submission', () => {
     f.storage.saveConfig({ writerCommitMode: 'mcp_once' });
     expect(f.dispatch(10)).toContain('invoke_subagent');
   });
+
+  it.each(['story-writer-enhanced', 'self'] as const)(
+    'retires the no-tools %s writer when switching from plain text to MCP fallback',
+    async directorSubagentType => {
+      f.storage.saveConfig({ directorSubagentType, writerCommitMode: 'plain_text_stop_hook' });
+      f.dispatch();
+      expect(JSON.stringify(f.boot())).toContain('Plain-Text Stop-Hook Delivery Mode Active');
+      const transcriptPath = f.transcript(writer);
+      fs.appendFileSync(transcriptPath, JSON.stringify({ type: 'PLANNER_RESPONSE', source: 'MODEL', content: prose }) + '\n');
+      const saved = await handleStopHook({ conversationId: writer, transcriptPath }, f.storage);
+      expect(saved.decision).toBe('continue');
+      expect(f.log.readTurns(story)).toHaveLength(1);
+
+      const result = await f.call('story_app_call', {
+        action: 'story_app_update_config', params: { writerCommitMode: 'mcp_once' },
+      });
+      expect(result.isError).not.toBe(true);
+      expect(f.dispatch(10)).toContain('Turn Router · Replace');
+    },
+  );
 });

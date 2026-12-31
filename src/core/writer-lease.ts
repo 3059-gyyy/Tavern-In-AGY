@@ -47,8 +47,11 @@ export function resolveLeaseAgents(config: TavernConfig) {
     : `${types.writerType}:${writerModel}`;
   const plannerKey = types.plannerType === 'story-plot-planner' && plotModel === 'inherit' ? plotModel
     : `${types.plannerType}:${plotModel}`;
-  // 复用时沿用上游实际派发签名。单次提交的首包约定与旧写手不同。
-  return { ...types, writerModel, plotModel, writerKey: usesMcpOnce(config) ? writerKey + '|mcp_once' : writerKey, plannerKey };
+  // 纯文本写手的首包禁止调用工具。加强版和 self 选单次提交时仍走普通 MCP，
+  // 此时也要换掉旧的纯文本写手，不能沿用它的投递约定。
+  const delivery = usesMcpOnce(config) ? '|mcp_once'
+    : config.writerCommitMode === 'mcp_tool' || config.writerCommitMode === 'mcp_once' ? '|mcp_tool' : '';
+  return { ...types, writerModel, plotModel, writerKey: writerKey + delivery, plannerKey };
 }
 
 function sha1(text: string): string {
