@@ -12,6 +12,7 @@ import { clearPlotHandoff, clearTurnHandoff } from '../../core/story-turn-handof
 import {
   READING_WIDTH_PERCENTAGES,
   createDefaultState,
+  isWriterModel,
   resolveDirectorWriterModel,
   type TavernConfig,
 } from '../../core/types.js';
@@ -61,7 +62,7 @@ export function registerSettingsActions(deps: Dependencies, consumeUploadPayload
         directorMode: z.boolean().optional(),
         directorSubagentType: z.enum(['self', 'story-writer', 'story-writer-enhanced']).optional(),
         writerCommitMode: z.enum(['mcp_tool', 'plain_text_stop_hook']).optional(),
-        writerModel: z.enum(['flash', 'flash_lite', 'pro', 'inherit']).optional(),
+        writerModel: z.string().refine(isWriterModel, '请填写有效的写手模型名称').optional(),
         writerLeaseMaxTurns: z.number().int().min(0).max(200).optional(),
         writerLeaseMaxContextTokens: z.number().int().min(0).max(1_000_000).optional(),
         plannerLeaseMaxTurns: z.number().int().min(0).max(200).optional(),

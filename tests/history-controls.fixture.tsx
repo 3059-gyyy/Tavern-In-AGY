@@ -175,10 +175,19 @@ async function run() {
       downloaded = event.target.download;
     }
   }, true);
+  const choice = 'Gemini 4 Neon (Extra High)';
+  const models: string[] = [];
   root.render(<ReaderToolbar {...{
-    data: boot, appRef: { current: host }, hasCard: true, companionMode: true, controls: {}, setStatusMsg() {},
+    data: { ...boot, config: { ...boot.config, writerModel: choice } },
+    callTool: async (_action: string, params: { writerModel: string }) => { models.push(params.writerModel); },
+    appRef: { current: host }, hasCard: true, companionMode: true, controls: {}, setStatusMsg() {},
   } as any} />);
   await until(() => picker() && !picker().hasAttribute('accept'));
+  const writer = document.querySelector<HTMLSelectElement>('select[aria-label="写手模型档位"]')!;
+  if (writer.value !== choice) throw Error('custom writer missing in toolbar');
+  writer.value = 'Gemini Neon (Low)';
+  writer.dispatchEvent(new Event('change', { bubbles: true }));
+  if (models[0] !== 'Gemini Neon (Low)') throw Error('toolbar writer change lost');
   button('导出 ST 记录').click();
   await until(() => downloaded === 'test.jsonl');
   if (calls[3].action !== 'story_app_export_chat_history' || calls[3].storyKey !== 'hero') throw Error('wrong mobile export');

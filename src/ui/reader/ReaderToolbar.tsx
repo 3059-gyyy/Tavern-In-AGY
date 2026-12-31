@@ -1,4 +1,5 @@
 import React, { type ChangeEventHandler } from 'react';
+import { WriterModelOptions } from '../WriterModelOptions';
 import { callAppTool } from '../app-rpc';
 import type { AppClient, AppToolCall, BootstrapData, StoryTurnItem } from '../app-model';
 import { ReaderIcon, ReaderMenu } from '../ReaderMenu';
@@ -190,11 +191,7 @@ export function ReaderToolbar({
               }}
               title="写手子智能体的模型档位：inherit 跟随主窗口模型（默认）；内置 self 始终跟随主窗口，不受此项影响"
             >
-              {['inherit', 'pro', 'flash', 'flash_lite'].map(model => (
-                <option key={model} value={model}>
-                  {companionMode && '写手 · '}{model === 'inherit' ? '跟随主窗' : model}
-                </option>
-              ))}
+              <WriterModelOptions current={data.config.writerModel} compact={companionMode} />
             </select>
           </label>
           <div className="reader-field">

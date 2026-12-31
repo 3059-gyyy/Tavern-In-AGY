@@ -584,7 +584,7 @@ export function handlePreInvocation(
       storage.saveSession(session);
     }
     const { writerType, analyzerType, plannerType, writerModel, plotModel, writerKey, plannerKey } = resolveLeaseAgents(config);
-    const writerModelArg = writerModel ? `, Model="${writerModel}"` : '';
+    const writerModelArg = writerModel ? `, Model=${JSON.stringify(writerModel)}` : '';
     const writerDispatchPrompt = formatWriterDispatch(turnId, config.writerCommitMode ?? 'plain_text_stop_hook');
 
     // ---- Writer lease ---------------------------------------------------------------------
