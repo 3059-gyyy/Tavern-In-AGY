@@ -14,7 +14,7 @@ describe('standard model endpoints called directly by cards', () => {
     const messages = [{ role: 'user', content: 'OK?' }];
     const req = new Request(url, {
       method: 'POST',
-      headers: { authorization: 'Bearer fixture', Cookie: 'irrelevant', 'x-card-auth': 'irrelevant' },
+      headers: { authorization: 'Bearer fixture', Cookie: 'irrelevant', 'x-card-auth': 'irrelevant', 'X-CSRF-Token': 'local' },
       body: JSON.stringify({ model: 'local-test', messages, stream: true, max_tokens: 256, temperature: 0.3,
         custom_url: 'unused', reverse_proxy: 'unused', proxy_password: 'unused',
         custom_include_headers: { Cookie: 'unused' }, custom_include_body: { max_tokens: 789 } }),
@@ -151,6 +151,59 @@ describe('standard model endpoints called directly by cards', () => {
     ]) expect(await (await fetch(url, { method })).text()).toBe('native');
     expect(native).toHaveBeenCalledTimes(10);
     expect(proxy).not.toHaveBeenCalled();
+  });
+});
+
+describe('chat backends returning SSE despite a non-streaming request', () => {
+  it('reassembles UTF-8 split between writes, multiline events, multiple choices and usage', async () => {
+    const content = Buffer.from([
+      ': ping', '', 'data: {"id":"resp","choices":',
+      'data: [{"index":1,"delta":{"content":"B"}},{"index":0,"delta":{"reasoning_content":"想","content":"出"}}]}', '',
+      'data: {"choices":[{"index":1,"delta":{"tool_calls":[{"index":0,"id":"t","function":{"name":"lookup","arguments":"{"}}]}}]}', '',
+      'data: {"choices":[{"index":1,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"}}]},"finish_reason":"tool_calls"}]}', '',
+      'data: {"choices":[{"index":0,"delta":{"content":"发"},"finish_reason":"stop"}]}', '',
+      'data: {"choices":[],"usage":{"total_tokens":12}}', '', 'data: [DONE]', '', '',
+    ].join('\r\n'));
+    const server = http.createServer((req, res) => {
+      req.resume();
+      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+      const split = content.indexOf('出') + 1;
+      res.write(content.subarray(0, split));
+      setTimeout(() => res.end(content.subarray(split)), 20);
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const address = server.address() as { port: number };
+      const result = await proxyChatApi({ mode: 'generate', url: 'http://127.0.0.1:' + address.port }, true, new AbortController().signal);
+      expect(result.structuredContent).toMatchObject({
+        status: 200, body: {
+          id: 'resp', usage: { total_tokens: 12 },
+          choices: [
+            { index: 0, message: { content: '出发', reasoning_content: '想' }, finish_reason: 'stop' },
+            { index: 1, message: { content: 'B', tool_calls: [{ id: 't', function: { name: 'lookup', arguments: '{}' } }] } },
+          ],
+        },
+      });
+    } finally {
+      server.close();
+    }
+  });
+
+  it.each(['', 'data: [DONE]', 'data: {broken}\n\ndata: [DONE]\n\n',
+    'data: {"error":{"message":"failed"}}\n\ndata: [DONE]\n\n',
+    'event: error\ndata: {"message":"failed"}\n\ndata: [DONE]\n\n',
+  ])('rejects partial or failed streams ending in %j', async tail => {
+    const body = 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n' + tail;
+    const spy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(body, { headers: { 'Content-Type': 'text/event-stream' } }),
+    );
+    try {
+      const result = await proxyChatApi({ mode: 'generate', url: 'http://127.0.0.1' }, true, new AbortController().signal);
+      expect(result.structuredContent.status).toBe(502);
+      expect(result.structuredContent.body).not.toHaveProperty('choices');
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
 

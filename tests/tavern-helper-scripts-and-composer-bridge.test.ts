@@ -693,6 +693,7 @@ describe('helper script sanitization, macros, ACU/ERA aliases & injectPrompts ha
     const books = new Set<string>(['MainBook']);
 
     const controlHandler: SandboxHelperControlHandler = async ({ op, payload }) => {
+      if (op === 'saveChat') return { ok: true, data: { saved: false } };
       if (op === 'regexGet') {
         const sc = String(payload.scope || 'character');
         return { ok: true, data: { regexes: savedRegexes[sc] ?? [] } };
@@ -800,6 +801,9 @@ describe('helper script sanitization, macros, ACU/ERA aliases & injectPrompts ha
 
     const th = sandboxWindow.TavernHelper as Record<string, any>;
     expect(th.isCharacterTavernRegexesEnabled()).toBe(true);
+    const isolated = sandboxWindow.SillyTavern as Record<string, any>;
+    expect(await isolated.saveChat()).toBe(false);
+    expect(await isolated.saveChatConditional()).toBe(false);
 
     // 1. Regex get/update/replace
     const enabledOnly = await th.getTavernRegexes({ scope: 'all', enable_state: 'enabled' });
@@ -878,7 +882,7 @@ describe('helper script sanitization, macros, ACU/ERA aliases & injectPrompts ha
       extensionSettings: { regex: [] },
       saveSettingsDebounced() { hostCalls.push('saveSettingsDebounced'); },
       async saveChat() { hostCalls.push('saveChat'); return true; },
-      async saveChatConditional() { hostCalls.push('saveChatConditional'); return true; },
+      async saveChatConditional() { hostCalls.push('saveChatConditional'); return false; },
       async reloadCurrentChat() { hostCalls.push('reloadCurrentChat'); },
       async getTokenCountAsync(text: unknown) { hostCalls.push(`tokens:${String(text)}`); return String(text).length * 2; },
       async updateWorldInfoList() { hostCalls.push('updateWorldInfoList'); return ['MainBook', 'PlotBook']; },
@@ -1005,8 +1009,8 @@ describe('helper script sanitization, macros, ACU/ERA aliases & injectPrompts ha
     ]) {
       expect(st[key], `SillyTavern.${key} should be defined`).toBeDefined();
     }
-    await st.saveChat();
-    await st.saveChatConditional();
+    expect(await st.saveChat()).toBe(true);
+    expect(await st.saveChatConditional()).toBe(false);
     await st.reloadCurrentChat();
     expect(await st.getTokenCountAsync('abc')).toBe(6);
     expect(await st.updateWorldInfoList()).toEqual(['MainBook', 'PlotBook']);

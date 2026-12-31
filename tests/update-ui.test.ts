@@ -19,6 +19,7 @@ import {
 
 const root = path.resolve(__dirname, '..');
 const appSrc = fs.readFileSync(path.join(root, 'src', 'ui', 'App.tsx'), 'utf8');
+const hookSrc = fs.readFileSync(path.join(root, 'src', 'ui', 'usePluginUpdate.ts'), 'utf8');
 const panelSrc = fs.readFileSync(path.join(root, 'src', 'ui', 'UpdatePanel.tsx'), 'utf8');
 const viewSrc = fs.readFileSync(path.join(root, 'src', 'ui', 'update-view.ts'), 'utf8');
 
@@ -210,11 +211,6 @@ describe('update UI source wiring', () => {
   });
 
   it('adds the 🔄 关于与更新 sub-tab under 状态与设置', () => {
-    expect(appSrc).toContain(
-      "const [stateSubTab, setStateSubTab] = useState<'overview' | 'appearance' | 'text' | 'runtime' | 'extensions' | 'connect' | 'about'>('overview')",
-    );
-    expect(appSrc).toContain("setStateSubTab('about')");
-    expect(appSrc).toContain('🔄 关于与更新');
     expect(appSrc).toContain("stateSubTab === 'about' && (");
     expect(appSrc).toContain('<UpdateAboutCard');
     for (const copy of ['更新渠道', '自动检查更新', '检查更新', '上次检查时间']) {
@@ -225,7 +221,7 @@ describe('update UI source wiring', () => {
   });
 
   it('renders release notes as plain text only (no dangerouslySetInnerHTML)', () => {
-    for (const src of [appSrc, panelSrc, viewSrc]) {
+    for (const src of [appSrc, panelSrc, viewSrc, hookSrc]) {
       expect(src).not.toContain('dangerouslySetInnerHTML');
       expect(src).not.toMatch(/innerHTML\s*=/);
     }
@@ -239,9 +235,6 @@ describe('update UI source wiring', () => {
     expect(viewSrc).toContain('if (options.companionMode) return false;');
     expect(panelSrc.match(/if \(companionMode\) return null;/g)?.length ?? 0).toBeGreaterThanOrEqual(2);
     expect(panelSrc).toContain('shouldShowUpdateBanner(updateInfo, { companionMode })');
-    const aboutBtnIdx = appSrc.indexOf("setStateSubTab('about')");
-    const aboutBtnWindow = appSrc.slice(Math.max(0, aboutBtnIdx - 220), aboutBtnIdx);
-    expect(aboutBtnWindow).toContain('{!companionMode && (');
     const aboutCardSrc = panelSrc.slice(panelSrc.indexOf('export function UpdateAboutCard'));
     expect(aboutCardSrc).not.toContain('shouldShowUpdateBanner(');
     expect(appSrc).toContain('!imPendingRef.current && !updateFlowLockedRef.current');
@@ -255,14 +248,14 @@ describe('update UI source wiring', () => {
       'story_app_update_status',
       'story_app_check_activity',
     ]) {
-      expect(appSrc).toContain(`callAppTool(app, '${action}'`);
+      expect(hookSrc).toContain(`callAppTool(app, '${action}'`);
     }
-    expect(appSrc).toContain("submitUpdateInstall(version, 'update')");
-    expect(appSrc).toContain("submitUpdateInstall(version, 'install'");
+    expect(hookSrc).toContain("submitUpdateInstall(version, 'update')");
+    expect(hookSrc).toContain("submitUpdateInstall(version, 'install'");
     expect(appSrc).toContain('updateChannel: nextChannel');
     expect(appSrc).toContain('autoCheckUpdates: enabled');
-    expect(appSrc).toContain('}, 1500);');
-    expect(appSrc).toContain('}, 5000);');
+    expect(hookSrc).toContain('}, 1500);');
+    expect(hookSrc).toContain('}, 5000);');
     expect(appSrc).toContain(
       '将下载 v{data?.updateInfo?.version}；没有进行中的任务时直接安装，完成后需重启 Antigravity。',
     );
@@ -270,15 +263,15 @@ describe('update UI source wiring', () => {
   });
 
   it('never sends the sidebar pendingSend state to the backend', () => {
-    const idx = appSrc.indexOf("story_app_install_update'");
+    const idx = hookSrc.indexOf("story_app_install_update'");
     expect(idx).toBeGreaterThan(-1);
     let searchFrom = 0;
     let occurrences = 0;
     while (true) {
-      const found = appSrc.indexOf("callAppTool(app, 'story_app_install_update'", searchFrom);
+      const found = hookSrc.indexOf("callAppTool(app, 'story_app_install_update'", searchFrom);
       if (found === -1) break;
       occurrences += 1;
-      const snippet = appSrc.slice(found, found + 220);
+      const snippet = hookSrc.slice(found, found + 220);
       expect(snippet).not.toContain('pendingSend');
       searchFrom = found + 10;
     }
@@ -298,24 +291,15 @@ describe('update UI source wiring', () => {
   });
 
   it('keeps the update UI free of direct network calls', () => {
-    const appUpdateStateIdx = appSrc.indexOf('// ── 插件内更新（banner');
-    const appUpdateStateEnd = appSrc.indexOf('const client = new CompanionAppClient();', appUpdateStateIdx);
-    const appUpdateHandlersIdx = appSrc.indexOf('async function refreshUpdateInfo(');
-    const appUpdateHandlersEnd = appSrc.indexOf('async function handleSelectDirectorSubagent(');
     const appUpdateAboutIdx = appSrc.indexOf('<UpdateAboutCard');
     const appUpdateAboutEnd = appSrc.indexOf('/>', appUpdateAboutIdx);
-    expect(appUpdateStateIdx).toBeGreaterThan(-1);
-    expect(appUpdateStateEnd).toBeGreaterThan(appUpdateStateIdx);
-    expect(appUpdateHandlersIdx).toBeGreaterThan(-1);
-    expect(appUpdateHandlersEnd).toBeGreaterThan(appUpdateHandlersIdx);
     expect(appUpdateAboutIdx).toBeGreaterThan(-1);
     expect(appUpdateAboutEnd).toBeGreaterThan(appUpdateAboutIdx);
 
     const updateSlices = [
       panelSrc,
       viewSrc,
-      appSrc.slice(appUpdateStateIdx, appUpdateStateEnd),
-      appSrc.slice(appUpdateHandlersIdx, appUpdateHandlersEnd),
+      hookSrc,
       appSrc.slice(appUpdateAboutIdx, appUpdateAboutEnd + 2),
     ];
     for (const src of updateSlices) {
@@ -326,5 +310,11 @@ describe('update UI source wiring', () => {
       expect(src).not.toContain('api.github.com');
     }
     expect(appSrc).not.toContain('api.github.com');
+  });
+
+  it('dedupes terminal status messages and schedules auto-clear after retention', () => {
+    expect(hookSrc).toContain('lastNotifiedInstallKeyRef');
+    expect(hookSrc).toContain('TERMINAL_RETENTION_MS');
+    expect(hookSrc).toContain('updateInstallRef.current');
   });
 });

@@ -82,7 +82,7 @@
 | 检查算法、状态机、缓存语义、安全校验 | 直接复用 |
 | detached worker + `plan.json` + `update-state.json` + `update.lock` | 复用（阶段二） |
 | `install-recovery.json` 中断恢复 | 复用简化版（无 sidecar / runtime 记录） |
-| `explorer.exe` 交接 + 握手文件 | 备用方案：仅在实测发现 worker 被连带杀掉时才加 |
+| `explorer.exe` 交接与握手文件 | Windows 优先使用，启动失败时退回直接启动 |
 | 系统代理探测 + 经代理请求（HTTP CONNECT / SOCKS5） | 借鉴思路、自行实现（见 3.4.1） |
 | 多语言更新说明 | 不做（release notes 只有中文） |
 | 自动安装、兼容性自动热更新、跨 major 闸门 | **不做**（用户已确认只保留点击更新） |
@@ -460,7 +460,7 @@ export function probeActivity(dataDir, now = Date.now())
 1. `probeActivity()` + 进程内信号 → 决定 `mode`：有 `block` 且 `intent === 'update'` → `download`；有 `block` 且 `intent === 'install'` → 返回 `busy`；否则 `install`。
 2. `updateStore.autoCheck({ force: true })`：必须 `status === 'available'` 且 `version === 入参 version` 且 `canInstall`；否则返回 `{ status: 'version-changed', updateInfo }`，UI 刷新后让用户重新确认。
 3. 取 `update.lock`（`{ pid, nonce, startedAt }`）：**worker 进程存活就一律不碰** —— 恢复与新任务都等它退出，只有 pid 已死才视为过期可接管（避免在 worker 还活着时回滚或双开）。锁被存活 pid 占用时返回 `{ status: 'busy', version, items }`；已运行超过 15 分钟只追加一条 `warn`（不接管）。取锁成功后先 `recoverInterruptedInstall()`。worker 自带 10 分钟看门狗兜底（4.6）。锁刚由本进程拿到、worker 还没接管时（pid 仍是 MCP server 自己）按 90 秒宽限：宽限内视为 worker 正在启动；超过宽限说明 worker 根本没起来（plan 读不到、模块导入失败、Node 版本过低），状态查询把它结算为 `failed` 并释放锁，不会让 `busy` 持续到 MCP server 退出。判定规则在 `src/agy/update-lock.ts`。
-4. 建 `plugin_data/jobs/<uuid>/`，把 worker 需要的文件 stage 到 `jobs/<uuid>/bootstrap/`：`package.json`、`project.json`、`scripts/update-worker.mjs`、`lib/{atomic-fs,package,lifecycle,update-manager,activity-probe,proxy-detect,proxy-fetch}.mjs`（方案一不需要 `run-update-worker.cmd`）。
+4. 在 `plugin_data/jobs/<uuid>/bootstrap/` 暂存更新程序。基础文件见 `lib/update-manager.mjs` 的 `BOOTSTRAP_REQUIRED_FILES`。Windows 启动脚本按 `OPTIONAL_BOOTSTRAP_FILES` 暂存，旧安装缺少这两个文件时仍可直接启动。
 5. 写 `jobs/<uuid>/plan.json`：`{ format: 1, mode, home, expectedRoot, version, asset: { name, url, sha256, checksumUrl }, job, lockNonce, attemptId, nodePath }`。
 6. 写 `update-state.json`：`{ status: 'preparing', version, attemptId, at }`。
 7. 启动 worker（4.6），返回 `{ status: 'preparing', version, attemptId }`。
@@ -509,10 +509,10 @@ completed    写状态、释放锁、清理 job 目录与缓存文件
 | `lib/activity-probe.mjs` | 新增 | 任务探测（4.2），后端与 worker 共用 |
 | `lib/update-manager.mjs` | 新增 | `startUpdate` / `updateStatus` / `runUpdateJob` / `launchWorker`；锁、plan、状态机、下载与校验 |
 | `scripts/update-worker.mjs` | 新增 | worker 入口：Node ≥ 20 检查 → `runUpdateWorkerCli()` |
-| `scripts/run-update-worker.cmd` | 暂不新增 | 仅 4.6 方案二启用时才需要 |
+| `scripts/run-update-worker.cmd`、`scripts/launch-update-worker.ps1` | 新增 | Windows 根据当前任务的 `plan.json` 启动更新进程 |
 | `lib/lifecycle.mjs` | 修改 | `crossVersion` / `expectedRoot` / `recoverOnInterrupt` 选项 + 恢复标记（4.5） |
-| `lib/package.mjs` | 修改 | `PACKAGE_ITEMS` 在阶段一的 2 个（`proxy-detect`、`proxy-fetch`）之外，再加入 `lib/activity-probe.mjs`、`lib/update-manager.mjs`、`scripts/update-worker.mjs`（共 5 个新文件） |
-| `scripts/build-release.mjs` | 修改 | `INSTALLER_COPY_FILES` 同步加入同样 5 个新文件 |
+| `lib/package.mjs` | 修改 | `PACKAGE_ITEMS` 收录更新程序及两个 Windows 启动脚本 |
+| `scripts/build-release.mjs` | 修改 | `INSTALLER_COPY_FILES` 同步复制上述文件 |
 | `src/agy/mcp-server.ts` | 修改 | `story_app_check_activity` / `story_app_install_update` / `story_app_update_status`；启动时尝试恢复中断安装；在途异步任务计数 |
 | `lib/proxy-detect.mjs`、`lib/proxy-fetch.mjs` | 阶段一已建 | worker 下载时直接 import（系统代理优先） |
 | `src/ui/UpdatePanel.tsx`、`src/ui/App.tsx` | 修改 | 「更新」按钮、确认框、进度、结果；更新中禁用侧栏发送与任务按钮 |
@@ -535,10 +535,10 @@ completed    写状态、释放锁、清理 job 目录与缓存文件
 
 ### 4.6 worker 启动方式
 
-- **方案一（先实现）**：`spawn(process.execPath, [worker, planPath], { detached: true, windowsHide: true, cwd: tmpdir(), stdio: ['ignore', 'ignore', logFd] })` + `unref()`。worker 独立于 MCP server 的生命周期。
-- **方案二（仅在实测发现 worker 被宿主连带杀掉时才加）**：参考仓库的做法 —— Windows 经 `explorer.exe run-update-worker.cmd` 交接，让 worker 脱离宿主的 Job Object，再用 `worker-ready.json` / `worker-grant.json` + nonce 握手确认已启动。`run-update-worker.cmd` 依次尝试：plan 里的 `nodePath`、PATH 里的 `node.exe`、`%ProgramFiles%\nodejs\node.exe`、Antigravity 自带的 `agy-node.exe` / `agy-node.cmd`（顺序对齐现有 `install.ps1`）。
+- **Windows** 优先通过资源管理器打开暂存的 `run-update-worker.cmd`。PowerShell 核对任务目录和计划，使用 MCP 服务写入 `plan.json` 的 Node 可执行文件。更新进程将自己的 PID 和任务随机标识写入 `worker-ready.json`，收到 `worker-grant.json` 中与二者匹配的授权并确认当前启动锁后，才能接管任务。
+- **回退和其他平台** 使用原有的独立 Node 进程。Windows 交接失败或等待就绪超过 10 秒时，主进程改用 `plan-direct.json`，原来的计划仍需授权。迟到的进程不能再接管同一任务。
 - **看门狗**：`runUpdateWorkerCli()` 启动 10 分钟看门狗（`unref()`），超时写 `failed`、释放锁并以非零码退出，避免 worker 异常时永久占锁。看门狗只能兜底事件循环未被阻塞的情况：若 worker 被同步代码卡死，锁会被存活 pid 一直占用，此时侧栏提示「可结束 `update-worker` 进程后重试」。
-- **已确认**：先按方案一实现。仍需在宿主里做一次「更新进行中关闭 Antigravity」的实测确认 worker 能存活；无论哪种，4.5 的恢复标记都保证中断后能回滚。
+- **版本过渡** 启动更新的代码来自当前安装。首次从尚未包含这两个脚本的旧版升级时，仍由旧版负责启动。中断恢复沿用 4.5 的机制。
 
 ### 4.7 UI 流程
 
@@ -642,14 +642,14 @@ completed    写状态、释放锁、清理 job 目录与缓存文件
 
 1. **任务判定**：IM 桥接 / 手机伴侣「在线但空闲」不影响更新，直接放行；其余信号按 4.2 拦截。
 2. **替换前复查**：保留。
-3. **worker 启动**：先按 4.6 方案一（detached node）实现。
+3. 更新进程在 Windows 上优先采用 4.6 的交接方式，其他平台保留直接启动。
 4. **代理**：加入系统代理探测；有系统代理就走系统代理检查与下载，代理不可用时回退直连（3.4.1）。
 5. **有拦截项时**：只下载、不安装；任务结束后由用户点「安装」。
 
 ## 7. 实现时需核对 / 实测
 
 1. ~~4.2 各信号的「落盘后是否清理」逐字段核对~~ —— 已完成：每个信号在 `tests/activity-probe.test.ts` 里都有「进行中 → 拦截 / 已结束 → 放行 / 过期 → 放行」用例。结论：派发、回合、Stop 钩子、复用租约用 10 分钟窗口；暂存输入、剧情规划用 5 分钟窗口；分析器队列、待处理分支、IM 待投递队列用 30 分钟窗口；`pending-fork.json` / `im-runtime.json` 缺失不提示，`sessions/default.json` 缺失或损坏产生 `warn` 且不拦截。
-2. 「更新进行中关闭 Antigravity」实测：确认方案一的 worker 能存活并写完状态。
+2. Windows 启动脚本的路径传递、握手、超时回退与迟到进程由 `tests/update-install.test.ts` 覆盖。真实宿主在安装过程中退出的全流程仍需单独验证。
 3. 侧栏能否打开外部链接（`src/ui` 没有外链先例）；被拦截则退化为显示 URL 文本。
 4. 代理：在开着系统代理的机器上实测检查与下载；关闭代理软件后确认能回退直连。本机没有系统代理，已用本地 CONNECT 代理 + 进程级 `HTTPS_PROXY` 做端到端验证（检查、经代理下载并校验 sha256、代理宕机回退直连均通过）；真实系统代理仍待实测。
 5. ~~本地 `main` 落后线上~~ —— 已完成：本地 `main` 快进到 `v0.14.2`（`22761e0`），`src/core/types.ts` 的两个配置字段已在该基线上重放。

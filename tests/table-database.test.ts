@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   buildIncrementalRead,
   type AnalyzerTaskConfig,
@@ -51,6 +51,7 @@ import {
   evaluatePostCommitBackgroundWork,
   popAndBuildNextSubagentJob,
 } from '../src/agy/analyzer-runner.js';
+import { enqueueStoryWork } from '../src/agy/background-api-utils.js';
 import { handlePreInvocation } from '../src/agy/hook-pre-invocation.js';
 import { handleSessionStart } from '../src/agy/hook-session-start.js';
 import {
@@ -914,9 +915,19 @@ describe('All 8 (TableDB, QRF, RUBY) Combinations, Ordering & Zero-Footprint Aud
     const storage = new TavernStorage(dir);
     const log = new StoryLogStore(dir);
     const card = createSyntheticCard();
-    const a = log.appendTurn(card.id, { userMessage: 'go', narrative: 'A' });
-    log.swipeReply(card.id, a.turnId, 'right');
-    const b = log.appendTurn(card.id, { userMessage: 'go', narrative: 'B' });
+    // 同楼的两条候选可能在同一毫秒写入。只固定写入时钟，保留真实的 HTTP 计时。
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
+    let a: StoryTurn;
+    let b: StoryTurn;
+    try {
+      a = log.appendTurn(card.id, { userMessage: 'go', narrative: 'A' });
+      log.swipeReply(card.id, a.turnId, 'right');
+      b = log.appendTurn(card.id, { userMessage: 'go', narrative: 'B' });
+    } finally {
+      clock.mockRestore();
+    }
+    expect(b.index).toBe(a.index);
+    expect(b.turnId).not.toBe(a.turnId);
     const server = http.createServer((req, res) => {
       req.resume();
       log.swipeReply(card.id, b.turnId, 'left');
@@ -938,7 +949,7 @@ describe('All 8 (TableDB, QRF, RUBY) Combinations, Ordering & Zero-Footprint Aud
       storage.saveStoryTableDatabase(card.id, db);
       const groups = planTableDatabaseUpdates(db, 2, tableDatabase, { manual: true, targetSheetKeys: [db.sheetOrder[0]] });
       const result = await runExternalApiTableDbGroups(storage, { card, storyKey: card.id, groups });
-      expect(log.readTurns(card.id).at(-1)?.turnId).toBe(a.turnId);
+      expect(log.readTurns(card.id).at(-1)).toMatchObject({ turnId: a.turnId, narrative: 'A' });
       expect(result.summary).toContain('丢弃过期结果');
       expect(storage.getStoryTableDatabase(card.id)).toEqual(db);
     } finally {
@@ -1043,8 +1054,9 @@ describe('All 8 (TableDB, QRF, RUBY) Combinations, Ordering & Zero-Footprint Aud
       expect(evalRes.tableDbCount).toBeGreaterThanOrEqual(1);
       expect(evalRes.rubyCount).toBe(1);
 
-      // Wait briefly for the serialized background HTTP chain to finish
-      await new Promise((r) => setTimeout(r, 250));
+      // TableDB and RUBY are already queued for this story. Wait for both writes,
+      // since observing the last HTTP request alone does not mean its result was saved.
+      await enqueueStoryWork(card.id, async () => undefined);
       // 1) QRF, 2) TableDB group A (uninitialized sheets 1..2), 3) TableDB group B (chronicle 2..2), 4) RUBY
       expect(calls.length).toBe(4);
       expect(calls[0].system).toContain('剧情导演');

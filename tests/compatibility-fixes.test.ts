@@ -17,6 +17,9 @@ import { withHelperScriptIds } from '../src/core/helper-scripts.js';
 import { reloadSandboxDefaults, buildHelperScriptsStageHtml, buildSandboxedSrcDoc, sanitizeHelperScriptForInlineStage } from '../src/ui/sandbox-shim';
 import { createChatApiFetch, replyToApiProxy } from '../src/ui/sandbox-api-proxy';
 import { createContextEventSource, ST_EVENT_TYPES } from '../src/ui/st-context';
+import { beginExtensionCapture } from '../src/ui/compat/extension-effects';
+import { createHostSlashCommandRegistry } from '../src/ui/compat/host-slash-commands';
+import { installPanelBridge } from '../src/ui/compat/panel-bridge';
 import { proxyChatApi, validateExternalProxyTargetUrl } from '../src/agy/external-api-client.js';
 import { TavernStorage } from '../src/core/storage.js';
 import { handlePreInvocation } from '../src/agy/hook-pre-invocation.js';
@@ -70,6 +73,53 @@ function runStage(scripts: Parameters<typeof buildHelperScriptsStageHtml>[0] = [
 }
 
 describe('classic helper script stages', () => {
+  it('passes a custom command result through the actual helper composer exactly once and waits for the receipt', async () => {
+    const stage = runStage();
+    stage.ready();
+    const registry = createHostSlashCommandRegistry();
+    registry.registerSlashCommand('choice', () => '继续');
+    vi.stubGlobal('window', stage.frame);
+    try {
+      for (const ok of [true, false]) {
+        const finished = vi.fn();
+        const before = stage.posted.length;
+        const result = registry.executeSlashCommandsWithOptions('/choice | /setinput {{pipe}} || /trigger');
+        void result.then(finished);
+        await vi.waitFor(() => expect(stage.posted.slice(before).some(msg => msg.type === 'tavern:slash')).toBe(true));
+        const sends = stage.posted.slice(before).filter(msg => msg.type === 'tavern:slash');
+        expect(sends).toHaveLength(1);
+        expect(sends[0]).toMatchObject({ cmd: '/send 继续', triggerText: '继续' });
+        expect(finished).not.toHaveBeenCalled();
+        const { widgetId, requestId } = sends[0];
+        stage.message({ type: 'tavern:slashResult', widgetId, requestId, ok });
+        expect((await result).isError).toBe(!ok);
+      }
+    } finally { vi.unstubAllGlobals(); }
+  });
+  it('releases managed helper prompts without dropping a newer card prompt with the same id', async () => {
+    const stage = runStage();
+    stage.ready();
+    const host: Record<string, any> = { $: () => {} };
+    vi.stubGlobal('window', host);
+    vi.stubGlobal('document', { nodeType: 9 });
+    const remove = installPanelBridge({ contentWindow: stage.frame } as unknown as HTMLIFrameElement);
+    const extension = beginExtensionCapture('managed-prompt');
+    try {
+      host.injectPrompts([{ id: 'stale', content: 'old' }, { id: 'same', content: 'previous' }]);
+      host.TavernHelper.injectPrompts([{ id: 'more', content: 'obsolete' }]);
+      extension.finish();
+      host.injectPrompts([{ id: 'same', content: 'newer' }]);
+      extension.dispose();
+      stage.message({ type: 'tavern:prepareGeneration', requestId: 'prompts', userText: 'test' });
+      await vi.waitFor(() => expect(stage.posted.some(m => m.requestId === 'prompts')).toBe(true));
+      const result = stage.posted.find(m => m.requestId === 'prompts');
+      expect(result?.prompts.map((p: { content: string }) => p.content)).toEqual(['newer']);
+    } finally {
+      extension.dispose();
+      remove();
+      vi.unstubAllGlobals();
+    }
+  });
   it('executes static module declarations while preserving ordinary JavaScript text', async () => {
     const content = [
       "import 'https://imports.example/side.js';",
@@ -320,8 +370,12 @@ describe('classic helper script stages', () => {
     const ctx = frame.SillyTavern.getContext();
     expect(ctx.characters[ctx.characterId]).toMatchObject({ avatar: 'Alice.png', data: { extensions: { world: 'AliceBook' } } });
     expect(ctx.chatId).toBe('slot2');
-    expect(ctx.getRequestHeaders()).toEqual({ 'Content-Type': 'application/json' });
     expect(frame.getRequestHeaders).toBe(ctx.getRequestHeaders);
+    const { token } = await (await frame.fetch('/csrf-token')).json();
+    expect(token).toBeTruthy();
+    expect(ctx.getRequestHeaders()).toEqual({ 'Content-Type': 'application/json', 'X-CSRF-Token': token });
+    expect(frame.getRequestHeaders({ omitContentType: true })).toEqual({ 'X-CSRF-Token': token });
+    expect(await (await frame.fetch('https://other.example/csrf-token')).text()).toBe('native');
     expect(ctx.eventTypes.WORLDINFO_UPDATED).toBe('worldinfo_updated');
     const listener = vi.fn(), once = vi.fn();
     ctx.eventSource.on('worldinfo_updated', listener);
@@ -688,6 +742,10 @@ describe('MCP App compatibility through the registered tools and resource', () =
     stage.ready();
     stage.message({ type: 'tavern:prepareGeneration', requestId: 'chapter-1', userText: 'Player input' });
     await vi.waitFor(() => expect(stage.posted.some(msg => msg.requestId === 'chapter-1')).toBe(true));
+    const stages = stage.posted.filter(msg => msg.type === 'tavern:prepareGenerationStage');
+    expect(stages.map(msg => msg.stage)).toEqual(['generation_started', 'chat_completion_prompt_ready', 'chat_completion_settings_ready']);
+    expect(stages.every(msg => msg.preparationId === 'chapter-1' && !('requestId' in msg))).toBe(true);
+    expect(JSON.stringify(stages)).not.toContain('Player input');
     const result = stage.posted.find(msg => msg.requestId === 'chapter-1');
     expect(result?.prompts.map((p: { content: string }) => p.content)).toEqual(['Scene note', 'Chapter one confirmed']);
   });

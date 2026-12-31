@@ -202,7 +202,14 @@ export function createUpdateCheckStore(dataDir: string, deps: UpdateCheckStoreDe
         file.channels[channel] = sanitizeChannelState(channels[channel]);
       }
       return file;
-    } catch {
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code !== 'ENOENT') {
+        console.warn(
+          '[tavern-update] Failed to load update-check.json; resetting cache view:',
+          error instanceof Error ? error.message : String(error),
+        );
+      }
       return emptyFile();
     }
   }

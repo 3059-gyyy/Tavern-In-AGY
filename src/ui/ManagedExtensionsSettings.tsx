@@ -1,21 +1,34 @@
 import React, { useRef, useState } from 'react';
 import type { ManagedExtensionInfo, ManagedExtensionUpdateCheck } from '../core/types';
+import { GlobalHelperList } from './GlobalHelperManager';
+import { ExtensionCatalog } from './ExtensionCatalog';
+import type { ManagedExtensionStatus } from './compat/extension-lifecycle';
 
 interface ManagedExtensionsSettingsProps {
   extensions: ManagedExtensionInfo[];
   hostMountEnabled: boolean;
   loadedIds: string[];
   errors: Record<string, string>;
+  statuses?: Record<string, ManagedExtensionStatus>;
   updateChecks?: Record<string, ManagedExtensionUpdateCheck>;
   busy?: boolean;
   onToggle: (id: string, enabled: boolean) => Promise<void>;
   onImportFiles?: (files: FileList) => Promise<void>;
-  onInstallUrl?: (url: string, branch?: string) => Promise<boolean | void>;
+  helpers?: React.ComponentProps<typeof GlobalHelperList>['scripts'];
+  onToggleHelper?: React.ComponentProps<typeof GlobalHelperList>['onToggle'];
+  onSetWriterAdapter?: React.ComponentProps<typeof GlobalHelperList>['onSetWriterAdapter'];
+  onImportHelper?: (file: File) => Promise<boolean>;
+  onInstallUrl?: (url: string, branch?: string, catalogCommit?: string) => Promise<boolean | void>;
+  installingCatalogUrl?: string | null;
   onCheckUpdates?: (id?: string) => Promise<void>;
   onUpdateExtension?: (id: string) => Promise<void>;
   onUpdateAll?: () => Promise<void>;
   onDelete?: (id: string) => Promise<void>;
 }
+
+const statusLabels = {
+  loading: '加载中', ready: '可用', missing: '缺少依赖', failed: '激活失败', reload: '需重开侧栏',
+} satisfies Record<ManagedExtensionStatus['state'], string>;
 
 function sanitizeSafeExternalHref(raw?: string): string | null {
   if (!raw || typeof raw !== 'string') return null;
@@ -36,11 +49,14 @@ export function ManagedExtensionsSettings({
   hostMountEnabled,
   loadedIds,
   errors,
+  statuses = {},
   updateChecks = {},
   busy = false,
   onToggle,
   onImportFiles,
+  helpers, onToggleHelper, onImportHelper, onSetWriterAdapter,
   onInstallUrl,
+  installingCatalogUrl,
   onCheckUpdates,
   onUpdateExtension,
   onUpdateAll,
@@ -56,9 +72,10 @@ export function ManagedExtensionsSettings({
   const [updatingId, setUpdatingId] = useState<string | null>(null);
   const [updatingAll, setUpdatingAll] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [toggling, setToggling] = useState(false);
 
   const actionBusy =
-    busy || importing || installingUrl || checkingUpdates || updatingAll || updatingId !== null;
+    busy || importing || installingUrl || Boolean(installingCatalogUrl) || checkingUpdates || updatingAll || updatingId !== null || toggling;
   const updatableCount = extensions.filter((e) => updateChecks[e.id]?.hasUpdate).length;
 
   const submitInstallUrl = async () => {
@@ -78,10 +95,10 @@ export function ManagedExtensionsSettings({
     }
   };
 
-  return (
+  const manager = (
     <div className="card-box" style={{ minWidth: 0, maxWidth: '100%' }}>
       <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-        <strong>📱 托管原生酒馆扩展（兼容挂载槽）</strong>
+        <strong>管理已安装的扩展</strong>
         <div className="row" style={{ gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
           <span className="muted">
             {extensions.filter((e) => e.enabled).length}/{extensions.length}
@@ -218,7 +235,7 @@ export function ManagedExtensionsSettings({
       )}
 
       <div className="muted" style={{ marginTop: 6 }}>
-        支持粘贴 GitHub / HTTPS Git 仓库地址在线下载、一键检查与更新，或本地导入原生 SillyTavern 前端扩展包（含多文件 ESM 扩展）。新导入扩展默认未启用，可按需勾选；如需停用全部扩展与宿主挂载，可关闭上方总开关。
+        新导入扩展默认未启用，可按需勾选；如需停用全部扩展与宿主挂载，可关闭上方总开关。
       </div>
       {!hostMountEnabled && extensions.length > 0 && (
         <div className="muted" style={{ marginTop: 6, color: 'var(--ink-warn, #d69e2e)' }}>
@@ -227,13 +244,16 @@ export function ManagedExtensionsSettings({
       )}
       {extensions.length === 0 ? (
         <div className="muted" style={{ marginTop: 6 }}>
-          暂无托管扩展。可点击右上角「🌐 按地址安装」粘贴 GitHub 仓库链接，或点击「+ 本地导入」上传 <code>.zip</code> / <code>.js</code>。
+          暂无已安装的扩展。可从目录安装，也可以粘贴仓库地址或本地导入。
         </div>
       ) : (
         <div className="st-prompt-list" style={{ marginTop: 8, minWidth: 0, maxWidth: '100%' }}>
           {extensions.map((ext) => {
-            const isLoaded = loadedIds.includes(ext.id);
-            const err = errors[ext.id];
+            const status = statuses[ext.id];
+            const state = status?.state === 'reload' ? 'reload'
+              : !ext.enabled || !hostMountEnabled ? undefined
+              : status?.state ?? (errors[ext.id] ? 'failed' : loadedIds.includes(ext.id) ? 'ready' : 'loading');
+            const detail = state && (status?.message || (state === 'failed' ? errors[ext.id] : undefined));
             const check = updateChecks[ext.id];
             const kb = Math.max(1, Math.round(ext.sizeBytes / 1024));
             const confirming = confirmDeleteId === ext.id;
@@ -248,7 +268,7 @@ export function ManagedExtensionsSettings({
             return (
               <div
                 key={ext.id}
-                className={`st-prompt-row${ext.enabled ? '' : ' disabled'}`}
+                className={`st-prompt-row managed-extension-row${ext.enabled ? '' : ' disabled'}`}
                 style={{ minWidth: 0, maxWidth: '100%' }}
               >
                 <div
@@ -288,7 +308,9 @@ export function ManagedExtensionsSettings({
                         @{shortSha}
                       </code>
                     )}
-                    {isLoaded && <span className="muted">· 运行中</span>}
+                    <span className="managed-extension-status" role="status" data-state={state}>
+                      {state ? statusLabels[state] : ext.enabled ? '总开关已关闭' : '未启用'}
+                    </span>
                     {externalHref && (
                       <a
                         href={externalHref}
@@ -335,18 +357,18 @@ export function ManagedExtensionsSettings({
                       {ext.description}
                     </span>
                   )}
-                  {err && (
+                  {detail && (
                     <span
                       style={{
                         fontSize: 11,
-                        color: 'var(--ink-danger, #e53e3e)',
+                        color: state === 'failed' ? 'var(--ink-danger, #e53e3e)' : 'var(--ink-text)',
                         overflowWrap: 'anywhere',
                         wordBreak: 'break-word',
                         maxWidth: '100%',
                         whiteSpace: 'normal',
                       }}
                     >
-                      加载异常：{err}
+                      {detail}
                     </span>
                   )}
                 </div>
@@ -373,9 +395,17 @@ export function ManagedExtensionsSettings({
                   <label className="st-switch" title={`启用 ${ext.displayName}`}>
                     <input
                       type="checkbox"
+                      aria-label={`启用 ${ext.displayName}`}
                       disabled={actionBusy}
                       checked={ext.enabled}
-                      onChange={(e) => void onToggle(ext.id, e.currentTarget.checked)}
+                      onChange={async (e) => {
+                        setToggling(true);
+                        try {
+                          await onToggle(ext.id, e.currentTarget.checked);
+                        } finally {
+                          setToggling(false);
+                        }
+                      }}
                     />
                     <span className="st-slider" />
                   </label>
@@ -421,5 +451,24 @@ export function ManagedExtensionsSettings({
         </div>
       )}
     </div>
+  );
+
+  return (
+    <>
+      {onInstallUrl && (
+        <ExtensionCatalog extensions={extensions} busy={actionBusy} installingUrl={installingCatalogUrl}
+          onImportHelper={onImportHelper}
+          onInstall={entry => onInstallUrl(entry.repoUrl, undefined, entry.testedCommit)} />
+      )}
+      {helpers && helpers.length > 0 && onToggleHelper && (
+        <div className="card-box" style={{ minWidth: 0 }}>
+          <strong>全局助手脚本</strong>
+          <div className="muted">与「预设」共用开关，启用后可读取和修改所有角色的对话。请只启用可信脚本。</div>
+          <GlobalHelperList scripts={helpers} busy={actionBusy} onToggle={onToggleHelper}
+            onSetWriterAdapter={onSetWriterAdapter} />
+        </div>
+      )}
+      {manager}
+    </>
   );
 }

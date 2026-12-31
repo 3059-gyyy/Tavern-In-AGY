@@ -180,7 +180,13 @@ describe('floor and swipe variables', () => {
       const write = (hp: number, scope = expected, messageVariables = true) => client.callTool({
         name: 'story_app_set_stat_data', arguments: { statData: { hp }, expected: scope, messageVariables },
       });
-      expect((await write(30)).isError).not.toBe(true);
+      const previousRevision = log.getFileRevision('fixture')!.revision;
+      const written = await client.callTool({
+        name: 'story_app_set_stat_data', arguments: { statData: { hp: 30 }, expected, messageVariables: true, receiptOnly: true },
+      });
+      const storyRevision = log.getFileRevision('fixture')!.revision;
+      expect(storyRevision).not.toBe(previousRevision);
+      expect(written.structuredContent).toMatchObject({ statData: { hp: 30 }, previousRevision, storyRevision });
       expect(await read([legacy.turnId, second.turnId])).toEqual({ [legacy.turnId]: { hp: 30 }, [second.turnId]: { hp: 2 } });
       for (const mismatch of [{ chatSlot: 'other' }, { cardId: 'other' }, { turnId: second.turnId }, { greetingIndex: 1 }]) {
         expect((await write(-1, { ...expected, ...mismatch })).isError).toBe(true);

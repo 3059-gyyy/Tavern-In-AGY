@@ -32,8 +32,19 @@ export interface ChatRowBuildInput {
   recentSnapshots: Map<string, Record<string, unknown> | null>;
 }
 
+/** 卡片脚本会给行附加字段。开场白的候选编号和候选文本随行一起更新。 */
+export interface ChatRow extends Record<string, unknown> {
+  name: string;
+  is_user: boolean;
+  is_system: boolean;
+  mes: string;
+  message: string;
+  swipe_id?: number;
+  swipes?: string[];
+}
+
 export interface ChatRowView {
-  rows: Array<Record<string, unknown>>;
+  rows: ChatRow[];
   targets: Array<ChatRowTarget | null>;
   lastTurnIndex: number | null;
 }
@@ -49,7 +60,7 @@ export function buildChatRows(input: ChatRowBuildInput): ChatRowView {
     greetings, turns, statData, savedSnapshots, recentSnapshots,
   } = input;
   const row = (name: string, text: string, is_user: boolean) => ({ name, is_user, is_system: false, mes: text, message: text });
-  const rows: Array<Record<string, unknown>> = [];
+  const rows: ChatRow[] = [];
   const targets: Array<ChatRowTarget | null> = [];
   if (opening !== undefined) {
     rows.push({
@@ -65,7 +76,7 @@ export function buildChatRows(input: ChatRowBuildInput): ChatRowView {
     }
     if (turn.userOnly) return;
     rows.push({
-      ...row(character, turn.narrative, false), tavernTurnIndex: turn.index, swipe_id: 0,
+      ...row(character, turn.narrative, false), tavernTurnIndex: turn.index, swipe_id: 0, swipes: [turn.narrative],
       get variables() {
         const stat = i === turns.length - 1 ? statData : savedSnapshots.has(turn.turnId)
           ? savedSnapshots.get(turn.turnId) : recentSnapshots.get(turn.turnId);

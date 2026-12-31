@@ -1,6 +1,8 @@
 # TavernInAGY 开发与维护手册 (`DEVELOPMENT.md`)
 
-> **当前版本**：`v0.11.0`（在上游 v0.10.1 基线上合入：写手/规划子智能体跨轮租约复用、剧情导演（阶段目标生成器）、记忆页与设置页 TAB 重组、IM 过程输出；保留上游 v0.10 的「纯文本直出 + Stop 钩子自动落盘」默认落盘方式与沙箱/兼容增强）。`v0.8.1` 及更早版本的原始改动见下方版本里程碑。
+> 当前的模块入口、分层规则和验证方式见 [架构与扩展路径](./ARCHITECTURE.md) 和 [AI 贡献指南](./AGENTS.md)。下方版本说明与早期设计记录保留作历史参考。
+
+> **手册记录版本**：`v0.11.0`（在上游 v0.10.1 基线上合入：写手/规划子智能体跨轮租约复用、剧情导演（阶段目标生成器）、记忆页与设置页 TAB 重组、IM 过程输出；保留上游 v0.10 的「纯文本直出 + Stop 钩子自动落盘」默认落盘方式与沙箱/兼容增强）。`v0.8.1` 及更早版本的原始改动见下方版本里程碑。
 > **定位**：基于 Antigravity 官方原生扩展体系（MCP Apps SEP-1865 + Local MCP Server + Lifecycle Hooks + Skill + Custom Agents）打造的本地互动小说与角色扮演创作侧边栏插件。
 > **合规底线**：100% 官方公开扩展路径，不反代 AGY、不抽取 OAuth 凭据、不使用 `Stop`/`PostInvocation` 无人续跑。后台分析和外部通道均为显式启用的功能，不能替代用户主动发起正文创作轮；不承诺任何安全绕过机制。
 > **用户核心硬偏好（压缩/换窗绝不可忘）**：
@@ -173,7 +175,7 @@ TavernInAGY/
 ## 3. 开发、测试与安装命令
 
 ```powershell
-# 后端/core 类型检查（UI 交给 Vite 构建与侧栏冒烟测试）
+# 后端与侧栏类型检查，可用 npm run typecheck:ui 单独检查侧栏
 npm run typecheck
 
 # 运行单元与集成测试
@@ -222,8 +224,8 @@ npm run update
    - 插件 Custom Agent 默认**不具备** `invoke_subagent` / `manage_subagents` 工具，必须像 `story-director.md` 一样在 frontmatter 显式声明 `tools: [invoke_subagent, manage_subagents, send_message]`。
    - **开启 RP 模式方式**：Antigravity **不存在 `/agents` 斜杠命令**，AGY 2.0 桌面端主窗口输入框下也没有独立 Agent 下拉框；正确操作是在需要玩 RP 的窗口发送 **`/rp`** 绑定单窗口导演模式并打开侧边栏，退出发送 **`/rp off`**（其他普通编程窗口 100% 零注入）。
 3. **Subagent 模型档位限制**：
-   - `invoke_subagent.Model` 与 Agent frontmatter 的 `model:` **只接受 4 个抽象枚举**：`inherit` / `flash_lite` / `flash` / `pro`，无法填具体模型代号（如 `4 neon`、`4 hydrogen`）。
-   - 若想实现「导演用 `4 hydrogen` + 写手用强模型」，只能主窗口左下角手动选 `4 hydrogen` 并让导演派发时传 `Model: "pro"`（具体 `pro` 档映射哪款模型以客户端实测为准）；若要精确锁定 `4 neon` / `4 carbon`，则主窗口选目标模型并保持 `Model: "inherit"`。
+   - 写手可以跟随主窗口、按宿主档位分配，或指定模型显示名。设置页和阅读器使用同一份选择列表，其他名称可在运行设置里手动填写。内置 self 始终跟随主窗口，规划与分析沿用原档位。
+   - [指定模型](https://github.com/google-antigravity/antigravity-cli/issues/2048#issuecomment-7948707880)需要支持这一功能的客户端、个人 Google 账号和使用 Gemini 的主对话。请照填[模型选择器](https://antigravity.google/docs/models/)中当前账号可用的 Gemini 显示名（如 `Gemini Neon (High)`），内部 ID 可能不生效。保存只校验格式，首次生成时请核对新子会话的实际模型。若指定模型不可用，先检查本轮是否落盘再手动改选，不自动降档或重发。
 4. **空白欢迎页（Welcome back）无 `message` 能力**：
    - 当左侧还是新窗口欢迎页、未发送过任何消息时，没有 `owning conversation`，宿主下发给侧边栏的 `hostCapabilities` 不含 `message`（输入框会禁用）；先在左侧发第一句建立对话后刷新/重开侧边栏即可解锁。
 5. **共享 Session 与 Conversation Session 同步**：

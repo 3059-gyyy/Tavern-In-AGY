@@ -1,7 +1,13 @@
+import { hasNativeGroups, importedHistory, isBookHidden } from './st-history.js';
+import type { PairedHistory } from './paired-history.js';
+import { normalizeChatSlotName } from './chat-slots.js';
 import { extractMemorySummary } from './memory-engine.js';
 import type { StoryTurn } from './types.js';
 
 export interface StChatImportOptions {
+  pairedHistory?: boolean;
+  /** Pair against an existing log only. Never store the rows parsed in this mode. */
+  matchTurns?: StoryTurn[];
   /** Opening greetings of the target card (`[firstMessage, ...alternateGreetings]`) for #0 deduplication */
   greetings?: string[];
   /** Name to use only when neither a message nor the file header specifies one. */
@@ -11,13 +17,16 @@ export interface StChatImportOptions {
 }
 
 export interface ImportedStChatResult {
+  pairedHistory?: PairedHistory;
   turns: StoryTurn[];
+  replyChoices?: StoryTurn[];
   greetingIndex?: number;
   skippedSystemCount: number;
   skippedInvalidLines: number;
   statDataTurnCount: number;
   characterName?: string;
   userName?: string;
+  slotName?: string;
   /** Optional chat-level variables recovered from the SillyTavern chat_metadata header */
   chatVariables?: Record<string, unknown>;
 }
@@ -30,6 +39,7 @@ interface RawStMessage {
   mes?: unknown;
   swipe_id?: unknown;
   swipes?: unknown;
+  swipe_info?: unknown;
   variables?: unknown;
   extra?: unknown;
   chat_metadata?: unknown;
@@ -121,11 +131,15 @@ function extractStatData(msg: RawStMessage): Record<string, unknown> | undefined
   return undefined;
 }
 
-function extractReasoning(msg: RawStMessage): string | undefined {
+function extraField(msg: RawStMessage, key: string): unknown {
   if (!msg.extra || typeof msg.extra !== 'object' || Array.isArray(msg.extra)) {
     return undefined;
   }
-  const reasoning = (msg.extra as Record<string, unknown>).reasoning;
+  return (msg.extra as Record<string, unknown>)[key];
+}
+
+function extractReasoning(msg: RawStMessage): string | undefined {
+  const reasoning = extraField(msg, 'reasoning');
   if (typeof reasoning === 'string' && reasoning.trim()) {
     return reasoning;
   }
@@ -203,6 +217,7 @@ export function parseSillyTavernChatJsonl(
   let cursor = 0;
   let characterName: string | undefined;
   let userName: string | undefined;
+  let slotName: string | undefined;
   let chatVariables: Record<string, unknown> | undefined;
 
   if (isMetadataHeaderLine(parsedObjects[0])) {
@@ -213,7 +228,8 @@ export function parseSillyTavernChatJsonl(
     const headerName = readUserName(meta.user_name);
     userName = headerName === 'unused' ? undefined : headerName;
     if (meta.chat_metadata && typeof meta.chat_metadata === 'object' && !Array.isArray(meta.chat_metadata)) {
-      const rawVars = (meta.chat_metadata as Record<string, unknown>).variables;
+      const { variables: rawVars, tavern_slot_name: name } = meta.chat_metadata as Record<string, unknown>;
+      if (typeof name === 'string') slotName = normalizeChatSlotName(name);
       if (rawVars && typeof rawVars === 'object' && !Array.isArray(rawVars)) {
         const clean = sanitizePlainObject(rawVars) as Record<string, unknown>;
         if (Object.keys(clean).length > 0) chatVariables = clean;
@@ -222,6 +238,8 @@ export function parseSillyTavernChatJsonl(
     cursor = 1;
   }
 
+  // 只有明确选择复用并带有原生分组时才恢复扩展压缩的历史。普通系统消息仍然跳过。
+  const restoreCompressed = options.pairedHistory && hasNativeGroups(parsedObjects[0]?.chat_metadata);
   const messages: RawStMessage[] = [];
   let skippedSystemCount = 0;
   for (let i = cursor; i < parsedObjects.length; i += 1) {
@@ -230,7 +248,7 @@ export function parseSillyTavernChatJsonl(
       skippedInvalidLines += 1;
       continue;
     }
-    if (item.is_system === true) {
+    if (item.is_system === true && !(restoreCompressed && isBookHidden(item.extra))) {
       skippedSystemCount += 1;
       continue;
     }
@@ -252,15 +270,18 @@ export function parseSillyTavernChatJsonl(
   }
 
   const turns: StoryTurn[] = [];
+  let replyChoices: StoryTurn[] | undefined;
   let statDataTurnCount = 0;
   let turnIndex = 1;
   const fallbackBaseMs = Date.now();
-  let pendingUserParts: string[] = [];
+  // 同一角色连续发言会合并成一轮，配对必须沿用本次解析实际消费的消息边界。
+  const sources = options.pairedHistory ? [] as { users: RawStMessage[]; reply: RawStMessage | null }[] : undefined;
+  let pendingUserParts: RawStMessage[] = [];
   let pendingUserDate: unknown;
   let pendingUserName: string | undefined;
   const defaultUserName = userName ?? readUserName(options.fallbackUserName);
 
-  const commitTurn = (userMessage: string | undefined, aiMsg: RawStMessage | null) => {
+  const commitTurn = (userMessage: string | undefined, aiMsg: RawStMessage | null, hidden: boolean) => {
     const rawNarrative = aiMsg && typeof aiMsg.mes === 'string' ? aiMsg.mes : '';
     const extractedMem = extractMemorySummary(rawNarrative);
     const persistedNarrative =
@@ -277,11 +298,15 @@ export function parseSillyTavernChatJsonl(
       ...(userMessage !== undefined ? { userMessage } : {}),
       ...(pendingUserName ? { userName: pendingUserName } : {}),
       ...(aiMsg === null ? { userOnly: true } : {}),
+      ...(hidden ? { hidden: true } : {}),
       narrative: persistedNarrative,
       createdAt,
     };
 
-    if (extractedMem.summary) {
+    const savedSummary = aiMsg && extraField(aiMsg, 'tavern_memory_summary');
+    if (typeof savedSummary === 'string') {
+      turn.memorySummary = savedSummary;
+    } else if (extractedMem.summary) {
       turn.memorySummary = extractedMem.summary;
     }
     if (aiMsg) {
@@ -296,12 +321,37 @@ export function parseSillyTavernChatJsonl(
       }
     }
 
+    // 本地候选文件只保存一组回复。当前选项以 mes 为准，避免旧 swipes 覆盖手改正文。
+    if (aiMsg && Array.isArray(aiMsg.swipes) && aiMsg.swipes.length > 1 &&
+        aiMsg.swipes.every(text => typeof text === 'string')) {
+      const id = aiMsg.swipe_id;
+      const selected = typeof id === 'number' && Number.isInteger(id) && id >= 0 && id < aiMsg.swipes.length
+        ? id : Math.max(0, aiMsg.swipes.indexOf(rawNarrative));
+      replyChoices = aiMsg.swipes.map((text: string, i: number) => {
+        if (i === selected) return turn;
+        const info = Array.isArray(aiMsg.swipe_info) ? aiMsg.swipe_info[i] : undefined;
+        const extra = info?.extra;
+        const summary = extraField({ extra }, 'tavern_memory_summary');
+        const memory = extractMemorySummary(text);
+        return {
+          ...turn, turnId: `${turn.turnId}-swipe-${i}`, createdAt: parseIsoTimestamp(info?.send_date, ts),
+          hidden: extraField({ extra }, 'tavern_hidden_turn') === true || undefined,
+          narrative: memory.matchedTag === 'memory_summary' ? memory.strippedText : text,
+          memorySummary: typeof summary === 'string' ? summary : memory.summary,
+          thought: extractReasoning({ extra }),
+          statData: extractStatData({ variables: aiMsg.variables, swipe_id: i }),
+        };
+      });
+    }
     turns.push(turn);
     turnIndex += 1;
   };
 
-  const flushTurn = (aiMsg: RawStMessage | null) => {
-    commitTurn(pendingUserParts.length > 0 ? pendingUserParts.join('\n\n') : undefined, aiMsg);
+  const flushTurn = (aiMsg: RawStMessage | null, source = aiMsg) => {
+    // 隐藏是当前候选整轮的属性。沿用 extra 往返，is_system 仍按原规则跳过。
+    const hidden = source !== null && extraField(source, 'tavern_hidden_turn') === true;
+    sources?.push({ users: pendingUserParts, reply: aiMsg });
+    commitTurn(pendingUserParts.length ? pendingUserParts.map(row => row.mes).join('\n\n') : undefined, aiMsg, hidden);
     pendingUserParts = [];
     pendingUserDate = undefined;
     pendingUserName = undefined;
@@ -313,10 +363,11 @@ export function parseSillyTavernChatJsonl(
       const name = readUserName(msg.name) ?? defaultUserName;
       if (pendingUserParts.length > 0 && pendingUserName !== name) flushTurn(null);
       pendingUserName = name;
-      pendingUserParts.push(typeof msg.mes === 'string' ? msg.mes : '');
+      pendingUserParts.push(msg);
       if (pendingUserDate === undefined) {
         pendingUserDate = msg.send_date;
       }
+      if (extraField(msg, 'tavern_user_only') === true) flushTurn(null, msg);
     } else {
       flushTurn(msg);
     }
@@ -324,14 +375,20 @@ export function parseSillyTavernChatJsonl(
 
   if (pendingUserParts.length > 0) flushTurn(null);
 
+  const pairedHistory = sources && greetingIndex !== undefined && !skippedInvalidLines && !skippedSystemCount
+    ? importedHistory(parsedObjects[0].chat_metadata, messages[0], sources, turns, options.matchTurns ?? turns, greetingIndex, options.greetings![greetingIndex])
+    : undefined;
   return {
+    ...(pairedHistory && { pairedHistory }),
     turns,
+    ...(replyChoices ? { replyChoices } : {}),
     greetingIndex,
     skippedSystemCount,
     skippedInvalidLines,
     statDataTurnCount,
     characterName,
     userName,
+    ...(slotName ? { slotName } : {}),
     ...(chatVariables ? { chatVariables } : {}),
   };
 }

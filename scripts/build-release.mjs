@@ -53,6 +53,8 @@ const INSTALLER_COPY_FILES = [
   'lib/activity-probe.mjs',
   'lib/update-manager.mjs',
   'scripts/update-worker.mjs',
+  'scripts/run-update-worker.cmd',
+  'scripts/launch-update-worker.ps1',
 ];
 
 function copyItem(from, to) {

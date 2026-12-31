@@ -6,7 +6,9 @@ import {
   installPlugin,
   uninstallPlugin,
   installationPaths,
+  pruneStaleArtifacts,
   RECEIPT_NAME,
+  RECOVERY_NAME,
 } from '../lib/lifecycle.mjs';
 import {
   collectPackage,
@@ -273,5 +275,75 @@ describe('lifecycle install / update / rollback / uninstall', () => {
     expect(restoredReceipt.version).toBe('1.2.0');
     expect(fs.existsSync(path.join(p.installed, 'agents', 'fresh.md'))).toBe(true);
     expect(fs.existsSync(path.join(p.installed, 'agents', 'v2.md'))).toBe(false);
+  });
+
+  it('prunes unreceipted orphan files under dist/agy and dist/ui during in-place upgrade', async () => {
+    const home = makeTempDir('tavern-orphans-');
+    const p = installationPaths(home);
+    await installPlugin({ source: makePrebuiltSource('1.0.0'), home });
+    // Plant orphaned files not tracked in .tavern-install.json (like old chunks / .d.ts / .map).
+    const orphanChunkDir = path.join(p.installed, 'dist', 'agy', 'chunks');
+    fs.mkdirSync(orphanChunkDir, { recursive: true });
+    fs.writeFileSync(path.join(orphanChunkDir, 'old-chunk.js'), '// orphan', 'utf8');
+    fs.writeFileSync(path.join(p.installed, 'dist', 'agy', 'stale.d.ts'), 'export {};', 'utf8');
+    fs.writeFileSync(path.join(p.installed, 'dist', 'ui', 'old-asset.js'), '// orphan ui', 'utf8');
+
+    const res = await installPlugin({
+      source: makePrebuiltSource('1.1.0'),
+      home,
+      forceInPlace: true,
+    });
+    expect(res.replacement).toBe('in-place');
+    expect(fs.existsSync(path.join(orphanChunkDir, 'old-chunk.js'))).toBe(false);
+    expect(fs.existsSync(orphanChunkDir)).toBe(false);
+    expect(fs.existsSync(path.join(p.installed, 'dist', 'agy', 'stale.d.ts'))).toBe(false);
+    expect(fs.existsSync(path.join(p.installed, 'dist', 'ui', 'old-asset.js'))).toBe(false);
+    expect(fs.existsSync(path.join(p.installed, 'dist', 'agy', 'mcp-server.js'))).toBe(true);
+    expect(fs.existsSync(path.join(p.installed, 'dist', 'ui', 'index.html'))).toBe(true);
+  });
+
+  it('leaves the contents of linked staging and backup roots alone', () => {
+    const home = makeTempDir('tavern-linked-artifacts-');
+    const p = installationPaths(home);
+    const other = makeTempDir('tavern-other-data-');
+    const oldDir = path.join(other, 'keep');
+    fs.mkdirSync(oldDir);
+    fs.mkdirSync(p.data, { recursive: true });
+    for (const name of ['staging', 'backups']) {
+      fs.symlinkSync(other, path.join(p.data, name), process.platform === 'win32' ? 'junction' : 'dir');
+    }
+    expect(pruneStaleArtifacts(p, { olderThanMs: 0 })).toEqual({ staging: 0, emptyBackups: 0 });
+    expect(fs.existsSync(oldDir)).toBe(true);
+  });
+
+  it('prunes stale staging and empty backup dirs while preserving recovery marker and non-empty backups', () => {
+    const home = makeTempDir('tavern-stale-art-');
+    const p = installationPaths(home);
+    const oldTime = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    const stagingOld = path.join(p.data, 'staging', 'old-stage');
+    const stagingActive = path.join(p.data, 'staging', 'active-rec');
+    const stagingRecent = path.join(p.data, 'staging', 'recent-stage');
+    const backupEmptyOld = path.join(p.data, 'backups', 'empty-old');
+    const backupNonEmptyOld = path.join(p.data, 'backups', 'nonempty-old');
+    const backupActiveEmpty = path.join(p.data, 'backups', 'active-rec');
+
+    for (const dir of [stagingOld, stagingActive, stagingRecent, backupEmptyOld, backupNonEmptyOld, backupActiveEmpty]) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    fs.writeFileSync(path.join(stagingOld, 'a.txt'), 'old', 'utf8');
+    fs.writeFileSync(path.join(backupNonEmptyOld, 'keep.txt'), 'keep', 'utf8');
+    fs.writeFileSync(path.join(p.data, RECOVERY_NAME), JSON.stringify({ id: 'active-rec', phase: 'replacing' }), 'utf8');
+    for (const dir of [stagingOld, stagingActive, backupEmptyOld, backupNonEmptyOld, backupActiveEmpty]) {
+      fs.utimesSync(dir, oldTime, oldTime);
+    }
+
+    const res = pruneStaleArtifacts(p);
+    expect(res).toEqual({ staging: 1, emptyBackups: 1 });
+    expect(fs.existsSync(stagingOld)).toBe(false);
+    expect(fs.existsSync(backupEmptyOld)).toBe(false);
+    expect(fs.existsSync(stagingActive)).toBe(true);
+    expect(fs.existsSync(stagingRecent)).toBe(true);
+    expect(fs.existsSync(backupNonEmptyOld)).toBe(true);
+    expect(fs.existsSync(backupActiveEmpty)).toBe(true);
   });
 });

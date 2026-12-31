@@ -1,8 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { installPlugin } from '../lib/lifecycle.mjs';
+import { installPlugin, maintenancePaths } from '../lib/lifecycle.mjs';
 import { decodePackage } from '../lib/package.mjs';
+import { reconcileUpdateStateAfterInstall } from '../lib/update-manager.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const defaultRoot = path.resolve(here, '..');
@@ -35,19 +36,33 @@ if (major < 20) {
 
 const opts = parseArgs(process.argv.slice(2));
 try {
+  // A prior worker may have temporarily disabled the plugin before it was interrupted.
+  const installOptions = { home: opts.home, recoverOnInterrupt: true };
   let result;
   if (opts.bundlePath) {
     const bundle = decodePackage(fs.readFileSync(opts.bundlePath));
-    result = await installPlugin({ home: opts.home, bundle });
+    result = await installPlugin({ ...installOptions, bundle });
   } else if (isSourceCheckout(opts.sourceDir)) {
     // Source checkout: produce the SAME self-contained esbuild bundle used by GitHub Releases.
     // Never relies on node_modules junctions inside the installed plugin directory.
     const { buildReleaseBundle } = await import('./build-release.mjs');
     const bundle = await buildReleaseBundle({ projectRoot: opts.sourceDir, buildUi: opts.buildUi });
-    result = await installPlugin({ home: opts.home, bundle });
+    result = await installPlugin({ ...installOptions, bundle });
   } else {
     // Extracted release ZIP (or an already-prebuilt package directory).
-    result = await installPlugin({ home: opts.home, source: opts.sourceDir });
+    result = await installPlugin({ ...installOptions, source: opts.sourceDir });
+  }
+
+  // Clear stale background-update state/lock/cache superseded by this manual/local install.
+  try {
+    const paths = maintenancePaths(opts.home);
+    reconcileUpdateStateAfterInstall({
+      dataDir: paths.data,
+      installedVersion: result.version,
+      installedAt: Date.now(),
+    });
+  } catch {
+    // reconciliation is best-effort and must not fail a completed install
   }
 
   if (opts.json) {

@@ -15,7 +15,7 @@ import {
   mergeInitVarDefaults,
 } from '../core/mvu-engine.js';
 import type { TavernStorage } from '../core/storage.js';
-import { StoryLogStore, resolveStoryKey } from '../core/story-log.js';
+import { StoryLogStore, getActiveStoryKey } from '../core/story-log.js';
 import {
   createDefaultState,
   resolveImBridgeConfig,
@@ -32,13 +32,7 @@ import {
   triggerDiscordTyping,
   type DiscordComponentInteraction,
 } from './im-channels.js';
-import { dispatchImTurnOutput, enqueueInboundImMessage } from './im-dispatcher.js';
-
-function getActiveStoryKey(config: TavernConfig): string {
-  const cardId = config.activeCardId || 'default';
-  const slotId = config.activeChatSlots?.[cardId] || 'default';
-  return resolveStoryKey(cardId, slotId);
-}
+import { dispatchImTurnOutput, enqueueInboundImMessage } from './im-delivery.js';
 
 function syncSessionAfterStoryChange(storage: TavernStorage, storyLog: StoryLogStore, config: TavernConfig, storyKey: string): void {
   const session = storage.getSession('default');
@@ -385,7 +379,7 @@ export async function tryHandleImSlashCommand(
       return true;
     }
     const currentSlot = cfg.activeChatSlots?.[cfg.activeCardId] || 'default';
-    const slots = storyLog.listSlots(cfg.activeCardId, currentSlot);
+    const slots = storyLog.listSlots(cfg.activeCardId, currentSlot, cfg.chatSlotNames);
 
     if (cmd === '/slot' && argStr) {
       if (argStr.toLowerCase() === 'new') {

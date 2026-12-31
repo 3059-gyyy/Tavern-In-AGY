@@ -5,7 +5,7 @@ import { readableMvuData } from '../core/mvu-data.js';
 import { closeDanglingCotTags } from '../core/regex-engine.js';
 import { applyRewriteText, compileRewritePlan, createDeterministicRewriteRng } from '../core/rewrite-engine.js';
 import { TavernStorage } from '../core/storage.js';
-import { StoryLogStore, resolveStoryKey, storyTurnText } from '../core/story-log.js';
+import { StoryLogStore, getActiveStoryKey, storyTurnText } from '../core/story-log.js';
 import {
   appendDirectorReceipt,
   ensureDirectorState,
@@ -17,7 +17,6 @@ import {
   type LiveCharacterState,
   type MvuCommand,
   type StoryTurn,
-  type TavernConfig,
 } from '../core/types.js';
 import { readTurnPersona } from '../core/user-personas.js';
 import { evaluatePostCommitBackgroundWork } from './analyzer-runner.js';
@@ -63,6 +62,8 @@ export type CommitStoryTurnResult =
       ok: true;
       turn: StoryTurn;
       slimCommittedTurn: Omit<StoryTurn, 'statData'>;
+      storyScope: { cardId: string; chatSlot: string; previousRevision?: string };
+      storyRevision?: string;
       sessionState: LiveCharacterState;
       statData: Record<string, unknown>;
       latestOptions: Array<{ label: string; category: string; text: string }>;
@@ -72,12 +73,9 @@ export type CommitStoryTurnResult =
       summaryText: string;
     };
 
-function getActiveStoryKey(config: TavernConfig): string {
-  const cardId = config.activeCardId || 'default';
-  const slotId = config.activeChatSlots?.[cardId] || 'default';
-  return resolveStoryKey(cardId, slotId);
-}
-
+// story_commit_turn 和 Stop 钩子都在这里提交生成结果。两条路径都要生效的规则放在这里或共用函数中。
+// 校验原 turnId 后才能写入。给迟到的回复补上最新编号，可能让旧正文占用重试后的新一轮。
+// 验证两条路径见 stop-hook-commit.test.ts 和 story-turn-integrity.test.ts。
 export async function commitStoryTurn(
   args: CommitStoryTurnInput,
   storage: TavernStorage,
@@ -159,11 +157,12 @@ export async function commitStoryTurn(
       return { label, category: (o.category ?? label).trim(), text };
     })
     .filter((o) => o.text.length > 0);
+  // Preserve the original when the writer echoes a transformed input or an expanded choice.
+  const original = session.lastUserInputForCommit?.trim();
   const resolvedUserMessage =
-    // The writer may echo the expanded action. Preserve the player's original selection.
-    (turnPersona && choiceNumber(session.lastUserInputForCommit ?? '') && session.lastUserInputForCommit?.trim()) ||
+    (turnPersona && (session.writerInputReplaced || choiceNumber(original ?? '')) && original) ||
     (args.userMessage && args.userMessage.trim()) ||
-    ((!session.lastTurnPersona || turnPersona) && session.lastUserInputForCommit?.trim()) ||
+    ((!session.lastTurnPersona || turnPersona) && original) ||
     undefined;
   const turnSource = session.lastTurnSource ?? 'chat';
   const turnImTarget = session.lastTurnImTarget;
@@ -191,6 +190,13 @@ export async function commitStoryTurn(
     }
   }
   const text = storyTurnText(finalCleanedText, finalDisplayText);
+  // 侧栏会在 MESSAGE_RECEIVED 中立即编辑新楼层。版本号必须和这次追加一起取，
+  // 不能等后台任务完成后再读取届时的活动卡片或另一条候选的版本号。
+  const cardId = config.activeCardId || 'default';
+  const storyScope = {
+    cardId, chatSlot: config.activeChatSlots?.[cardId] || 'default',
+    previousRevision: storyLog.getFileRevision(storyKey)?.revision,
+  };
   const turn = storyLog.appendTurn(storyKey, {
     userMessage: resolvedUserMessage,
     userName,
@@ -203,6 +209,7 @@ export async function commitStoryTurn(
     options: normalizedOptions.length > 0 ? normalizedOptions : undefined,
   });
 
+  const storyRevision = storyLog.getFileRevision(storyKey)?.revision;
   // Consume the pending input and its persona only once the floor is on disk.
   clearTurnHandoff(session);
   // The shared turn counter mirrors the story log: it counts committed floors, so the next turn
@@ -299,6 +306,8 @@ export async function commitStoryTurn(
     ok: true,
     turn,
     slimCommittedTurn,
+    storyScope,
+    storyRevision,
     sessionState: session.state,
     statData: readableMvuData(session.statData ?? {}),
     latestOptions: session.latestOptions,

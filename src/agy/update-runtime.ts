@@ -74,6 +74,10 @@ export interface UpdateLockRecord {
   nonce: string;
   startedAt: number;
   phase?: 'launching' | 'running';
+  launchMode?: 'explorer' | 'direct';
+  jobId?: string;
+  stage?: string;
+  heartbeatAt?: number;
 }
 
 export interface StartUpdateOptions {
@@ -336,15 +340,22 @@ function normalizeUpdateStatusPayload(raw: unknown): UpdateStatusPayload | null 
 
 export async function updateStatus(
   dataDir: string,
-  opts: { currentVersion?: string; now?: number } = {},
+  opts: { currentVersion?: string; manifestVersion?: string; installedAtMs?: number; now?: number } = {},
 ): Promise<UpdateStatusPayload> {
   try {
     const mod = await importLibModule('update-manager.mjs');
     const fn = mod?.updateStatus;
     if (typeof fn === 'function') {
       const raw = await Promise.resolve(
-        (fn as (dir: string, options: { currentVersion?: string; now: number }) => unknown)(dataDir, {
+        (fn as (
+          dir: string,
+          options: { currentVersion?: string; manifestVersion?: string; installedAtMs?: number; now: number },
+        ) => unknown)(dataDir, {
           currentVersion: opts.currentVersion ?? '',
+          ...(typeof opts.manifestVersion === 'string' ? { manifestVersion: opts.manifestVersion } : {}),
+          ...(typeof opts.installedAtMs === 'number' && Number.isFinite(opts.installedAtMs)
+            ? { installedAtMs: opts.installedAtMs }
+            : {}),
           now: opts.now ?? Date.now(),
         }),
       );

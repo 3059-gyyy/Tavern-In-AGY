@@ -4,17 +4,20 @@ import type { UserPersona, UserPersonaChange, UserPersonaLibrary } from '../core
 export interface PersonaSnapshot extends UserPersonaLibrary {
   revision: string;
   legacyUserName?: string;
+  activeCardId?: string | null;
 }
 
 interface Props {
   open: boolean;
   pending: boolean;
   refresh: number;
+  activeCardId?: string | null;
+  cards?: ReadonlyArray<{ id: string; name: string }>;
   request: (change?: UserPersonaChange, revision?: string) => Promise<PersonaSnapshot>;
   onSnapshot: (snapshot: PersonaSnapshot) => void;
 }
 
-export function UserPersonas({ open, pending, refresh, request, onSnapshot }: Props) {
+export function UserPersonas({ open, pending, refresh, activeCardId, cards = [], request, onSnapshot }: Props) {
   const [shelf, setShelf] = useState<PersonaSnapshot>();
   const [draft, setDraft] = useState<UserPersona | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -41,7 +44,7 @@ export function UserPersonas({ open, pending, refresh, request, onSnapshot }: Pr
     return () => {
       if (sequence === requestSequence.current) ++requestSequence.current;
     };
-  }, [open, editing, busy, reload, refresh, request, onSnapshot]);
+  }, [open, editing, busy, reload, refresh, activeCardId, request, onSnapshot]);
 
   if (!open) return null;
   function edit(persona: UserPersona | null) {
@@ -71,7 +74,8 @@ export function UserPersonas({ open, pending, refresh, request, onSnapshot }: Pr
       setBusy(false);
     }
   }
-  const locked = busy || pending;
+  const staleCard = shelf?.activeCardId !== undefined && shelf.activeCardId !== activeCardId;
+  const locked = busy || pending || (!editing && staleCard);
   return (
     <section className="main-scroll persona-panel" aria-label="玩家人设">
       <div className="row">
@@ -120,10 +124,15 @@ export function UserPersonas({ open, pending, refresh, request, onSnapshot }: Pr
         </form>
       ) : (
         <>
-          <div className="persona-help">所有角色卡共用当前玩家。切换后从下一轮生效，不改写已有楼层。</div>
+          <div className="persona-help">切换角色卡时自动使用绑定的玩家。未绑定时沿用当前玩家。切换人设不影响已有楼层。</div>
+          {staleCard && <div className="muted" role="status">角色卡已变更，请点右上角「刷新」同步。</div>}
           <ul className="persona-list">
             {shelf.profiles.map(profile => {
               const active = profile.id === shelf.activeId;
+              const boundToCurrent = Boolean(activeCardId && shelf.cardBindings?.[activeCardId] === profile.id);
+              const boundCardNames = cards
+                .filter(card => shelf.cardBindings?.[card.id] === profile.id)
+                .map(card => card.name);
               return (
                 <li key={profile.id} aria-current={active}>
                   <div className="row">
@@ -132,10 +141,24 @@ export function UserPersonas({ open, pending, refresh, request, onSnapshot }: Pr
                       {active ? <span>使用中</span> :
                         <button className="btn" disabled={locked}
                           onClick={() => void submit({ type: 'activate', id: profile.id })}>使用</button>}
+                      {activeCardId && (
+                        boundToCurrent ? (
+                          <button className="btn" disabled={locked}
+                            onClick={() => void submit({ type: 'unbind', cardId: activeCardId })}>解绑</button>
+                        ) : (
+                          <button className="btn" disabled={locked}
+                            onClick={() => void submit({ type: 'bind', id: profile.id, cardId: activeCardId })}>绑定当前角色</button>
+                        )
+                      )}
                       <button className="btn" disabled={busy} onClick={() => edit(profile)}>编辑</button>
                     </div>
                   </div>
                   <p>{profile.description || '还没有填写人设描述'}</p>
+                  {boundCardNames.length > 0 && (
+                    <div className="muted persona-bindings">
+                      已绑定角色：{boundCardNames.join('、')}
+                    </div>
+                  )}
                 </li>
               );
             })}

@@ -34,6 +34,7 @@ import {
 } from './sandbox-shim';
 
 interface FloorRendererProps {
+  extensionMessage?: boolean;
   cardContext?: Pick<SandboxShimOptions, 'cardId' | 'chatSlot' | 'charData' | 'customExtensions' | 'presetNames' | 'activePresetName'>;
   onApiProxy?: SandboxApiProxy;
   onHelperControl?: SandboxHelperControlHandler;
@@ -567,6 +568,7 @@ export function FloorRenderer({
   messageId,
   depth,
   regexScripts,
+  extensionMessage,
   enableRegex,
   proseBeautifierScripts,
   allowSandboxIframe = true,
@@ -664,8 +666,8 @@ export function FloorRenderer({
     }
   }, [allowSandboxIframe, widgetsReady, readsVariables, segments, enableRegex, effectiveBeautifierScripts, onActivateWidgets]);
 
-  return (
-    <div className="floor-segments">
+  const content = (
+    <div className={extensionMessage ? "floor-segments mes_text" : "floor-segments"}>
       {segments.map((seg, idx) => {
         if (seg.kind === 'text') {
           if (allowSandboxIframe && widgetsReady && enableRegex && effectiveBeautifierScripts && effectiveBeautifierScripts.length > 0) {
@@ -760,4 +762,6 @@ export function FloorRenderer({
       )}
     </div>
   );
+  // 扩展沿 .mes_text 的两级父节点读取 mesid。开场白已有 st-opening-body 承担中间层。
+  return extensionMessage && messageId !== 0 ? <div className="mes_block">{content}</div> : content;
 }

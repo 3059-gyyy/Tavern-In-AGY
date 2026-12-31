@@ -62,6 +62,8 @@ export interface RemoteExtensionSafetyOptions {
 
 export interface ExtensionInstallOptions extends RemoteExtensionSafetyOptions {
   branch?: string;
+  /** Fixed GitHub revision for an initial catalog install. Updates follow the repository. */
+  catalogCommit?: string;
   httpsRequestOnce?: SingleHopHttpsRequestFn;
   gitExec?: GitExecFn;
   downloadTimeoutMs?: number;
@@ -204,6 +206,10 @@ function encodeRefForUrlPath(ref: string): string {
     .filter(Boolean)
     .map((part) => encodeURIComponent(part))
     .join('/');
+}
+
+function githubArchiveUrl(owner: string, repo: string, ref: string): string {
+  return `https://codeload.github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/zip/${encodeRefForUrlPath(ref)}`;
 }
 
 function isBlockedIpv4Octets(a: number, b: number, c: number, d: number): boolean {
@@ -1266,6 +1272,61 @@ const defaultGitExec: GitExecFn = (args, opts) =>
     );
   });
 
+interface PackageFile {
+  relPath: string;
+  size: number;
+  read(): Buffer;
+}
+
+// Git 与 ZIP 先只收集索引。普通包保留全部文件，只有超限且能定位已构建入口时才筛选。
+function readExtensionPackage(files: PackageFile[], maxFiles: number, maxBytes: number) {
+  const fits = (entries: PackageFile[]) =>
+    entries.length <= maxFiles && entries.reduce((sum, file) => sum + file.size, 0) <= maxBytes;
+  const tooLarge = '扩展包解压体积超过 ' + Math.round(maxBytes / 1024 / 1024) + ' MB 安全上限';
+  if (!fits(files)) {
+    const manifest = findPackageManifest(files);
+    if (manifest && manifest.size <= Math.min(maxBytes, 256 * 1024)) {
+      const prefix = manifest.relPath.slice(0, -'manifest.json'.length);
+      const config = JSON.parse(manifest.read().toString('utf8').replace(/^\uFEFF/, ''));
+      const entry = String(config?.js ?? '').replace(/^\.\//, '');
+      const style = String(config?.css ?? '').replace(/^\.\//, '');
+      const dist = /^(dist|build|out)\//i.exec(entry)?.[0];
+      let candidates = files.filter(file => {
+        if (!file.relPath.startsWith(prefix)) return false;
+        const rel = file.relPath.slice(prefix.length);
+        if (rel === entry || rel === style || rel === 'manifest.json') return true;
+        return !/^(?:\.github|tests?|__tests__|docs?|coverage|@types)\//i.test(rel) && !/\.(map|d\.ts)$/i.test(rel);
+      });
+      // 先去掉开发资料。仍超限时，只有独立构建入口才允许裁掉混有源码的目录里的开发代码。
+      if (dist && !fits(candidates)) {
+        const sources = new Set(candidates.map(f => f.relPath.slice(prefix.length))
+          .filter(p => /\.(?:tsx?|vue|svelte)$/i.test(p)).map(p => p.split('/')[0]));
+        candidates = candidates.filter(file => {
+          const rel = file.relPath.slice(prefix.length);
+          if (rel === style || rel.startsWith(dist) || !sources.has(rel.split('/')[0])) return true;
+          return !/\.(?:[cm]?[jt]sx?|vue|svelte|md|scss|less)$/i.test(rel);
+        });
+      }
+      if (entry && candidates.some(f => f.relPath === prefix + entry) &&
+          (!style || candidates.some(f => f.relPath === prefix + style))) {
+        files = candidates;
+      }
+    }
+  }
+  if (files.length > maxFiles) throw new Error('扩展包文件数量超过上限 (' + maxFiles + ')');
+  if (!fits(files)) throw new Error(tooLarge);
+  return files.map(file => {
+    const data = file.read();
+    if (data.length !== file.size) throw new Error('扩展文件大小已变化: ' + file.relPath);
+    return { relPath: file.relPath, data };
+  });
+}
+
+function findPackageManifest<T extends { relPath: string }>(files: T[]) {
+  return files.filter(e => e.relPath === 'manifest.json' || e.relPath.endsWith('/manifest.json'))
+    .sort((a, b) => a.relPath.split('/').length - b.relPath.split('/').length)[0];
+}
+
 /**
  * Pure-Node ZIP extractor supporting Store (0) and Deflate (8) with strict
  * path-traversal protection, 50 MB total uncompressed limit, and 1200 file limit.
@@ -1276,7 +1337,6 @@ export function extractZipBufferSafe(
 ): Array<{ relPath: string; data: Buffer }> {
   const MAX_TOTAL_BYTES = limits?.maxTotalBytes ?? EXT_MAX_ARCHIVE_BYTES;
   const MAX_FILES = limits?.maxFiles ?? EXT_MAX_ARCHIVE_FILES;
-  const maxMbLabel = Math.round(MAX_TOTAL_BYTES / (1024 * 1024));
 
   let eocdOffset = -1;
   const minOffset = Math.max(0, zipBuf.length - 65557);
@@ -1295,9 +1355,8 @@ export function extractZipBufferSafe(
     throw new Error('ZIP 目录索引越界');
   }
 
-  const entries: Array<{ relPath: string; data: Buffer }> = [];
+  const entries: PackageFile[] = [];
   let cursor = cdOffset;
-  let totalBytes = 0;
   while (cursor < cdOffset + cdSize) {
     if (cursor + 46 > zipBuf.length || zipBuf.readUInt32LE(cursor) !== 0x02014b50) break;
     const compression = zipBuf.readUInt16LE(cursor + 10);
@@ -1332,18 +1391,13 @@ export function extractZipBufferSafe(
     ) {
       continue;
     }
-    if (entries.length >= MAX_FILES) {
-      throw new Error(`ZIP 扩展包文件数量超过上限 (${MAX_FILES})`);
-    }
+    if (entries.length >= 65535) throw new Error('ZIP 目录条目过多');
     if (
       compSize === 0xffffffff ||
       uncompSize === 0xffffffff ||
       localHeaderOffset === 0xffffffff
     ) {
       throw new Error(`暂不支持 ZIP64 扩展条目: ${rawName}`);
-    }
-    if (uncompSize > MAX_TOTAL_BYTES || totalBytes + uncompSize > MAX_TOTAL_BYTES) {
-      throw new Error(`ZIP 扩展包解压体积超过 ${maxMbLabel} MB 安全上限`);
     }
     if (
       localHeaderOffset + 30 > zipBuf.length ||
@@ -1357,24 +1411,18 @@ export function extractZipBufferSafe(
     if (dataStart > zipBuf.length || dataStart + compSize > zipBuf.length) {
       throw new Error(`ZIP 条目数据区越界: ${rawName}`);
     }
-    const compSlice = zipBuf.subarray(dataStart, dataStart + compSize);
-    let data: Buffer;
-    if (compression === 0) {
-      data = Buffer.from(compSlice);
-    } else if (compression === 8) {
-      data = zlib.inflateRawSync(compSlice, {
-        maxOutputLength: MAX_TOTAL_BYTES - totalBytes + 1,
-      });
-    } else {
-      throw new Error(`暂不支持的 ZIP 压缩算法 (${compression}): ${rawName}`);
-    }
-    totalBytes += data.byteLength;
-    if (totalBytes > MAX_TOTAL_BYTES) {
-      throw new Error(`ZIP 扩展包解压体积超过 ${maxMbLabel} MB 安全上限`);
-    }
-    entries.push({ relPath: parts.join('/'), data });
+    entries.push({
+      relPath: parts.join('/'), size: uncompSize,
+      read() {
+        const bytes = zipBuf.subarray(dataStart, dataStart + compSize);
+        if (compression !== 0 && compression !== 8) throw new Error('暂不支持的 ZIP 压缩算法: ' + rawName);
+        const data = compression === 0 ? bytes : zlib.inflateRawSync(bytes, { maxOutputLength: uncompSize + 1 });
+        if (data.length !== uncompSize) throw new Error('ZIP 条目大小不符: ' + rawName);
+        return data;
+      },
+    });
   }
-  return entries;
+  return readExtensionPackage(entries, MAX_FILES, MAX_TOTAL_BYTES);
 }
 
 export function scopeExtensionArchiveEntries(
@@ -1383,13 +1431,10 @@ export function scopeExtensionArchiveEntries(
   if (rawEntries.length === 0) {
     throw new Error('扩展包中未发现可安装的扩展文件');
   }
-  const manifestCandidates = rawEntries
-    .filter((e) => e.relPath === 'manifest.json' || e.relPath.endsWith('/manifest.json'))
-    .sort((a, b) => a.relPath.split('/').length - b.relPath.split('/').length);
-
+  const manifest = findPackageManifest(rawEntries);
   let rootPrefix = '';
-  if (manifestCandidates.length > 0) {
-    const mRel = manifestCandidates[0].relPath;
+  if (manifest) {
+    const mRel = manifest.relPath;
     rootPrefix = mRel === 'manifest.json' ? '' : mRel.slice(0, mRel.length - 'manifest.json'.length);
   } else {
     const firstSegs = new Set(rawEntries.map((e) => e.relPath.split('/')[0]));
@@ -1414,8 +1459,7 @@ export function scopeExtensionArchiveEntries(
 }
 
 function collectClonedDirectoryFiles(rootDir: string): Array<{ relPath: string; data: Buffer }> {
-  const out: Array<{ relPath: string; data: Buffer }> = [];
-  let totalBytes = 0;
+  const out: PackageFile[] = [];
 
   const walk = (absDir: string, relPrefix: string) => {
     const entries = fs.readdirSync(absDir).sort();
@@ -1440,24 +1484,14 @@ function collectClonedDirectoryFiles(rootDir: string): Array<{ relPath: string; 
       if (st.isDirectory()) {
         walk(absPath, relPath);
       } else if (st.isFile()) {
-        if (out.length >= EXT_MAX_ARCHIVE_FILES) {
-          throw new Error(`扩展仓库文件数量超过上限 (${EXT_MAX_ARCHIVE_FILES})`);
-        }
-        if (st.size > EXT_MAX_ARCHIVE_BYTES || totalBytes + st.size > EXT_MAX_ARCHIVE_BYTES) {
-          throw new Error('扩展仓库文件总大小超过 50 MB 安全上限');
-        }
-        const data = fs.readFileSync(absPath);
-        totalBytes += data.byteLength;
-        if (totalBytes > EXT_MAX_ARCHIVE_BYTES) {
-          throw new Error('扩展仓库文件总大小超过 50 MB 安全上限');
-        }
-        out.push({ relPath, data });
+        if (out.length >= 65535) throw new Error('扩展仓库目录条目过多');
+        out.push({ relPath, size: st.size, read: () => fs.readFileSync(absPath) });
       }
     }
   };
 
   walk(rootDir, '');
-  return scopeExtensionArchiveEntries(out);
+  return scopeExtensionArchiveEntries(readExtensionPackage(out, EXT_MAX_ARCHIVE_FILES, EXT_MAX_ARCHIVE_BYTES));
 }
 
 async function queryGitHubCommitSha(
@@ -1563,6 +1597,16 @@ export async function downloadExtensionPayloadFromUrl(
   const timeoutMs = opts?.downloadTimeoutMs ?? EXT_DOWNLOAD_TIMEOUT_MS;
   const maxBytes = opts?.maxDownloadBytes ?? EXT_MAX_ARCHIVE_BYTES;
   const now = new Date().toISOString();
+  // 目录固定首次下载的提交，不能把 SHA 当 --branch，也不能在失败时改装最新版本。
+  const commit = opts?.catalogCommit;
+  let catalogArchive: string | undefined;
+  if (commit !== undefined) {
+    if (!parsed.github || parsed.branch || !/^[0-9a-f]{40}$/i.test(commit)) {
+      throw new Error('目录安装需要 GitHub 仓库根地址和完整的提交 SHA');
+    }
+    const { owner, repo } = parsed.github;
+    catalogArchive = githubArchiveUrl(owner, repo, commit.toLowerCase());
+  }
 
   if (parsed.kind === 'js-url') {
     const res = await fetchSafeHttps(parsed.downloadUrl!, {
@@ -1605,8 +1649,8 @@ export async function downloadExtensionPayloadFromUrl(
     };
   }
 
-  if (parsed.kind === 'zip-url') {
-    const res = await fetchSafeHttps(parsed.downloadUrl!, {
+  if (parsed.kind === 'zip-url' || catalogArchive) {
+    const res = await fetchSafeHttps(catalogArchive ?? parsed.downloadUrl!, {
       timeoutMs,
       maxBytes,
       dnsLookup: opts?.dnsLookup,
@@ -1628,7 +1672,13 @@ export async function downloadExtensionPayloadFromUrl(
     return {
       files,
       fallbackName: parsed.fallbackName,
-      sourceMeta: {
+      sourceMeta: commit ? {
+        sourceType: 'git',
+        repoUrl: parsed.repoUrl,
+        commitSha: commit.toLowerCase(),
+        installedAt: now,
+        updatedAt: now,
+      } : {
         sourceType: 'zip-url',
         downloadUrl: parsed.downloadUrl,
         etag,
@@ -1760,8 +1810,7 @@ export async function downloadExtensionPayloadFromUrl(
       httpsRequestOnce: opts?.httpsRequestOnce,
     });
     const effectiveBranch = parsed.branch ?? meta.defaultBranch;
-    const zipRef = effectiveBranch ? encodeRefForUrlPath(effectiveBranch) : 'HEAD';
-    const codeloadUrl = `https://codeload.github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/zip/${zipRef}`;
+    const codeloadUrl = githubArchiveUrl(owner, repo, effectiveBranch || 'HEAD');
     const res = await fetchSafeHttps(codeloadUrl, {
       timeoutMs,
       maxBytes,
@@ -1998,7 +2047,7 @@ export async function checkRemoteExtensionUpdate(
     : info.repoUrl || extractGitRepoFromHomePage(info.homePage)?.repoUrl;
   const effectiveBranch = isDirectUrlSource
     ? undefined
-    : info.branch || extractGitRepoFromHomePage(info.homePage)?.branch;
+    : info.branch || (info.repoUrl ? undefined : extractGitRepoFromHomePage(info.homePage)?.branch);
 
   if (effectiveRepoUrl) {
     try {

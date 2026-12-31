@@ -56,6 +56,7 @@ const PAIR_ALPHABET = '0123456789';
 /** Actions blocked on the remote companion RPC endpoint to prevent remote config/secret/filesystem tampering. */
 export const BLOCKED_COMPANION_ACTIONS = new Set<string>([
   'story_app_toggle_fullscreen',
+  'story_app_copy_clipboard',
   'story_app_update_companion_web',
   'story_app_rotate_companion_secret',
   'story_app_companion_poll_inbox',
@@ -66,6 +67,7 @@ export const BLOCKED_COMPANION_ACTIONS = new Set<string>([
   'story_app_stage_director_input',
   'story_app_cancel_submission',
   'story_app_save_export',
+  'story_app_save_chat_history',
   'story_app_managed_extension',
   'story_app_st_media',
   'story_app_save_extension_settings',
@@ -86,6 +88,7 @@ const RESTRICTED_CONFIG_KEYS = new Set<string>([
   'managedExtensions',
   'updateChannel',
   'autoCheckUpdates',
+  'panelFullscreenShortcut',
 ]);
 
 /** Actions explicitly permitted for an authenticated local Desktop Browser Heavy Frontend session (`dkey` + direct loopback). */
@@ -1158,6 +1161,9 @@ export class CompanionWebManager {
           );
           if (
             action !== 'story_app_bootstrap' &&
+            action !== 'story_app_get_runtime_diagnostics' &&
+            // 插槽会随 bootstrap 自动刷新，预览再广播变更会让伴侣版反复请求。
+            action !== 'story_app_preview_context' &&
             action !== 'story_app_card_avatars' &&
             action !== MCP_REQUEST_CHUNK_ACTION &&
             action !== MCP_RESPONSE_CHUNK_ACTION &&

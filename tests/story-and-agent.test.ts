@@ -200,7 +200,8 @@ describe('Built-in story-writer & story-director Custom Agent manifests', () => 
       expect(frontmatter, file).toMatch(/^excludeDefaultComponents:\s*false$/m);
       expect(frontmatter, file).toMatch(/^mainAgent:\s*false$/m);
       expect(frontmatter, file).toMatch(/^subagent:\s*true$/m);
-      expect(frontmatter, file).toMatch(/^model:\s*inherit$/m);
+      // Even "model: inherit" overrides invoke_subagent(Model) on AGY Desktop 2.43.1.
+      expect(frontmatter, file).not.toMatch(/^model\s*:/m);
       expect(frontmatter, file).toMatch(/^commandExecutionPolicy:\s*off$/m);
       // No subagent may dispatch further subagents.
       expect(readTools(file), file).not.toContain('invoke_subagent');

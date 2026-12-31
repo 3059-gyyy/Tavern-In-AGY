@@ -5,6 +5,7 @@
  * Modified by 3059-gyyy (2026):
  * - Converted CompanionWebSettings into strict 127.0.0.1 loopback-only Local Desktop Browser Heavy Frontend controls
  * - Removed LAN 0.0.0.0, Cloudflare public tunnel, remote QR, and reverse-proxy exposure UI
+ * - Retained upstream three-tier copyTextWithFallback helper
  */
 
 import React, { useEffect, useState } from 'react';
@@ -21,8 +22,65 @@ interface Props {
     publicTunnel?: boolean;
   }) => Promise<void>;
   onRotateSecret: () => Promise<void>;
+  onCopyFallback?: (text: string) => Promise<boolean>;
   onLaunchDesktopBrowser?: () => Promise<void>;
   onReclaimSidePaneRender?: () => Promise<void>;
+}
+
+/**
+ * Three-tier clipboard copy:
+ * 1. `navigator.clipboard.writeText` (may reject with NotAllowedError inside sandboxed iframes)
+ * 2. Legacy `textarea + document.execCommand('copy')` (only succeeds when return value is true)
+ * 3. Optional host-side MCP clipboard fallback (`story_app_copy_clipboard`)
+ */
+export async function copyTextWithFallback(
+  text: string,
+  fallback?: (text: string) => Promise<boolean>,
+): Promise<boolean> {
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // A restricted iframe can deny access to the getter itself or reject writeText.
+  }
+
+  if (typeof document !== 'undefined' && typeof document.execCommand === 'function') {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '0';
+    ta.style.left = '0';
+    ta.style.opacity = '0';
+    ta.style.pointerEvents = 'none';
+    document.body.appendChild(ta);
+    try {
+      ta.focus();
+      ta.select();
+      if (typeof ta.setSelectionRange === 'function') {
+        ta.setSelectionRange(0, text.length);
+      }
+      if (document.execCommand('copy')) {
+        return true;
+      }
+    } catch {
+      // Fall through to host clipboard fallback.
+    } finally {
+      ta.remove();
+    }
+  }
+
+  if (fallback) {
+    try {
+      return Boolean(await fallback(text));
+    } catch {
+      return false;
+    }
+  }
+
+  return false;
 }
 
 export function CompanionWebSettings({
@@ -31,6 +89,7 @@ export function CompanionWebSettings({
   relayAuthorized,
   onSave,
   onRotateSecret,
+  onCopyFallback,
   onLaunchDesktopBrowser,
   onReclaimSidePaneRender,
 }: Props) {
@@ -39,6 +98,7 @@ export function CompanionWebSettings({
 
   const [portDraft, setPortDraft] = useState<string>(String(currentPort));
   const [busy, setBusy] = useState(false);
+  const [copiedUrl, setCopiedUrl] = useState<'ok' | 'fail' | null>(null);
 
   useEffect(() => {
     setPortDraft(String(currentPort));
@@ -62,6 +122,13 @@ export function CompanionWebSettings({
     }
     if (parsed === currentPort) return;
     void runAction(() => onSave({ port: parsed, bindMode: 'loopback', publicTunnel: false }));
+  };
+
+  const copyPairUrl = async () => {
+    if (!status?.pairUrl) return;
+    const ok = await copyTextWithFallback(status.pairUrl, onCopyFallback);
+    setCopiedUrl(ok ? 'ok' : 'fail');
+    window.setTimeout(() => setCopiedUrl(null), 1800);
   };
 
   return (
@@ -133,7 +200,7 @@ export function CompanionWebSettings({
                 max={65535}
                 value={portDraft}
                 disabled={busy}
-                onChange={(e) => setPortDraft(e.currentTarget.value)}
+                onChange={(e) => setPortDraft(e.target.value)}
                 onBlur={commitPort}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') commitPort();
@@ -164,6 +231,16 @@ export function CompanionWebSettings({
                 onClick={() => void runAction(onReclaimSidePaneRender)}
               >
                 ↩ 收回至侧边栏渲染
+              </button>
+            )}
+            {status?.running && status.pairUrl && (
+              <button
+                type="button"
+                className="btn btn-xs"
+                disabled={busy}
+                onClick={() => void copyPairUrl()}
+              >
+                {copiedUrl === 'ok' ? '已复制本机地址' : copiedUrl === 'fail' ? '复制失败' : '复制本机地址'}
               </button>
             )}
             {enabled && (

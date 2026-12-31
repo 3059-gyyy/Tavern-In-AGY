@@ -53,7 +53,12 @@ async function run() {
   const helper = (frame()!.contentWindow as any).TavernHelper;
   const input = document.querySelector<HTMLTextAreaElement>('#send_textarea')!;
   const button = document.querySelector<HTMLButtonElement>('#send_but')!;
-  const dialog = () => document.querySelector<HTMLDialogElement>('dialog[open]');
+  const dialog = () => document.querySelector<HTMLDialogElement>('dialog[open], dialog.helper-notice-toast:popover-open');
+  const dismissDialog = (el: HTMLDialogElement) => {
+    const closeBtn = el.querySelector<HTMLButtonElement>('button');
+    if (closeBtn) closeBtn.click();
+    else el.close();
+  };
   const editInput = (text: string) => {
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, text);
     input.dispatchEvent(new Event('input', { bubbles: true }));
@@ -66,7 +71,7 @@ async function run() {
   check(await helper.triggerSlash('/trigger') === undefined, 'cleared draft accepted');
   await until(() => dialog()?.innerText.includes('未收到待发送的文本'), 'empty draft warning missing');
   check(!sends.length && !input.value, 'cleared draft was resurrected');
-  dialog()!.close();
+  dismissDialog(dialog()!);
   await until(() => !dialog(), 'empty draft warning still open');
 
   for (const [reason, expected] of [['busy', '玩家修改 || B'], ['early rejection', 'A || B']]) {
@@ -82,7 +87,7 @@ async function run() {
     await until(() => dialog()?.innerText.includes(reason) && !button.disabled, 'missing failure: ' + reason);
     check(sends.at(-1) === expected && input.value === expected, 'sent or restored the wrong draft');
     const notice = dialog()!;
-    notice.close();
+    dismissDialog(notice);
     await until(() => !notice.isConnected, 'dialog still mounted');
   }
 

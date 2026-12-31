@@ -1,706 +1,30 @@
-/// <reference types="vite/client" />
 /**
  * Copyright 2026 FACK-ANTHROPEEC
  * Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
  *
  * Modified by 3059-gyyy (2026):
  * - Added universal window.alert forwarding, hidden-helper rAF parent proxy, and opaque-origin in-memory Storage fallback
+ * - Added persistent __tavern_row_extras__ sync and non-active assistant floor extra-key writes
  */
-import { stripLiteral } from 'strip-literal';
-import jquerySource from 'jquery/dist/jquery.min.js?raw';
-import jqueryLicense from 'jquery/LICENSE.txt?raw';
-import { extractInitVarFromLorebooks, mergeInitVarDefaults } from '../core/mvu-engine';
-import { withHelperScriptIds } from '../core/helper-scripts';
-import type { TavernHelperScript } from '../core/types';
-import { IFRAME_EVENT_TYPES, ST_EVENT_TYPES } from './st-context';
+
+// 这里组装卡片 iframe 的 srcDoc 和运行环境，并保留卡片与面板已有的导出。
+// 修改消息格式先看 compat/sandbox-protocol.ts，宿主桥接看 compat/panel-bridge.ts。
+// 新增脚本可参考 compat/helper-scripts.ts 的 buildInlineHelperTags，在这里接入生成结果。
+// iframe 读不到宿主模块的局部变量，不要让内嵌脚本直接引用它们。
+
+import { getRequestHeaders, IFRAME_EVENT_TYPES, ST_EVENT_TYPES } from './st-context';
 import { createChatApiFetch } from './sandbox-api-proxy';
 import { buildSandboxExportBridgeScript } from './export-bridge';
+import { sandboxJQueryScript } from './compat/panel-bridge';
+import { legacyLorebookScript } from './compat/legacy-lorebook';
+import type { SandboxShimOptions } from './compat/sandbox-protocol';
+import { buildInlineHelperTags, safeJsonForInlineScript, type InlineHelperScript } from './compat/helper-scripts';
 
-const licensedJQuery = '/*' + jqueryLicense + '*/\n' + jquerySource;
-
-interface HostTextareaValHook {
-  get?: (elem: HTMLTextAreaElement) => unknown;
-  set?: (elem: HTMLTextAreaElement, value: unknown) => unknown;
-  __tavernOrigValHook?: HostTextareaValHook;
-}
-
-interface HostJQueryLike {
-  (obj: Window | Document): { off(events?: string): void };
-  noConflict(deep: boolean): void;
-  valHooks?: {
-    textarea?: HostTextareaValHook;
-  };
-  __tavernHostOwned?: boolean;
-  __tavernComposerValHookInstalled?: boolean;
-}
-
-interface HostMutationObserverLike {
-  prototype?: {
-    observe?: (target: Node, options?: MutationObserverInit) => void;
-    __tavernObserveProxyUnwrapInstalled?: boolean;
-  };
-}
-
-function installComposerValHookOnJQuery(jquery: HostJQueryLike | undefined): void {
-  if (!jquery || typeof jquery !== 'function' || !jquery.valHooks || jquery.__tavernComposerValHookInstalled) {
-    return;
-  }
-  const curHook = jquery.valHooks.textarea;
-  const prevHook = curHook && '__tavernOrigValHook' in curHook ? curHook.__tavernOrigValHook : curHook;
-  const prevSet = prevHook && typeof prevHook.set === 'function' ? prevHook.set : null;
-  jquery.valHooks.textarea = {
-    ...prevHook,
-    set(elem: HTMLTextAreaElement, value: unknown) {
-      if (!elem || elem.id !== 'send_textarea') {
-        return prevSet ? prevSet.call(this, elem, value) : undefined;
-      }
-      const res = prevSet ? prevSet.call(this, elem, value) : undefined;
-      if (res === undefined) {
-        elem.value = value == null ? '' : String(value);
-      }
-      if (typeof elem.dispatchEvent === 'function') {
-        try {
-          const EventCtor = elem.ownerDocument?.defaultView?.Event ?? Event;
-          elem.dispatchEvent(new EventCtor('input', { bubbles: true }));
-        } catch {
-          // ignore dispatch error in mock environments
-        }
-      }
-      return elem;
-    },
-  };
-  Object.defineProperty(jquery, '__tavernComposerValHookInstalled', {
-    value: true,
-    configurable: true,
-  });
-}
-
-function installMutationObserverProxyUnwrapOnHost(mo: HostMutationObserverLike | undefined): void {
-  const proto = mo?.prototype;
-  if (!proto || typeof proto.observe !== 'function' || proto.__tavernObserveProxyUnwrapInstalled) {
-    return;
-  }
-  const curObserve = proto.observe as ((target: Node, options?: MutationObserverInit) => void) & {
-    __tavernOrigObserve?: (target: Node, options?: MutationObserverInit) => void;
-  };
-  const origObserve = typeof curObserve.__tavernOrigObserve === 'function' ? curObserve.__tavernOrigObserve : curObserve;
-  proto.observe = function (this: MutationObserver, targetNode: Node, options?: MutationObserverInit) {
-    const raw =
-      targetNode &&
-      (typeof targetNode === 'object' || typeof targetNode === 'function') &&
-      '__tavernRawTarget' in targetNode
-        ? ((targetNode as unknown as { __tavernRawTarget?: Node }).__tavernRawTarget ?? targetNode)
-        : targetNode;
-    return origObserve.call(this, raw, options);
-  };
-  try {
-    Object.defineProperty(proto, '__tavernObserveProxyUnwrapInstalled', {
-      value: true,
-      configurable: true,
-    });
-  } catch {
-    // ignore non-extensible prototype
-  }
-}
-
-function createHostMemoryStorage(): Storage {
-  const memStore = new Map<string, string>();
-  return {
-    getItem(k: string) {
-      return memStore.has(String(k)) ? (memStore.get(String(k)) ?? null) : null;
-    },
-    setItem(k: string, v: string) {
-      memStore.set(String(k), String(v));
-    },
-    removeItem(k: string) {
-      memStore.delete(String(k));
-    },
-    clear() {
-      memStore.clear();
-    },
-    key(i: number) {
-      return Array.from(memStore.keys())[i] ?? null;
-    },
-    get length() {
-      return memStore.size;
-    },
-  };
-}
-
-function ensureHostMemoryStorage(targetHost: Record<string, unknown>): Storage {
-  if (!targetHost.__TAVERN_MEM_LOCAL_STORAGE__) {
-    Object.defineProperty(targetHost, '__TAVERN_MEM_LOCAL_STORAGE__', {
-      value: createHostMemoryStorage(),
-      configurable: true,
-      writable: true,
-    });
-  }
-  return targetHost.__TAVERN_MEM_LOCAL_STORAGE__ as Storage;
-}
-
-function ensureHostSharedGlobals(targetHost: Record<string, unknown>): {
-  sharedGlobals: Map<string, unknown>;
-  sharedPendingGlobals: Map<string, { promise: Promise<unknown>; resolve: (val: unknown) => void; waiters?: number }>;
-} {
-  if (!(targetHost.__TAVERN_SHARED_GLOBALS__ instanceof Map)) {
-    Object.defineProperty(targetHost, '__TAVERN_SHARED_GLOBALS__', {
-      value: new Map<string, unknown>(),
-      configurable: true,
-      writable: true,
-    });
-  }
-  if (!(targetHost.__TAVERN_PENDING_GLOBALS__ instanceof Map)) {
-    Object.defineProperty(targetHost, '__TAVERN_PENDING_GLOBALS__', {
-      value: new Map<string, { promise: Promise<unknown>; resolve: (val: unknown) => void; waiters?: number }>(),
-      configurable: true,
-      writable: true,
-    });
-  }
-  return {
-    sharedGlobals: targetHost.__TAVERN_SHARED_GLOBALS__ as Map<string, unknown>,
-    sharedPendingGlobals: targetHost.__TAVERN_PENDING_GLOBALS__ as Map<
-      string,
-      { promise: Promise<unknown>; resolve: (val: unknown) => void; waiters?: number }
-    >,
-  };
-}
-
-function attachHostRuntimeHelpers(host: Record<string, unknown>): () => void {
-  const entries: Array<[string, unknown]> = [
-    ['__tavernEnsureComposerValHook', installComposerValHookOnJQuery],
-    ['__tavernEnsureMutationObserverProxyUnwrap', installMutationObserverProxyUnwrapOnHost],
-    ['__tavernEnsureMemLocalStorage', ensureHostMemoryStorage],
-    ['__tavernEnsureSharedGlobals', ensureHostSharedGlobals],
-  ];
-  const installed: Array<[string, unknown]> = [];
-  for (const [key, fn] of entries) {
-    if (typeof host[key] === 'function') continue;
-    try {
-      Object.defineProperty(host, key, {
-        value: fn,
-        configurable: true,
-        writable: true,
-      });
-      installed.push([key, fn]);
-    } catch {
-      // ignore non-extensible host mock
-    }
-  }
-  return () => {
-    for (const [key, fn] of installed) {
-      if (host[key] === fn) {
-        try {
-          delete host[key];
-        } catch {
-          // ignore non-configurable mock property
-        }
-      }
-    }
-  };
-}
-
-/**
- * Ensure bundled jQuery is available on the host panel window so same-origin
- * regex/card widgets without helper scripts can still run parent.$('#send_textarea').
- */
-export function ensureHostJQuery(): void {
-  if (typeof window === 'undefined' || typeof document === 'undefined') return;
-  const host = window as unknown as Record<string, unknown>;
-  attachHostRuntimeHelpers(host);
-  installMutationObserverProxyUnwrapOnHost(host.MutationObserver as HostMutationObserverLike | undefined);
-  if ('$' in host || 'jQuery' in host) {
-    const existing = host.jQuery as HostJQueryLike | undefined;
-    if (typeof existing === 'function' && existing.__tavernHostOwned) {
-      installComposerValHookOnJQuery(existing);
-    }
-    return;
-  }
-  const script = document.createElement('script');
-  script.textContent = licensedJQuery;
-  document.head.appendChild(script);
-  script.remove();
-  const jquery = host.jQuery as HostJQueryLike | undefined;
-  if (typeof jquery === 'function') {
-    Object.defineProperty(jquery, '__tavernHostOwned', { value: true, configurable: true });
-    installComposerValHookOnJQuery(jquery);
-  }
-}
-
-/** Only installed for a trusted helper stage. Never replace a host-owned library. */
-export function installPanelBridge(frame: HTMLIFrameElement) {
-  const host = window as unknown as Record<string, unknown>;
-  const cleanup: (() => void)[] = [];
-  cleanup.push(attachHostRuntimeHelpers(host));
-  installMutationObserverProxyUnwrapOnHost(host.MutationObserver as HostMutationObserverLike | undefined);
-  let trackedChildWin: Window | null = frame.contentWindow;
-  if (typeof frame.addEventListener === 'function' && typeof frame.removeEventListener === 'function') {
-    const onLoad = () => {
-      if (frame.contentWindow) trackedChildWin = frame.contentWindow;
-    };
-    frame.addEventListener('load', onLoad);
-    cleanup.push(() => frame.removeEventListener('load', onLoad));
-  }
-  cleanup.push(() => {
-    try {
-      const childWin = (frame.contentWindow ?? trackedChildWin) as (Window & {
-        __tavernPagehideDispatched?: boolean;
-        __tavernRunStageCleanup?: () => void;
-        __TAVERN_SCRIPT_REGISTRY__?: { keys?: () => Iterable<unknown> };
-        Event?: typeof Event;
-      }) | null;
-      if (!childWin) return;
-      if (typeof childWin.dispatchEvent === 'function') {
-        if (!childWin.__tavernPagehideDispatched) {
-          childWin.__tavernPagehideDispatched = true;
-          try {
-            const EventCtor = childWin.Event ?? Event;
-            childWin.dispatchEvent(new EventCtor('pagehide'));
-          } catch {
-            // ignore cross-origin or closed frame
-          }
-        }
-        try {
-          const hostJq = host.jQuery as ((target: unknown) => { off?: (ev?: string) => void }) | undefined;
-          if (typeof hostJq === 'function') {
-            hostJq(childWin)?.off?.();
-            if (childWin.document) hostJq(childWin.document)?.off?.();
-          }
-        } catch {
-          // ignore host jQuery detach failure
-        }
-      }
-      try {
-        childWin.__tavernRunStageCleanup?.();
-      } catch {
-        // ignore cross-origin or closed frame
-      }
-      const registry = childWin.__TAVERN_SCRIPT_REGISTRY__;
-      if (registry && typeof registry.keys === 'function' && typeof document !== 'undefined' && document.head && typeof document.head.querySelectorAll === 'function') {
-        const ids = new Set(Array.from(registry.keys(), (k) => String(k)));
-        if (ids.size > 0) {
-          for (const node of Array.from(document.head.querySelectorAll('div[script_id]'))) {
-            const sid = node.getAttribute('script_id');
-            if (sid !== null && ids.has(sid)) node.remove();
-          }
-        }
-      }
-    } catch {
-      // ignore detached or cross-origin iframe
-    }
-  });
-  if (!('$' in host) && !('jQuery' in host)) {
-    const script = document.createElement('script');
-    script.textContent = licensedJQuery;
-    document.head.appendChild(script);
-    script.remove();
-    const jquery = host.jQuery as HostJQueryLike | undefined;
-    if (typeof jquery === 'function') {
-      installComposerValHookOnJQuery(jquery);
-      cleanup.push(() => {
-        // Only detach listeners from the private jQuery instance installed for this stage.
-        jquery(window).off();
-        jquery(document).off();
-        jquery.noConflict(true);
-        // noConflict restores undefined, but a later mount checks property ownership.
-        for (const key of ['$', 'jQuery']) if (host[key] === undefined) delete host[key];
-      });
-    }
-  } else {
-    const existing = host.jQuery as HostJQueryLike | undefined;
-    if (typeof existing === 'function' && existing.__tavernHostOwned) {
-      installComposerValHookOnJQuery(existing);
-      cleanup.push(() => {
-        // Only detach namespaced listeners registered by card stages so managed ST extensions keep theirs intact.
-        existing(window).off('.tavernCardStage');
-        existing(document).off('.tavernCardStage');
-      });
-    }
-  }
-  for (const name of [
-    'Mvu', 'EjsTemplate', 'z', '_', 'YAML',
-    'TavernHelper', 'registerMvuSchema', 'registerVariableSchema', 'initializeGlobal', 'waitGlobalInitialized',
-    'errorCatched', 'tavern_events', 'iframe_events', 'regex_placement', 'toastr',
-    'triggerSlash', 'getVariables', 'getAllVariables', 'getVariable', 'replaceVariables',
-    'insertVariables', 'insertOrAssignVariables', 'deleteVariable', 'updateVariablesWith', 'getChatMessages',
-    'setChatMessages', 'createChatMessages', 'deleteChatMessages', 'rotateChatMessages', 'getCurrentMessageId',
-    'getLastMessageId', 'substitudeMacros', 'substituteMacros', 'eventOn', 'eventOnButton',
-    'eventOnce', 'eventEmit', 'eventEmitAndWait', 'eventMakeLast', 'eventMakeFirst',
-    'eventRemoveListener', 'eventClearEvent', 'eventClearListener', 'eventClearAll', 'injectPrompts',
-    'uninjectPrompts', 'generate', 'generateRaw', 'formatAsTavernRegexedString', 'getWorldbookNames',
-    'getCharWorldbookNames', 'getCharLorebooks', 'getCurrentCharPrimaryLorebook', 'getLorebookSettings', 'getTavernHelperVersion', 'getTavernVersion',
-    'registerMacroLike', 'unregisterMacroLike',
-    'getWorldbook', 'replaceWorldbook', 'updateWorldbookWith', 'createWorldbookEntries', 'deleteWorldbookEntries',
-    'createWorldbook', 'deleteWorldbook', 'rebindCharWorldbooks', 'createLorebook', 'deleteLorebook', 'setCurrentCharLorebooks',
-    'getGlobalWorldbookNames', 'rebindGlobalWorldbooks', 'getChatWorldbookName', 'rebindChatWorldbook', 'getOrCreateChatWorldbook',
-    'setLorebookSettings', 'stopGenerationById', 'stopAllGeneration', 'saveChat', 'saveChatConditional',
-    'executeSlashCommandsWithOptions', 'getScriptId', 'getScriptName', 'getScriptInfo', 'replaceScriptInfo',
-    'getButtonEvent', 'getScriptButtons', 'replaceScriptButtons', 'appendInexistentScriptButtons', 'updateScriptButtonsWith', 'getIframeName',
-    'isCharacterTavernRegexesEnabled', 'getTavernRegexes', 'replaceTavernRegexes', 'updateTavernRegexesWith',
-    'getPresetNames', 'getLoadedPresetName', 'getPreset', 'replacePreset', 'updatePresetWith',
-    'createPreset', 'createOrReplacePreset', 'loadPreset', 'deletePreset', 'renamePreset',
-    'getCurrentCharacterName', 'getCharData',
-  ]) {
-    if (name in host) continue;
-    const get = () => {
-      const child = frame.contentWindow as unknown as Record<string, unknown> | null;
-      return child?.[name] ?? (child?.TavernHelper as Record<string, unknown> | undefined)?.[name];
-    };
-    Object.defineProperty(host, name, { configurable: true, get });
-    cleanup.push(() => {
-      if (Object.getOwnPropertyDescriptor(host, name)?.get === get) delete host[name];
-    });
-  }
-  let disposed = false;
-  return () => {
-    if (disposed) return;
-    disposed = true;
-    cleanup.forEach(dispose => dispose());
-    trackedChildWin = null;
-  };
-}
-
-function sandboxJQueryScript(opaque: boolean): string {
-  // The Node-side DOM fixture uses the lightweight shim. In a browser every
-  // library installation runs in the child document, before its card scripts.
-  if (typeof window === 'undefined') return '';
-  if (opaque) {
-    // Opaque prose frames cannot read their parent or load a parent blob URL.
-    return '<script>' + licensedJQuery.replace(/<\/script(?=[\s/>])/gi, '<\\/script') + '</script>';
-  }
-  const host = window as Window & { __TAVERN_JQUERY_SOURCE__?: string };
-  host.__TAVERN_JQUERY_SOURCE__ = licensedJQuery;
-  return `<script>(function(){
-    const library = document.createElement('script');
-    library.textContent = window.parent.__TAVERN_JQUERY_SOURCE__;
-    document.head.appendChild(library);
-    library.remove();
-  })();</script>`;
-}
-
-export interface SandboxWorldbookEntry {
-  uid: string | number;
-  entryKey?: string;
-  name?: string;
-  comment?: string;
-  enabled?: boolean;
-  disable?: boolean;
-  content: string;
-  keys?: string[];
-  secondary_keys?: string[];
-  constant?: boolean;
-  selective?: boolean;
-  selective_logic?: number;
-  order?: number;
-  displayIndex?: number;
-  position?: string;
-  depth?: number;
-  role?: string;
-  case_sensitive?: boolean;
-  match_whole_words?: boolean;
-  exclude_recursion?: boolean;
-  prevent_recursion?: boolean;
-  delay_until_recursion?: boolean;
-  strategy?: {
-    type?: 'constant' | 'selective' | 'vectorized';
-    keys?: string[];
-    keys_secondary?: { logic?: string; keys?: string[] };
-    scan_depth?: number | 'same_as_global';
-  };
-}
-
-// The iframe passes only the active worldbooks fetched through the existing cache.
-// Reuse the core parser for JSONC/YAML, ordering, macros and safe merge semantics.
-export function reloadSandboxDefaults(
-  books: { name: string; entries: SandboxWorldbookEntry[] }[],
-  user: string, char: string, current: Record<string, unknown>,
-) {
-  const initialized: string[] = [];
-  let defaults: Record<string, unknown> = {};
-  for (const book of books) {
-    const entries = book.entries.map(entry => ({
-      comment: entry.comment || entry.name || '',
-      keys: entry.keys ?? entry.strategy?.keys ?? [],
-      order: entry.order ?? 0,
-      content: entry.content,
-    }));
-    const parsed = extractInitVarFromLorebooks([{ entries }], user, char);
-    if (!parsed) continue;
-    const data = parsed.stat_data;
-    const unwrapped = Object.keys(parsed).length === 1 && data && typeof data === 'object' && !Array.isArray(data)
-      ? data as Record<string, unknown> : parsed;
-    defaults = mergeInitVarDefaults(defaults, unwrapped);
-    initialized.push(book.name);
-  }
-  return { initialized, stat: mergeInitVarDefaults(defaults, current) };
-}
-
-export interface SandboxWorldbookSnapshot {
-  id: string;
-  name: string;
-  isEmbedded?: boolean;
-  entries: SandboxWorldbookEntry[];
-}
-
-export interface SandboxCharData {
-  name: string;
-  avatar?: string;
-  description?: string;
-  personality?: string;
-  scenario?: string;
-  first_mes?: string;
-  tags?: string[];
-}
-
-export interface SandboxRegexScript {
-  findRegex: string;
-  replaceString: string;
-  disabled?: boolean;
-  placement?: number[];
-  trimStrings?: string[];
-  markdownOnly?: boolean;
-  promptOnly?: boolean;
-  minDepth?: number | null;
-  maxDepth?: number | null;
-}
-
-export interface SandboxScopedVariables {
-  chat?: Record<string, unknown>;
-  character?: Record<string, unknown>;
-  preset?: Record<string, unknown>;
-  global?: Record<string, unknown>;
-  script?: Record<string, Record<string, unknown>>;
-}
-
-export interface StatWriteScope {
-  cardId?: string;
-  chatSlot?: string;
-  turnId?: string | null;
-  greetingIndex?: number;
-  messageVariables?: boolean;
-}
-export type SandboxStatUpdate = (statData: Record<string, unknown>, scope?: StatWriteScope) => void;
-
-/** A single cross-frame floor mutation requested by card scripts (setChatMessages & friends). */
-export interface SandboxMessageOp {
-  kind: 'edit' | 'create' | 'delete';
-  message_id?: number;
-  message?: string;
-  role?: 'user' | 'assistant' | 'system';
-  message_ids?: number[];
-}
-export interface SandboxMessageResult {
-  ok: boolean;
-  reason?: string;
-}
-export type SandboxMessageMutator = (ops: SandboxMessageOp[]) => Promise<SandboxMessageResult[]>;
-
-const MAX_SCRIPT_MESSAGE_CHARS = 200_000;
-
-/** Validates postMessage payloads coming from card iframes before they reach the MCP tools. */
-export function normalizeSandboxMessageOps(raw: unknown): SandboxMessageOp[] {
-  if (!Array.isArray(raw)) return [];
-  const out: SandboxMessageOp[] = [];
-  for (const item of raw.slice(0, 50)) {
-    if (!item || typeof item !== 'object') continue;
-    const op = item as Record<string, unknown>;
-    if (op.kind === 'edit' && Number.isInteger(op.message_id) && typeof op.message === 'string') {
-      out.push({ kind: 'edit', message_id: op.message_id as number, message: op.message.slice(0, MAX_SCRIPT_MESSAGE_CHARS) });
-    } else if (op.kind === 'create' && typeof op.message === 'string'
-      && (op.role === 'user' || op.role === 'assistant' || op.role === 'system')) {
-      out.push({ kind: 'create', role: op.role, message: op.message.slice(0, MAX_SCRIPT_MESSAGE_CHARS) });
-    } else if (op.kind === 'delete' && Array.isArray(op.message_ids)) {
-      const ids = op.message_ids.filter((value): value is number => Number.isInteger(value)).slice(0, 200);
-      if (ids.length > 0) out.push({ kind: 'delete', message_ids: ids });
-    }
-  }
-  return out;
-}
-
-export type SandboxHelperControlOp =
-  | 'regexGet'
-  | 'regexReplace'
-  | 'worldbookCreate'
-  | 'worldbookDelete'
-  | 'worldbookRebind'
-  | 'worldbookGlobalRebind'
-  | 'worldbookChatGet'
-  | 'worldbookChatRebind'
-  | 'worldbookChatGetOrCreate'
-  | 'lorebookSettingsSet'
-  | 'switchCharacter'
-  | 'saveChat'
-  | 'presetGet'
-  | 'presetReplace'
-  | 'presetLoad'
-  | 'presetDelete'
-  | 'presetRename';
-
-export interface SandboxHelperControlRequest {
-  op: SandboxHelperControlOp;
-  payload: Record<string, unknown>;
-}
-
-export interface SandboxHelperControlResponse {
-  ok: boolean;
-  data?: Record<string, unknown>;
-  error?: string;
-}
-
-export type SandboxHelperControlHandler = (
-  req: SandboxHelperControlRequest,
-) => Promise<SandboxHelperControlResponse>;
-
-export function replyToHelperControl(
-  targetWindow: Window | null | undefined,
-  msg: Record<string, unknown>,
-  handler?: SandboxHelperControlHandler,
-): void {
-  const requestId = typeof msg.requestId === 'string' ? msg.requestId : '';
-  const widgetId = typeof msg.widgetId === 'string' ? msg.widgetId : '';
-  const op = typeof msg.op === 'string' ? (msg.op as SandboxHelperControlOp) : null;
-  const payload =
-    msg.payload && typeof msg.payload === 'object' && !Array.isArray(msg.payload)
-      ? (msg.payload as Record<string, unknown>)
-      : {};
-  if (!requestId || !op || !targetWindow) return;
-
-  const send = (res: SandboxHelperControlResponse) => {
-    try {
-      targetWindow.postMessage(
-        {
-          widgetId,
-          type: 'tavern:helperControlResult',
-          requestId,
-          ok: res.ok,
-          data: res.data,
-          error: res.error,
-        },
-        '*',
-      );
-    } catch {
-      // ignore closed frame
-    }
-  };
-
-  if (!handler) {
-    send({ ok: false, error: `Host does not support helper control op: ${op}` });
-    return;
-  }
-
-  void handler({ op, payload }).then(send, (err) => {
-    send({ ok: false, error: err instanceof Error ? err.message : String(err) });
-  });
-}
-
-export interface SandboxShimOptions {
-  widgetId: string;
-  cardId?: string;
-  charName: string;
-  userName: string;
-  chatSlot?: string;
-  statData: Record<string, unknown>;
-  /** Initial non-message scoped variables (chat/script/character/preset/global) synced from parent & backend */
-  scopedVariables?: SandboxScopedVariables;
-  /** Current floor message_id (e.g. 0 for opening, 1..N for turns) */
-  currentMessageId?: number;
-  /** Raw narrative of the current floor so preset widgets reading current message get original tags */
-  currentNarrative?: string;
-  /** All opening greetings ([firstMessage, ...alternateGreetings]) for message #0 swipes */
-  greetings?: string[];
-  /** Currently active opening greeting index (0-based) */
-  activeGreetingIndex?: number;
-  storyTurns?: Array<{ turnId?: string; index: number; userMessage?: string; userName?: string; userOnly?: true; narrative: string; statData?: Record<string, unknown> }>;
-  customExtensions?: Record<string, unknown>;
-  /** Active worldbooks (optional preloaded snapshots for tests/inline widgets) */
-  worldbooks?: SandboxWorldbookSnapshot[];
-  /** Lightweight list of active worldbook names for on-demand async getWorldbook() */
-  worldbookNames?: string[];
-  /** Active global external worldbook names for getGlobalWorldbookNames() */
-  globalWorldbookNames?: string[];
-  /** Active chat-bound worldbook name for getChatWorldbookName() */
-  chatWorldbookName?: string | null;
-  /** Persisted SillyTavern-compatible lorebook settings for getLorebookSettings() */
-  lorebookSettings?: Record<string, unknown>;
-  /** Name of the active character's primary (embedded) worldbook, if any */
-  charWorldbookName?: string | null;
-  /** Active character metadata for getCharData() */
-  charData?: SandboxCharData;
-  /** Active display regex scripts backing `formatAsTavernRegexedString()` inside the sandbox */
-  regexScripts?: SandboxRegexScript[];
-  /** Scoped TavernHelper regex caches enabling synchronous `getTavernRegexes()` */
-  scopedRegexes?: { global?: unknown[]; preset?: unknown[]; character?: unknown[] };
-  /** Available preset names for synchronous `getPresetNames()` */
-  presetNames?: string[];
-  /** Currently active preset name for synchronous `getLoadedPresetName()` */
-  activePresetName?: string | null;
-  /** Lightweight mode for per-floor prose beautifiers: omits full storyTurns/greetings serialization */
-  liteProseMode?: boolean;
-  helperRuntime?: boolean;
-  previewSettlement?: boolean;
-}
-
-export interface ParsedSlashAction {
-  action: 'send' | 'setInput' | 'selectGreeting';
-  text: string;
-  index?: number;
-}
-
-/**
- * Parses SillyTavern / JS-Slash-Runner slash commands triggered by preset/card buttons:
- * - `/send ...` or `/sendas ...` -> `{ action: 'send', text }`
- * - `/setinput ...` -> `{ action: 'setInput', text }`
- */
-export function parseSlashCommandAction(rawCmd: string): ParsedSlashAction | null {
-  const trimmed = String(rawCmd || '').trim();
-  if (!trimmed) return null;
-
-  const parts = trimmed.split(/\|\|/).map((p) => p.trim()).filter(Boolean);
-  for (const part of parts) {
-    if (/^\/trigger\b/i.test(part)) continue;
-    const swipesGoMatch = part.match(/^\/swipes-go\s+(\d+)$/i);
-    if (swipesGoMatch?.[1]) {
-      const idx = Math.max(0, Number(swipesGoMatch[1]) - 1);
-      return { action: 'selectGreeting', text: '', index: idx };
-    }
-    const setInputMatch = part.match(/^\/setinput\s+([\s\S]+)$/i);
-    if (setInputMatch?.[1]?.trim()) {
-      return { action: 'setInput', text: setInputMatch[1].trim() };
-    }
-    const sendMatch = part.match(/^\/send\s+([\s\S]+)$/i);
-    if (sendMatch?.[1]?.trim()) {
-      return { action: 'send', text: sendMatch[1].trim() };
-    }
-    const sendAsMatch = part.match(/^\/sendas\s+(?:name=(?:"[^"]*"|'[^']*'|\S+)\s+)?([\s\S]+)$/i);
-    if (sendAsMatch?.[1]?.trim()) {
-      return { action: 'send', text: sendAsMatch[1].trim() };
-    }
-  }
-
-  if (!trimmed.startsWith('/')) {
-    return { action: 'send', text: trimmed };
-  }
-  return null;
-}
-
-/** Back-compat helper returning only send text */
-export function parseSlashCommandToMessage(rawCmd: string): string | null {
-  const parsed = parseSlashCommandAction(rawCmd);
-  return parsed?.text ?? null;
-}
-
-/**
- * Safely serializes arbitrary JSON for embedding inside an HTML `<script>` tag.
- * Escapes `<`, `>`, `&`, and JS line separators so embedded `</script>` or `<!--`
- * inside card extensions, greetings, or story turns can never break out of `<script>`.
- */
-export function safeJsonForInlineScript(value: unknown): string {
-  return JSON.stringify(value)
-    .replace(/</g, '\\u003c')
-    .replace(/>/g, '\\u003e')
-    .replace(/&/g, '\\u0026')
-    .replace(/\u2028/g, '\\u2028')
-    .replace(/\u2029/g, '\\u2029');
-}
+export { ensureHostJQuery, installPanelBridge } from './compat/panel-bridge';
+export * from './compat/sandbox-protocol';
+export {
+  buildHelperScriptsStageHtml, safeJsonForInlineScript, sanitizeHelperScriptForInlineStage, type HelperStageMacroOptions,
+} from './compat/helper-scripts';
 
 /**
  * Detects SillyTavern prose-beautifier helper scripts that style/enhance `#chat .mes .mes_text`
@@ -815,274 +139,6 @@ window.addEventListener('DOMContentLoaded', function(){
 </script>`;
 
   return buildSandboxedSrcDoc(bodyHtml, { ...opts, liteProseMode: true });
-}
-
-type InlineHelperScript = Pick<TavernHelperScript, 'name' | 'content' | 'id' | 'button' | 'info'>;
-
-type BuiltinHelperModule = 'zod' | 'lodash' | 'jquery' | 'yaml' | 'mvu_zod' | 'mvu';
-
-function getBuiltinHelperModule(specifier: string): BuiltinHelperModule | undefined {
-  function npmPackage(path: string): BuiltinHelperModule | undefined {
-    if (/^zod4?(?:@[\w.+~-]+)?(?:\/v4)?(?:\/\+esm)?$/.test(path)) return 'zod';
-    if (/^lodash(?:-es)?(?:@[\w.+~-]+)?(?:\/\+esm)?$/.test(path)) return 'lodash';
-    if (/^jquery(?:@[\w.+~-]+)?(?:\/\+esm)?$/.test(path)) return 'jquery';
-    if (/^(?:js-)?yaml(?:@[\w.+~-]+)?(?:\/\+esm)?$/.test(path)) return 'yaml';
-    return undefined;
-  }
-  if (specifier === 'mvu_zod') return 'mvu_zod';
-  const bare = npmPackage(specifier);
-  if (bare) return bare;
-  let url: URL;
-  try { url = new URL(specifier); } catch { return undefined; }
-  if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.port) return undefined;
-  if (['cdn.jsdelivr.net', 'testingcf.jsdelivr.net', 'fastly.jsdelivr.net', 'gcore.jsdelivr.net'].includes(url.hostname)) {
-    if (/^\/gh\/StageDog\/tavern_resource(?:@[^/]+)?\/dist\/util\/mvu_zod\.js$/i.test(url.pathname)) return 'mvu_zod';
-    if (/^\/gh\/[\w.-]+\/MagVarUpdate(?:@[^/]+)?\/(?:artifact\/)?(?:bundle|index)(?:\.min)?\.m?js$/i.test(url.pathname)) return 'mvu';
-    return url.pathname.startsWith('/npm/') ? npmPackage(url.pathname.slice(5)) : undefined;
-  }
-  if (url.hostname === 'esm.sh' || url.hostname === 'unpkg.com') return npmPackage(url.pathname.slice(1));
-  return undefined;
-}
-
-/** Uses only declared identifiers from the masked source, never executable text from module URLs. */
-function bindHelperImport(clause: string, expression: (member: string) => string): string[] | undefined {
-  const importId = /^[$_\p{ID_Start}][$\p{ID_Continue}\u200c\u200d]*$/u;
-  const bindings: string[] = [];
-  function bind(local: string, member: string) {
-    bindings.push('const ' + local + ' = ' + expression(member) + ';');
-  }
-  let remaining = clause.trim();
-  if (!remaining) return bindings;
-  if (!remaining.startsWith('{') && !remaining.startsWith('*')) {
-    const comma = remaining.indexOf(',');
-    const name = (comma < 0 ? remaining : remaining.slice(0, comma)).trim();
-    if (!importId.test(name)) return undefined;
-    bind(name, 'default');
-    if (comma < 0) return bindings;
-    remaining = remaining.slice(comma + 1).trim();
-  }
-  if (remaining.startsWith('*')) {
-    const name = /^\*\s*as\s+(.+)$/.exec(remaining)?.[1];
-    if (!name || !importId.test(name)) return undefined;
-    bind(name, '*');
-  } else if (remaining.startsWith('{') && remaining.endsWith('}')) {
-    const members = remaining.slice(1, -1).trim().replace(/,\s*$/, '');
-    if (!members) return bindings;
-    for (const entry of members.split(',')) {
-      const [member, alias, ...extra] = entry.trim().split(/\s+as\s+/);
-      const local = alias ?? member;
-      if (extra.length || !importId.test(member) || !importId.test(local)) return undefined;
-      bind(local, member);
-    }
-  } else {
-    return undefined;
-  }
-  return bindings;
-}
-
-// This runs in the existing per-script scope. $ is the owner-aware jQuery callback wrapper.
-const INLINE_HELPER_MODULE_RESOLVER = `(module, member) => {
-  let library;
-  let extra;
-  if (module === 'zod') { library = window.z; extra = { z: library, Zod: library }; }
-  else if (module === 'lodash') { library = window._; extra = { _: library, lodash: library }; }
-  else if (module === 'jquery') { library = $; extra = { $: library, jQuery: library }; }
-  else if (module === 'yaml') { library = window.YAML; extra = { YAML: library, yaml: library }; }
-  else if (module === 'mvu') { library = window.Mvu; extra = { Mvu: library }; }
-  else if (module === 'mvu_zod') { extra = { registerMvuSchema: window.registerMvuSchema }; }
-  if (!extra || (module === 'mvu_zod' ? typeof extra.registerMvuSchema !== 'function' : !library)) {
-    throw new Error('Tavern Helper: built-in module unavailable: ' + module);
-  }
-  const defaultExport = module === 'lodash' && typeof library.default === 'function' ? library.default : library;
-  if (member === '*') {
-    return Object.freeze(library ? { ...library, ...extra, default: defaultExport } : { ...extra });
-  }
-  if (member === 'default' && library) return defaultExport;
-  if (Object.hasOwn(extra, member)) return extra[member];
-  if (library && Object.hasOwn(library, member)) return library[member];
-  throw new Error('Tavern Helper: ' + module + ' does not provide export ' + member);
-}`;
-
-/** Only rewrite module declarations. Cards often embed example scripts in template strings. */
-export function sanitizeHelperScriptForInlineStage(content: string, resolver = '__tavernImport'): string {
-  // Some community cards accidentally paste scripts wrapped in Markdown code fences (```js ... ```).
-  const fenceMatch = /^\s*```(?:[a-zA-Z0-9_-]+)?[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*```\s*$/.exec(content);
-  if (fenceMatch) {
-    content = fenceMatch[1];
-  }
-  const imports: string[] = [];
-  let result = '';
-  let cursor = 0;
-  if (/(?<![\w$.])(?:import|export)\b/.test(content)) {
-    const code = stripLiteral(content, { fillChar: '_' });
-    // Must also catch `...;import{...}from'...'` and `import*as e from'...'` inside minified scripts.
-    const tokens = /(?<![\w$.])(?:import|export)\b|[()[\]{}]/gm;
-    const dynamicImport = /import\s*\(\s*(['"])([^'"\r\n]+)\1\s*\)/y;
-    const staticImport = /import\s*(?:((?:[$\p{ID_Continue}]+\s*,?\s*)?(?:\{[^}]*\}|\*\s*as\s+[$\p{ID_Continue}]+)?)\s*from\s*)?(['"])([^'"\r\n]*)\2(?:\s*(?:with|assert)\s*\{[^}]*\})?[ \t]*;?/uy;
-    const exportPrefix = /export\s*(?:(\{[^}]*\}[ \t]*;?)|(type\s+[$\p{ID_Continue}]+\s*=[^;\r\n]*;?)|(default\b)\s*|(?=(?:const|let|var|function|async\s+function|class)\b))/uy;
-    const namedDeclaration = /^(?:(?:async\s+)?function\b\s*\*?\s*|class\s+)(?!extends\b)[$_\p{ID_Start}]/u;
-    let depth = 0;
-    for (const match of code.matchAll(tokens)) {
-      if (match.index < cursor) continue;
-      const token = match[0].trimStart();
-      if (token.length === 1) {
-        depth = '([{'.includes(token) ? depth + 1 : Math.max(0, depth - 1);
-        continue;
-      }
-      // Resolve literal imports of bundled modules, including inside async functions.
-      // Leave expressions, unknown URLs and native blob imports to the browser.
-      if (token === 'import') {
-        dynamicImport.lastIndex = match.index;
-        const literal = dynamicImport.exec(code);
-        if (literal) {
-          const offset = match.index + literal[0].indexOf(literal[1]) + 1;
-          const builtin = getBuiltinHelperModule(content.slice(offset, offset + literal[2].length));
-          if (builtin) {
-            result += content.slice(cursor, match.index) + 'Promise.resolve(' + resolver + '(' + JSON.stringify(builtin) + ', "*"))';
-            cursor = dynamicImport.lastIndex;
-            continue;
-          }
-        }
-      }
-      const index = match.index + match[0].length - token.length;
-      const isImport = code.startsWith('import', index);
-      if (depth !== 0) {
-        if (!isImport) continue;
-        // Static ES `import ... from '...'` can only exist at statement boundaries; allow rewriting
-        // even if stripLiteral mis-tracked bracket depth on an earlier regex/template literal.
-        const before = code.slice(0, index);
-        const trimmedBefore = before.trimEnd();
-        const prevChar = trimmedBefore.slice(-1);
-        const hasLineBreak = /[\r\n]/.test(before.slice(trimmedBefore.length));
-        if (prevChar && prevChar !== ';' && prevChar !== '}' && !hasLineBreak) continue;
-      }
-      const pattern = isImport ? staticImport : exportPrefix;
-      pattern.lastIndex = index;
-      const statement = pattern.exec(code);
-      if (!statement) continue;
-      const end = pattern.lastIndex;
-      let replacement = '';
-      if (isImport) {
-        const offset = index + statement[0].indexOf(statement[2]) + 1;
-        const specifier = content.slice(offset, offset + statement[3].length);
-        const builtin = getBuiltinHelperModule(specifier);
-        const clause = statement[1] ?? '';
-        const bindings = builtin && bindHelperImport(clause, member =>
-          resolver + '(' + JSON.stringify(builtin) + ', ' + JSON.stringify(member) + ')');
-        if (bindings) {
-          // Module bindings are available before the script body, including before a later import.
-          imports.push(...bindings);
-          replacement = '\n';
-        } else if (!/^https?:\/\//i.test(specifier)) {
-          continue;
-        } else {
-          let url: URL | undefined;
-          try { url = new URL(specifier); } catch { /* report a malformed URL in this script only */ }
-          if (url && url.protocol === 'https:' && !url.username && !url.password) {
-            // Keep default/named/namespace/side-effect forms with validated bindings and a single awaited load.
-            const local = resolver + 'Module' + imports.length;
-            const remote = bindHelperImport(clause, member =>
-              member === '*' ? local : local + '[' + JSON.stringify(member) + ']');
-            if (remote) imports.push('const ' + local + ' = await window.__tavernImportModule(' + safeJsonForInlineScript(url.href) + ');', ...remote);
-            else imports.push("throw new Error('Invalid helper import');");
-          } else if (clause) {
-            imports.push('throw new Error(' + safeJsonForInlineScript('无效的模块来源 ' + specifier) + ');');
-          }
-        }
-      } else if (statement[1] || statement[2]) {
-        replacement = '// [stripped export]\n';
-      } else if (statement[3] && !namedDeclaration.test(code.slice(end))) {
-        let binding = '__tavernDefaultExport';
-        while (code.includes(binding)) binding += '_';
-        replacement = 'const ' + binding + ' = ';
-      }
-      result += content.slice(cursor, index) + replacement;
-      cursor = end;
-    }
-  }
-  return ((imports.length ? imports.join('\n') + '\n' : '') + result + content.slice(cursor)).replace(/<\/script(?=[\s/>])/gi, tag => '<\\/' + tag.slice(2));
-}
-
-export interface HelperStageMacroOptions {
-  userName?: string;
-  charName?: string;
-}
-
-function substituteHelperScriptMacros(content: string, macros?: HelperStageMacroOptions): string {
-  if (!macros || !content.includes('{{')) return content;
-  let out = content;
-  if (typeof macros.userName === 'string' && macros.userName) {
-    out = out.replace(/\{\{user\}\}/gi, () => macros.userName!);
-  }
-  if (typeof macros.charName === 'string' && macros.charName) {
-    out = out.replace(/\{\{char\}\}/gi, () => macros.charName!);
-  }
-  return out;
-}
-
-function buildInlineHelperTags(scripts: InlineHelperScript[], macros?: HelperStageMacroOptions): string {
-  const resolved = withHelperScriptIds(scripts);
-  // In Tavern Helper each installer receives its own window. Preserve its private teardown slot
-  // if two installers use the same literal in our shared stage; parent-window singletons stay shared.
-  const registrations = resolved.map(({ content }) => {
-    const declaration = /^[\t ]*const slot\s*=\s*(['"])(__[\w$]+__)\1;/m.exec(content);
-    return declaration && /\bW\[slot\]\?\.(?:destroy|dispose)\(/.test(content) &&
-      /\bW\[slot\]\s*=/.test(content) && /\b\w+\(window,/.test(content) ? declaration : null;
-  });
-  const slotCounts = new Map<string, number>();
-  for (const match of registrations) if (match) slotCounts.set(match[2], (slotCounts.get(match[2]) ?? 0) + 1);
-  const metadata = resolved.map(({ id, name, button, info }) => [
-    id,
-    { id, name, info: typeof info === 'string' ? info : '', inferButtons: !button, buttons: button?.buttons ?? [] },
-  ]);
-  const tags = [`<script>window.__TAVERN_SCRIPT_REGISTRY__ = new Map(${safeJsonForInlineScript(metadata)});</script>`];
-  for (const [index, script] of resolved.entries()) {
-    const match = registrations[index];
-    let content = substituteHelperScriptMacros(script.content, macros);
-    if (match && (slotCounts.get(match[2]) ?? 0) > 1) {
-      content = content.slice(0, match.index) + 'const slot = ' + JSON.stringify(match[2] + ':' + script.id) + ';' +
-        content.slice(match.index + match[0].length);
-    }
-    const id = safeJsonForInlineScript(script.id);
-    const name = safeJsonForInlineScript(script.name);
-    let resolver = '__tavernImport';
-    while (content.includes(resolver)) resolver += '_';
-    const body = sanitizeHelperScriptForInlineStage(content, resolver);
-    tags.push(
-      `<script>window.__TAVERN_CURRENT_SCRIPT__ = ${name}; window.__TAVERN_CURRENT_SCRIPT_ID__ = ${id};</script>`,
-      `<script>
-(async function(){
-  const getScriptId = () => ${id};
-  const getScriptName = () => ${name};
-  const getScriptInfo = () => window.__tavernGetScriptInfo(${id});
-  const replaceScriptInfo = (info) => window.__tavernReplaceScriptInfo(${id}, info);
-  const getButtonEvent = (name) => window.__tavernGetButtonEvent(${id}, name);
-  const getScriptButtons = () => window.__tavernGetScriptButtons(${id});
-  const replaceScriptButtons = (buttons) => window.__tavernReplaceScriptButtons(${id}, buttons);
-  const appendInexistentScriptButtons = (buttons) => window.__tavernAppendInexistentScriptButtons(${id}, buttons);
-  const updateScriptButtonsWith = (updater) => window.__tavernUpdateScriptButtonsWith(${id}, updater);
-  const { eventOn, eventOnButton, eventOnce, eventMakeFirst, eventMakeLast, $, jQuery } = window.__tavernScriptCallbacks(${name}, ${id});
-  const TavernHelper = Object.assign(Object.create(window.TavernHelper), {
-    getScriptId, getScriptName, getScriptInfo, replaceScriptInfo, getButtonEvent, getScriptButtons, replaceScriptButtons, appendInexistentScriptButtons, updateScriptButtonsWith,
-    eventOn, eventOnButton, eventOnce, eventMakeFirst, eventMakeLast,
-  });
-  ${body.includes(resolver + '(') ? 'const ' + resolver + ' = ' + INLINE_HELPER_MODULE_RESOLVER + ';' : ''}
-  try {
-${body}
-  } catch (e) { window.__tavernReportScriptError(${name}, e); }
-})();
-</script>`,
-      "<script>window.__TAVERN_CURRENT_SCRIPT__ = ''; window.__TAVERN_CURRENT_SCRIPT_ID__ = '';</script>",
-    );
-  }
-  return tags.join('\n');
-}
-
-export function buildHelperScriptsStageHtml(
-  scripts: InlineHelperScript[],
-  macros?: HelperStageMacroOptions,
-): string {
-  return `<div id="tavern-helper-stage" style="min-height:1px;position:relative;"></div>\n${buildInlineHelperTags(scripts, macros)}`;
 }
 
 // Keep imports native, including Blob modules (exports, top-level await and URL revocation).
@@ -1479,11 +535,14 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       if (typeof prop !== 'string') return true;
       return !prop.startsWith('__TAVERN_') && !prop.startsWith('__tavern');
     }
-    parentProxy = new Proxy(originalParent, {
-      get(target, prop) {
+    // 脚本可能在异步初始化后才导出 API，届时当前脚本 ID 已清空。
+    // 以写入时使用的窗口代理识别来源，所有代理仍共用监听器与卸载记录。
+    const scriptParentIds = new WeakMap();
+    const parentWindowHandler = {
+      get(target, prop, receiver) {
         if (prop === '__tavernRawTarget') return target;
         if ((prop === 'parent' || prop === 'window' || prop === 'self' || prop === 'top' || prop === 'globalThis') && canOverrideProxyGet(target, prop)) {
-          return parentProxy;
+          return scriptParentIds.has(receiver) ? receiver : parentProxy;
         }
         if (prop === 'document' && canOverrideProxyGet(target, prop)) {
           return parentDocumentProxy;
@@ -1501,7 +560,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         }
         const val = Reflect.get(target, prop, target);
         if (typeof val === 'function') {
-          if (!canOverrideProxyGet(target, prop)) return val;
+          // 助手会用严格相等判断自己的拦截器是否安装成功。再包一层会让它重复安装，
+          // 其它扩展接管 fetch 后，旧拦截器仍会处理同一请求。
+          if (recordedParentWrites.get(prop)?.assignedFunctions?.has(val) || !canOverrideProxyGet(target, prop)) return val;
           let wrapped = parentWinFnCache.get(val);
           if (!wrapped) {
             const isJq = prop === '$' || prop === 'jQuery';
@@ -1509,7 +570,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
             const isRemoveListener = prop === 'removeEventListener';
             wrapped = new Proxy(val, {
               apply(rawFn, thisArg, args) {
-                const effectiveThis = (thisArg === parentProxy || thisArg == null) ? target : thisArg;
+                const effectiveThis = (thisArg === parentProxy || scriptParentIds.has(thisArg) || thisArg == null) ? target : thisArg;
                 if (isJq && args.length > 0) {
                   const nextArgs = args.slice();
                   nextArgs[0] = unwrapProxyArg(nextArgs[0]);
@@ -1533,11 +594,17 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         }
         return val;
       },
-      set(target, prop, value) {
+      set(target, prop, value, receiver) {
         if (shouldTrackParentWrite(prop)) {
           if (window.__tavernPagehideDispatched) {
             if (value !== undefined && value !== null && value !== false) {
-              recordedParentWrites.delete(prop);
+              // 脚本主动还原 fetch 等函数时，保存的是代理。将代理留在宿主会引用已卸载的 iframe。
+              const record = recordedParentWrites.get(prop);
+              const original = record?.originalValue;
+              if (scriptParentIds.has(receiver) && parentWinFnCache.get(original) === value) value = original;
+              // 两个助手依次包装同一函数时，后卸载的助手可能只还原到上一层。
+              // 保留这条记录，让最终清理继续恢复宿主原函数。
+              if (!record?.assignedFunctions?.has(value)) recordedParentWrites.delete(prop);
             }
           } else if (!recordedParentWrites.has(prop)) {
             let exists = false;
@@ -1549,7 +616,15 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
             recordedParentWrites.set(prop, { exists, originalValue });
           }
         }
-        return Reflect.set(target, prop, value, target);
+        const written = Reflect.set(target, prop, value, target);
+        const record = recordedParentWrites.get(prop);
+        if (written && record) {
+          if (typeof value === 'function') (record.assignedFunctions ??= new WeakSet()).add(value);
+          const scriptId = scriptParentIds.get(receiver);
+          record.hostExport = scriptId && window.__TAVERN_SCRIPT_REGISTRY__?.get(scriptId)?.allowHostExport === true
+            ? { scriptId, value } : undefined;
+        }
+        return written;
       },
       deleteProperty(target, prop) {
         if (shouldTrackParentWrite(prop) && !window.__tavernPagehideDispatched && !recordedParentWrites.has(prop)) {
@@ -1561,12 +636,27 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
           } catch {}
           recordedParentWrites.set(prop, { exists, originalValue });
         }
-        return Reflect.deleteProperty(target, prop);
+        const removed = Reflect.deleteProperty(target, prop);
+        const record = recordedParentWrites.get(prop);
+        if (removed && record) record.hostExport = undefined;
+        return removed;
       },
       has(target, prop) {
         return Reflect.has(target, prop);
       },
-    });
+    };
+    parentProxy = new Proxy(originalParent, parentWindowHandler);
+    window.__tavernScriptHostWindow = function() {
+      const id = window.__TAVERN_CURRENT_SCRIPT_ID__;
+      if (!isStageAlive() || window.__TAVERN_SCRIPT_REGISTRY__?.get(id)?.useHostWindow !== true) return;
+      const view = new Proxy(originalParent, parentWindowHandler);
+      scriptParentIds.set(view, id);
+      return view;
+    };
+    window.__tavernGetScriptHostExport = function(scriptId, key) {
+      const item = recordedParentWrites.get(key)?.hostExport;
+      if (item && item.scriptId === scriptId && isStageAlive()) return item.value;
+    };
     try {
       Object.defineProperty(window, 'parent', {
         get: () => parentProxy,
@@ -1611,6 +701,11 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       recordedParentListeners.length = 0;
       for (const [prop, record] of recordedParentWrites.entries()) {
         try {
+          // 别覆盖助手挂载后由宿主或其他扩展接管的函数。
+          if (record.assignedFunctions) {
+            const current = Object.getOwnPropertyDescriptor(originalParent, prop)?.value;
+            if (typeof current === 'function' && !record.assignedFunctions.has(current)) continue;
+          }
           if (record.exists) {
             Reflect.set(originalParent, prop, record.originalValue, originalParent);
           } else {
@@ -1754,6 +849,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     if (chatId !== nextId && ${Boolean(opts.helperRuntime)}) {
       pendingHelperSend?.finish(false);
       clearVirtualComposerInput();
+      if (CHAT.some(row => row?.__pendingUser)) window.__tavernGenerationBridge?.cancel();
     }
     chatId = nextId;
   }
@@ -1769,6 +865,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     }
   }
   const LISTENERS = new Map();
+  const getRequestHeaders = ${getRequestHeaders.toString()};
   const apiRequests = new Map();
   const rawDocBaseUri = (typeof document !== 'undefined' && document && typeof document.baseURI === 'string')
     ? document.baseURI
@@ -1875,6 +972,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
           if (parsedUrl.origin === sandboxBaseParsed.origin || parsedUrl.origin === 'https://tavern.local') {
             pathOnly = parsedUrl.pathname;
           }
+        }
+        if (pathOnly === '/csrf-token' && String(init?.method ?? input?.method ?? 'GET').toUpperCase() === 'GET') {
+          return Promise.resolve(Response.json({ token: getRequestHeaders()['X-CSRF-Token'] }));
         }
         if (
           pathOnly.startsWith('/api/') &&
@@ -2312,7 +1412,15 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         filter: typeof item.filter === 'function' ? item.filter : null,
       });
     }
-    return { uninject: () => uninjectPrompts(ids) };
+    const handle = { uninject: () => uninjectPrompts(ids) };
+    // 插件停用时只撤销自己的注入。后来的助手可能已用同一 id 更新了提示词。
+    const owned = ids.map(id => [id, INJECTED_PROMPTS.get(id)]);
+    Object.defineProperty(handle, 'releaseManaged', { value: () => {
+      for (const [id, prompt] of owned) {
+        if (INJECTED_PROMPTS.get(id) === prompt) INJECTED_PROMPTS.delete(id);
+      }
+    } });
+    return handle;
   }
   function uninjectPrompts(ids){
     if (!Array.isArray(ids)) return;
@@ -2439,6 +1547,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         widgetId: WID,
         type: 'tavern:updateScopedVars',
         scope: scope,
+        target: scope === 'chat' || scope === 'script' ? statWriteScope() : undefined,
         scriptId: scriptId,
         data: cloneDeep(data || {}),
       }, '*');
@@ -2447,7 +1556,6 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   }
   // #19 message-level fields are transient. Scope to this chat, stable turn and swipe,
   // never to an index alone (rollback can reuse an index for a different turn).
-  const ROW_EXTRAS_CHAT_KEY = '__tavern_row_extras__';
   const localExtras = new Map();
   const wrapperKeys = new Set(['stat_data', 'display_data', 'delta_data', 'initialized_lorebooks', 'schema']);
   function extrasKey(row){
@@ -2455,6 +1563,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     if (!target) return row;
     return JSON.stringify([target.kind, target.turnId, row.swipe_id ?? 0]);
   }
+  const ROW_EXTRAS_CHAT_KEY = '__tavern_row_extras__';
   function storeExtras(row, value){
     const extras = parentContext()?.rowExtras ?? localExtras;
     const key = extrasKey(row);
@@ -3571,6 +2680,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       strategy: Object.assign({ type: constant ? 'constant' : 'selective', keys: keys, keys_secondary: { logic: 'and_any', keys: secondaryKeys } }, obj.strategy || {}),
     });
   }
+  ${legacyLorebookScript}
   function getWorldbookNames(){
     return WORLDBOOK_NAMES.slice();
   }
@@ -3905,24 +3015,15 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     }
     return count > 0;
   }
-  async function saveChat(){
-    const hostSave = parentContext()?.saveChat;
-    if (typeof hostSave === 'function') {
-      await hostSave();
-      return true;
-    }
-    await requestHelperControl('saveChat', {}).catch(() => {});
-    return true;
+  async function saveThroughHost(conditional){
+    const ctx = parentContext();
+    const hostSave = (conditional && ctx?.saveChatConditional) || ctx?.saveChat;
+    if (typeof hostSave === 'function') return (await hostSave()) !== false;
+    const receipt = await requestHelperControl('saveChat', {});
+    return receipt.saved === true;
   }
-  async function saveChatConditional(){
-    const hostSave = parentContext()?.saveChatConditional || parentContext()?.saveChat;
-    if (typeof hostSave === 'function') {
-      await hostSave();
-      return true;
-    }
-    await requestHelperControl('saveChat', {}).catch(() => {});
-    return true;
-  }
+  function saveChat(){ return saveThroughHost(false); }
+  function saveChatConditional(){ return saveThroughHost(true); }
   async function deleteLastMessage(){
     const lastId = getLastMessageId();
     if (typeof lastId === 'number' && lastId > 0) {
@@ -4362,9 +3463,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     deletePreset,
     renamePreset,
     getLorebookEntries: getWorldbook,
-    setLorebookEntries: replaceWorldbook,
-    createLorebookEntries: createWorldbookEntries,
-    deleteLorebookEntries: deleteWorldbookEntries,
+    setLorebookEntries,
+    createLorebookEntries,
+    deleteLorebookEntries,
     registerVariableSchema: registerVariableSchemaUiOnly,
     registerMvuSchema: registerVariableSchemaUiOnly,
     getScriptId,
@@ -4385,7 +3486,6 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   }
   const eventTypes = ${safeJsonForInlineScript(ST_EVENT_TYPES)};
   const eventSource = { on: eventOn, once: eventOnce, makeFirst: eventMakeFirst, makeLast: eventMakeLast, off: eventRemoveListener, removeListener: eventRemoveListener, emit: eventEmit, emitAndWait: eventEmitAndWait };
-  const getRequestHeaders = () => ({ 'Content-Type': 'application/json' });
   const fallbackSettings = {
     regexBinding: {},
     variables: { global: {} },
@@ -5696,9 +4796,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   window.deletePreset = deletePreset;
   window.renamePreset = renamePreset;
   window.getLorebookEntries = getWorldbook;
-  window.setLorebookEntries = replaceWorldbook;
-  window.createLorebookEntries = createWorldbookEntries;
-  window.deleteLorebookEntries = deleteWorldbookEntries;
+  window.setLorebookEntries = setLorebookEntries;
+  window.createLorebookEntries = createLorebookEntries;
+  window.deleteLorebookEntries = deleteLorebookEntries;
   window.getScriptId = getScriptId;
   window.getScriptName = getScriptName;
   Object.assign(window, { getScriptInfo, replaceScriptInfo, getButtonEvent, getScriptButtons, replaceScriptButtons, appendInexistentScriptButtons, updateScriptButtonsWith, getRequestHeaders });
@@ -5743,6 +4843,33 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   } catch { /* Opaque floor frames use their own worldbook bridge. */ }
 
   let activeGenAbort = null;
+  function clearPendingGenerationUser(){
+    for (let i = CHAT.length - 1; i >= 0; i--){
+      if (CHAT[i] && CHAT[i].__pendingUser) CHAT.splice(i, 1);
+    }
+    LAST_MESSAGE_ID = CHAT.length > 0 ? (Number(CHAT[CHAT.length - 1].message_id) || 0) : 0;
+  }
+  function beginGenerationUser(userText){
+    clearPendingGenerationUser();
+    const nextId = CHAT.length > 0 ? LAST_MESSAGE_ID + 1 : 0;
+    CHAT.push({
+      message_id: nextId, name: USER, role: 'user', is_user: true, is_system: false,
+      is_hidden: false, mes: userText, message: userText, __pendingUser: true,
+    });
+    LAST_MESSAGE_ID = nextId;
+    return getLastMessageId();
+  }
+  // On a mixed turn the host owns dispatch. Only call local listeners here, never
+  // emitPairAndWait, which would also run every extension listener a second time.
+  if (IS_HELPER_RUNTIME) window.__tavernGenerationBridge = {
+    begin: beginGenerationUser,
+    emit: (event, ...args) => emitLocalAsync(event, args),
+    prompts: resolveActiveInjectedPrompts,
+    cancel(){
+      if (activeGenAbort) activeGenAbort.abort();
+      clearPendingGenerationUser();
+    }
+  };
   function isHostMessageSource(src) {
     return src === originalParent || src === window.parent || src === window;
   }
@@ -5806,24 +4933,11 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         activeGenAbort = controller;
         (async function(){
           try {
-            // Strip any stale pending user placeholder from an earlier cancelled send
-            for (let i = CHAT.length - 1; i >= 0; i--){
-              if (CHAT[i] && CHAT[i].__pendingUser) CHAT.splice(i, 1);
-            }
-            const nextId = CHAT.length > 0 ? (Number(CHAT[CHAT.length - 1].message_id) || 0) + 1 : 0;
-            CHAT.push({
-              message_id: nextId,
-              name: USER,
-              role: 'user',
-              is_user: true,
-              is_system: false,
-              is_hidden: false,
-              mes: userText,
-              message: userText,
-              __pendingUser: true,
-            });
-            LAST_MESSAGE_ID = nextId;
-            const userChatIndex = getLastMessageId();
+            // 混合路径在宿主记录事件。纯助手路径在实际调用前通知，监听器挂起时也能定位阶段。
+            const reportStage = stage => {
+              originalParent.postMessage({ widgetId: WID, type: 'tavern:prepareGenerationStage', preparationId: reqId, stage }, '*');
+            };
+            const userChatIndex = beginGenerationUser(userText);
             const options = {
               automatic_trigger: false,
               quiet_prompt: false,
@@ -5832,6 +4946,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
             };
             await emitPairAndWait(tavern_events.MESSAGE_SENT, eventTypes.MESSAGE_SENT, userChatIndex);
             await emitPairAndWait(tavern_events.USER_MESSAGE_RENDERED, eventTypes.USER_MESSAGE_RENDERED, userChatIndex);
+            reportStage(eventTypes.GENERATION_STARTED);
             await emitPairAndWait(tavern_events.GENERATION_STARTED, eventTypes.GENERATION_STARTED, genType, options, false);
             await emitPairAndWait(tavern_events.GENERATION_AFTER_COMMANDS, eventTypes.GENERATION_AFTER_COMMANDS, genType, options, false);
             const prompts = await resolveActiveInjectedPrompts();
@@ -5842,8 +4957,10 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
               const originals = new Map(chat.map(message => [message, { ...message }]));
               const priorMessages = Array.from(originals.values());
               const payload = { chat, dryRun: false };
+              reportStage(eventTypes.CHAT_COMPLETION_PROMPT_READY);
               await emitPairAndWait(tavern_events.CHAT_COMPLETION_PROMPT_READY, eventTypes.CHAT_COMPLETION_PROMPT_READY, payload);
               const request = { type: genType, messages: payload.chat };
+              reportStage(eventTypes.CHAT_COMPLETION_SETTINGS_READY);
               await emitPairAndWait(tavern_events.CHAT_COMPLETION_SETTINGS_READY, eventTypes.CHAT_COMPLETION_SETTINGS_READY, request);
               if (!controller?.signal.aborted) {
                 for (const [index, message] of request.messages.entries()) {
@@ -5911,7 +5028,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     }
     if (msg.type === 'tavern:chatChanged') {
       localExtras.clear();
-      SCOPED_VARS.chat = {};
+      SCOPED_VARS.chat = msg.variables && typeof msg.variables === 'object' ? cloneDeep(msg.variables) : {};
       switchHelperChat(msg.chatId || 'default');
       emitLocal(tavern_events.CHAT_CHANGED, [chatId]);
       return;
@@ -5947,12 +5064,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       if (typeof msg.activeGreetingIndex === 'number') writeGreetingIndex = msg.activeGreetingIndex;
       // P1-1: Sync latest turn into mutable CHAT & LAST_MESSAGE_ID before firing turn events
       const hadPendingUser = CHAT.some(function(m){ return Boolean(m && m.__pendingUser); });
-      if (hadPendingUser && (msg.turnCountChanged || msg.latestTurn)) {
-        for (let i = CHAT.length - 1; i >= 0; i--){
-          if (CHAT[i] && CHAT[i].__pendingUser) CHAT.splice(i, 1);
-        }
-        LAST_MESSAGE_ID = CHAT.length > 0 ? (Number(CHAT[CHAT.length - 1].message_id) || 0) : 0;
-      }
+      if (hadPendingUser && (msg.turnCountChanged || msg.latestTurn)) clearPendingGenerationUser();
       const prevLastId = LAST_MESSAGE_ID;
       let rolledBack = false;
       if (msg.latestTurn && typeof msg.latestTurn === 'object' && typeof msg.latestTurn.index === 'number') {

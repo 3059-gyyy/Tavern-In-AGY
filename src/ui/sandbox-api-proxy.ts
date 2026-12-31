@@ -32,7 +32,8 @@ interface CompletionBody {
   usage?: unknown;
 }
 
-/** Also inlined into srcDoc. Keep the factory self-contained and free of module references. */
+// buildSandboxedSrcDoc 用 createChatApiFetch.toString() 把这个函数单独放进 iframe。
+// 提取到模块作用域的函数在面板里可用，在卡片里会找不到。依赖应从参数传入或定义在函数内部。
 export function createChatApiFetch(nativeFetch: typeof fetch, proxy: SandboxApiProxy, baseUrl: string): typeof fetch {
   return async function(input, init) {
     const request = typeof input === 'object' && 'url' in input ? input : undefined;

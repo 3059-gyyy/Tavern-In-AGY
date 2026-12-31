@@ -1,9 +1,13 @@
+import { runHookProcess } from './hook-process.js';
 import { isDirectMain } from './is-direct-main.js';
 import { activePersonaSignature, readTurnPersona } from '../core/user-personas.js';
-import { formatTurnHandoff, formatWriterDispatch } from '../core/story-turn-handoff.js';
+import { clearStagedSubmission, formatTurnHandoff, formatWriterDispatch } from '../core/story-turn-handoff.js';
+import { isFreshSubmission, matchesPromptSnapshot } from './submission-scope.js';
+import { layoutExtensionPrompts } from '../core/extension-prompt-layout.js';
 import { TavernStorage } from '../core/storage.js';
 import { assembleSessionStart, splitIntoInjectChunks } from '../core/prompt-assembler.js';
 import { hasEjsInAssets, initEjsSandbox } from '../core/ejs-engine.js';
+import { pairedSpans } from '../core/st-history.js';
 import { resolveRegexScripts } from '../core/regex-engine.js';
 import { buildStoryInput } from '../core/story-input.js';
 import { StoryLogStore, countHistoryMessages, resolveStoryKey } from '../core/story-log.js';
@@ -20,11 +24,10 @@ import {
   loadActiveTableDbLorebook,
 } from './table-db-runner.js';
 import { readRecentTranscriptTexts } from './transcript-reader.js';
-import { computeLeaseContentKey, computeLeaseSignature, computeServedFloorsHash, computeStaticPromptDigest, constantEntryToken } from '../core/writer-lease.js';
+import { computeLeaseContentKey, computeLeaseSignature, computeServedFloorsHash, computeStaticPromptDigest, constantEntryToken, resolveLeaseAgents } from '../core/writer-lease.js';
 import { formatDirectorLedgerText } from '../core/story-director.js';
 import {
   resolvePeriodicAnalyzerConfig,
-  resolvePlotPlannerConfig,
   resolveTableDatabaseConfig,
   type Lorebook,
   type ScriptInjectedPrompt,
@@ -40,15 +43,8 @@ export interface SessionStartInput {
 }
 
 export interface HookOutput {
+  terminationBehavior?: 'terminate';
   injectSteps?: Array<{ systemMessage: { systemMessage: string } }>;
-}
-
-async function readStdin(): Promise<string> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of process.stdin) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-  }
-  return Buffer.concat(chunks).toString('utf8');
 }
 
 export function handleSessionStart(
@@ -73,6 +69,7 @@ export function handleSessionStart(
   const session = storage.getSession(convId);
   // Sync latest live state & MVU statData written by MCP server ('default' shared store)
   let pendingDirectorInput = '';
+  let writerInput: string | undefined;
   let turnId: string | undefined;
   let hostBoundWriter = false;
   let scriptInjectedPrompts: ScriptInjectedPrompt[] | undefined;
@@ -85,9 +82,7 @@ export function handleSessionStart(
   // In Director Mode, only the freshly spawned story-writer subagent unlocks when PreInvocation
   // (after verifying rpModeActive) has promoted pendingDirectorInput within the last 5 minutes.
   // Unrelated windows or subagents never unlock from stagedSidePaneInput alone.
-  const hasFreshDirectorInput =
-    Boolean(shared.pendingDirectorInput) &&
-    Date.now() - (shared.pendingDirectorInputAt ?? 0) <= 300_000;
+  const hasFreshDirectorInput = Boolean(shared.pendingDirectorInput) && isFreshSubmission(shared.pendingDirectorInputAt);
   const pendingForkPeek = storage.peekPendingFork();
   const hasMatchingPendingFork = Boolean(pendingForkPeek && pendingForkPeek.cardId === card.id);
 
@@ -164,7 +159,7 @@ export function handleSessionStart(
               personaKey: `${config.userName}|${config.userPersona}`,
               presetId: config.activePresetId ?? '',
               contextEpoch: leaseSession.storyContextEpoch ?? 0,
-              extra: resolvePlotPlannerConfig(config.plotPlanner).subagentModel ?? 'inherit',
+              extra: resolveLeaseAgents(config).plannerKey,
               contentKey: computeLeaseContentKey({ card, preset, lorebooks }),
             }),
             servedFloorsHash: computeServedFloorsHash([], 0),
@@ -186,16 +181,22 @@ export function handleSessionStart(
     }
   }
 
+  const storyLog = new StoryLogStore(storage.rootDir);
   if (config.directorMode) {
-    if (!hasFreshDirectorInput) {
-      if (shared.pendingDirectorInput || shared.pendingDirectorScriptPrompts) {
+    const scope = shared.pendingDirectorPromptScope;
+    if (!hasFreshDirectorInput || (scope && (scope.submissionId !== shared.activeSubmissionId ||
+        scope.text !== shared.pendingDirectorInput || !matchesPromptSnapshot(config, storyLog, scope)))) {
+      if (shared.pendingDirectorInput || shared.pendingDirectorScriptPrompts || scope?.writerInput) {
         if (shared.pendingDirectorInput && shared.pendingDirectorInput === shared.lastUserInputForCommit) {
           shared.lastUserInputForCommit = undefined;
+          shared.writerInputReplaced = undefined;
           shared.lastTurnPersona = undefined;
         }
         shared.pendingDirectorInput = undefined;
         shared.pendingDirectorInputAt = undefined;
         shared.pendingDirectorScriptPrompts = undefined;
+        shared.pendingDirectorPromptScope = undefined;
+        if (scope && scope.submissionId === shared.stagedSubmissionId) clearStagedSubmission(shared);
         storage.saveSession(shared);
       }
       // If the user just clicked "Fork Branch" into a new conversation, bind this window to RP mode
@@ -221,6 +222,9 @@ export function handleSessionStart(
         trimmedInput === formatWriterDispatch(id, 'plain_text_stop_hook'));
     if (hasMarker && !matchesCurrentDispatch) return {};
     if (session.isWriterSubagent) return {};
+    // 老宿主只传派发标记，新宿主可能只传根会话。无关窗口不能提前取走替换文本。
+    if (scope?.writerInput && !matchesCurrentDispatch &&
+        (!rootId || !originId || shared.writerLease?.pendingReuseTurnId === id)) return {};
     pendingDirectorInput = shared.pendingDirectorInput!;
     const dispatchedPersona = pendingDirectorInput === shared.lastUserInputForCommit
       ? readTurnPersona(shared, resolveStoryKey(card.id, config.activeChatSlots?.[card.id])) : undefined;
@@ -239,32 +243,30 @@ export function handleSessionStart(
       }
       config = { ...config, userName: dispatchedPersona.userName, userPersona: dispatchedPersona.userPersona };
     }
+    writerInput = scope?.writerInput;
     scriptInjectedPrompts = shared.pendingDirectorScriptPrompts;
     shared.pendingDirectorInput = undefined;
     shared.pendingDirectorInputAt = undefined;
-    shared.stagedSidePaneInput = undefined;
-    shared.stagedSidePaneInputAt = undefined;
-    shared.stagedSubmissionId = undefined;
-    shared.stagedPaneId = undefined;
-    shared.stagedCompanionId = undefined;
+    if (shared.activeSubmissionId === shared.stagedSubmissionId) clearStagedSubmission(shared);
     shared.pendingDirectorScriptPrompts = undefined;
-    shared.stagedScriptPrompts = undefined;
-    shared.stagedScriptPromptsAt = undefined;
+    shared.pendingDirectorPromptScope = undefined;
     storage.saveSession(shared);
     session.isWriterSubagent = true;
   } else {
     const hasFreshStagedPrompts =
       Array.isArray(shared.stagedScriptPrompts) &&
       shared.stagedScriptPrompts.length > 0 &&
-      Date.now() - (shared.stagedScriptPromptsAt ?? 0) <= 300_000;
-    if (config.statelessPerTurn && hasFreshStagedPrompts) {
+      isFreshSubmission(shared.stagedScriptPromptsAt);
+    // SessionStart 可能在无关窗口先到，且没有本轮原始输入。带提交标识的注入由 PreInvocation 核验并消费。
+    const consumeStateless = config.statelessPerTurn && !shared.stagedScriptPromptScope;
+    if (consumeStateless && hasFreshStagedPrompts) {
       scriptInjectedPrompts = shared.stagedScriptPrompts;
     }
     if (
       shared.pendingDirectorInput ||
       shared.stagedSidePaneInput ||
       shared.pendingDirectorScriptPrompts ||
-      (config.statelessPerTurn && (shared.stagedScriptPrompts || shared.stagedScriptPromptsAt))
+      (consumeStateless && (shared.stagedScriptPrompts || shared.stagedScriptPromptsAt))
     ) {
       shared.pendingDirectorInput = undefined;
       shared.pendingDirectorInputAt = undefined;
@@ -274,7 +276,8 @@ export function handleSessionStart(
       shared.stagedPaneId = undefined;
       shared.stagedCompanionId = undefined;
       shared.pendingDirectorScriptPrompts = undefined;
-      if (config.statelessPerTurn) {
+      shared.pendingDirectorPromptScope = undefined;
+      if (consumeStateless) {
         shared.stagedScriptPrompts = undefined;
         shared.stagedScriptPromptsAt = undefined;
       }
@@ -302,7 +305,6 @@ export function handleSessionStart(
     : null;
 
   // Always auto-resume existing story turns for the active card (or pending fork if staged)
-  const storyLog = new StoryLogStore(storage.rootDir);
   const activeRegexScripts = resolveRegexScripts(storage.getGlobalRegexScripts(), preset, card);
   const resumeDepthOffset = pendingDirectorInput ? 1 : 0;
   // Peek before consuming: a fork staged for a DIFFERENT card must stay on disk so switching back
@@ -322,11 +324,16 @@ export function handleSessionStart(
   const { userInput, history, scanMessages: recentTurnTexts } = buildStoryInput(
     turns, pendingDirectorInput || '', config, card, storyKeyForAnalysis,
   );
-  const resumedStoryBlock = storyLog.formatForForkResume(
+  session.sessionStartHasHiddenTurns = history.length !== turns.length;
+  const sameSlot = !pendingFork || pendingFork.storyKey === storyKeyForAnalysis;
+  const paired = pairedSpans(config, sameSlot ? shared.scopedVariables : undefined, storyKeyForAnalysis,
+    turns, scriptInjectedPrompts);
+  const resumedStoryBlock = (depthPrompts: { depth: number; text: string }[]) => storyLog.formatForForkResume(
     history,
     card.name,
     config.legacyUserName || config.userName || 'User',
-    { maxContextTokens: 150_000, memoryPlugin: config.memoryPlugin, depthOffset: resumeDepthOffset },
+    { maxContextTokens: 150_000, memoryPlugin: config.memoryPlugin, pairedSpans: paired.spans,
+      depthOffset: resumeDepthOffset, depthPrompts },
     activeRegexScripts,
   );
 
@@ -349,6 +356,7 @@ export function handleSessionStart(
           lorebooks: mergedBooks.lorebooks,
           promoted: pendingPlotPlan.promotedLore,
           scanMessages: recentTurnTexts,
+          injectedText: layoutExtensionPrompts(scriptInjectedPrompts).scanText,
         })
       : null;
   const effectiveLorebooks = [tableDbLorebook, promotedLorebook].reduce<Lorebook[]>(
@@ -365,6 +373,7 @@ export function handleSessionStart(
     resumedStoryBlock,
     recentTurnTexts,
     currentUserInput: userInput || undefined,
+    writerInput,
     scriptInjectedPrompts,
     plotPlanText: pendingPlotPlan?.planText,
     directorLedgerText: formatDirectorLedgerText(storage.getStoryDirectorState(storyKeyForAnalysis)),
@@ -411,11 +420,12 @@ export function handleSessionStart(
         personaKey: `${config.userName}|${config.userPersona}`,
         presetId: preset?.id ?? '',
         contextEpoch: leaseSession.storyContextEpoch ?? 0,
-        extra: config.writerModel ?? '',
+        extra: resolveLeaseAgents(config).writerKey,
         contentKey: computeLeaseContentKey({ card, preset, lorebooks }),
       }),
       servedFloorsHash: computeServedFloorsHash(existingTurns, servedFloor),
       seenLorebookKeys: [...bundle.triggeredLorebookKeys, ...dynamicConstKeys],
+      pairedPromptDigest: paired.delivered,
       staticPromptDigest: computeStaticPromptDigest(config),
       servedFloor,
       spawnedAt: Date.now(),
@@ -450,7 +460,7 @@ export function handleSessionStart(
     (config.writerCommitMode ?? 'plain_text_stop_hook') === 'plain_text_stop_hook' &&
     Boolean(session.isWriterSubagent);
   const handoff = plainTextStopMode
-    ? '[Plain-Text Stop-Hook Delivery Mode Active] Override any default instruction to call `story_commit_turn`. Do NOT call `story_commit_turn` or any other tool in this turn. Keep internal thinking brief (key outline only) and output the complete story turn—including all preset/card tags, `<update>`, `<StatusPlaceHolderImpl/>`, `<memory_summary>`, and prose—directly as normal plain-text assistant output. A local Stop hook will automatically commit your reply to the side-pane and prompt you for a 1-line receipt.'
+    ? '[Plain-Text Stop-Hook Delivery Mode Active] Override any default instruction to call `story_commit_turn`. Do NOT call `story_commit_turn` or any other tool in this turn. Keep internal thinking brief (key outline only) and output the complete story turn—including all preset/card tags, `<update>`, `<StatusPlaceHolderImpl/>`, any preset-defined summary tags, and prose—directly as normal plain-text assistant output. A local Stop hook will automatically commit your reply to the side-pane and prompt you for a 1-line receipt.'
     : turnId
       ? hostBoundWriter
         ? `The host normally attaches this turn ID. Omit it on the first tool call. Only if the hook was unavailable and this exact turn is still active, use its fixed fallback: ${turnId}. Do not retry a stale reply.`
@@ -489,18 +499,9 @@ async function warmupEjsIfNeeded(storage: TavernStorage): Promise<void> {
   }
 }
 
-async function main(): Promise<void> {
-  const raw = (await readStdin()).trim();
-  const payload: SessionStartInput = raw ? JSON.parse(raw) : {};
-  const storage = new TavernStorage();
-  await warmupEjsIfNeeded(storage);
-  const result = handleSessionStart(payload, storage);
-  process.stdout.write(JSON.stringify(result));
-}
-
 if (isDirectMain(import.meta.url)) {
-  main().catch(() => {
-    // Never crash the agent loop on hook error; fail open cleanly
-    process.stdout.write(JSON.stringify({}));
+  void runHookProcess<SessionStartInput>('SessionStart', async (payload, storage) => {
+    await warmupEjsIfNeeded(storage);
+    return handleSessionStart(payload, storage);
   });
 }

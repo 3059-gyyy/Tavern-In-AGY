@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { clearStagedSubmission } from '../core/story-turn-handoff.js';
 import {
   extractCardAnalyzerConfig,
   resolveActiveAnalyzerPreset,
@@ -1315,9 +1316,9 @@ export async function runManualAnalyzerTasks(
   shared.analyzerDispatchCount = 0;
   shared.pendingDirectorInput = undefined;
   shared.pendingDirectorInputAt = undefined;
-  shared.stagedSidePaneInput = undefined;
-  shared.stagedSidePaneInputAt = undefined;
+  clearStagedSubmission(shared);
   shared.pendingDirectorScriptPrompts = undefined;
+  shared.pendingDirectorPromptScope = undefined;
   storage.saveSession(shared);
 
   return {

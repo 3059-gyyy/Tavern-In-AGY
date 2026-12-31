@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,6 +16,7 @@ import { handlePreToolUse } from '../src/agy/hook-pre-tool-use.js';
 import { handleStopHook } from '../src/agy/hook-stop.js';
 import { readLatestAssistantReplyFromTranscript } from '../src/agy/transcript-reader.js';
 import {
+  computeLeaseContentKey,
   computeLeaseSignature,
   computeServedFloorsHash,
   evaluateLease,
@@ -156,6 +158,7 @@ describe('writer and planner leases across turns', () => {
   let server: (typeof import('../src/agy/mcp-server.js'))['server'];
   const mainWindow = 'rp-window';
   const writerConv = 'sub-writer-1';
+  const switchPlanner = 'sub-plot-switch';
 
   const pre = (lastUserInput: string) =>
     handlePreInvocation({ conversationId: mainWindow, lastUserInput, invocationNum: 1 }, storage);
@@ -189,7 +192,7 @@ describe('writer and planner leases across turns', () => {
     // The lease measures the subagent's context in its host transcript, so give the fake
     // conversations a transcript inside a stubbed home directory.
     vi.stubEnv('USERPROFILE', homeDir);
-    for (const id of [mainWindow, writerConv]) {
+    for (const id of [mainWindow, writerConv, switchPlanner]) {
       const dir = path.join(homeDir, '.gemini', 'antigravity', 'brain', id, '.system_generated', 'logs');
       fs.mkdirSync(dir, { recursive: true });
       fs.writeFileSync(
@@ -224,6 +227,241 @@ describe('writer and planner leases across turns', () => {
     fs.rmSync(homeDir, { recursive: true, force: true });
   });
 
+  it.each(['Gemini Carbon (Low)', 'Gemini Neon (High)', 'Gemini 4 Neon (Extra High)', 'Gemini Helium (Low)'])(
+    'round-trips %s and retires the writer on a tier change', async model => {
+    expect(storage.getConfig().writerModel).toBe('inherit');
+    const select = (writerModel: string) => call('story_app_call', {
+      action: 'story_app_update_config', params: { writerModel },
+    });
+    await select(model);
+    expect(storage.getConfig().writerModel).toBe(model);
+    const first = markerOf('打开书本');
+    expect(first).toContain('Model=' + JSON.stringify(model));
+    const turnId = turnIdOf(first);
+    bootWriter(turnId);
+    await call('story_commit_turn', { turnId, narrative: '书中夹着一张纸。' });
+    await select('pro');
+    const next = markerOf('翻页');
+    expect(next).toContain('Turn Router · Replace');
+    expect(next).toContain('Model="pro"');
+    expect(next).not.toContain(model);
+  });
+
+  it.each(['', 'A'.repeat(81), 'bad\nname', 'x", Prompt="bad', 'invalid/path'])(
+    'rejects unsafe model input without changing settings (%s)', async writerModel => {
+    const result = await client.callTool({ name: 'story_app_call', arguments: {
+      action: 'story_app_update_config', params: { writerModel },
+    } });
+    expect(result.isError).toBe(true);
+    expect(storage.getConfig().writerModel).toBe('inherit');
+  });
+
+  const stageInput = async (text: string, writerInput?: string) => {
+    const submissionId = randomUUID();
+    const turnId = new StoryLogStore(dataDir).readTurns('hero').at(-1)?.turnId ?? null;
+    const result = await call('story_app_call', {
+      action: 'story_app_stage_director_input',
+      params: { text, writerInput, submissionId, expected: { cardId: 'hero', chatSlot: 'default', turnId } },
+    });
+    return { submissionId, signal: `第 #${result.nextTurnIndex} 楼 · 开始演绎 [${submissionId}]`, applied: result.writerInputApplied };
+  };
+
+it.each(['import', 'extension', 'none', 'pair'])('hydrates matching history via %s, preserving unrelated injections', async source => {
+    const app = (action: string, params: Record<string, unknown>) => call('story_app_call', { action, params });
+    const log = new StoryLogStore(dataDir);
+    const summary = 'Summary of the first two turns';
+    const metadata = { baibai_book: { summaries: [{ id: 'A', level: 1, childIds: ['a', 'b'], text: summary }] } };
+    const extra = (n: number) => ({
+      tavern_memory_summary: 'leaf-' + n + ' ' + 'word '.repeat(30),
+      bbs_leaf: { id: n === 1 ? 'a' : n === 2 ? 'b' : 'c' + n, text: 'leaf-' + n + ' ' + 'word '.repeat(30) },
+    });
+    await app('story_app_update_config', {
+      memoryPlugin: { enabled: true, pairedHistory: true, recentFullFloors: 2 },
+    });
+    const rows = [{ chat_metadata: source === 'import' ? metadata : {} }, { mes: '欢迎来到图书馆' },
+      ...Array.from({ length: 11 }, (_, i) => [
+        { is_user: true, mes: 'input-' + (i + 1) },
+        { mes: 'prose-' + (i + 1), extra: source === 'import' ? extra(i + 1) :
+          { tavern_memory_summary: extra(i + 1).tavern_memory_summary } },
+      ]).flat()];
+    await app('story_app_import_chat_history', { filename: 'history.jsonl', jsonText: rows.map(x => JSON.stringify(x)).join('\n') });
+    const scope = { cardId: 'hero', chatSlot: 'default' };
+    const preview = async () => (await app('story_app_preview_context', { ...scope, presetId: '' })).estimatedContextTokens;
+    const turns = log.readTurns('hero');
+    const original = log.getFileRevision('hero')!.revision;
+    if (source === 'pair') {
+      const before = await preview();
+      const jsonText = rows.map((row, i) => JSON.stringify(!i ? { chat_metadata: metadata } : i === 3 || i === 5
+        ? { ...row, is_system: true, extra: { ...extra((i - 1) / 2), bbs_hidden: true } } : row)).join('\n');
+      const pair = { storyKey: 'hero', revision: original, jsonText };
+      const failed = (params: object) => client.callTool({
+        name: 'story_app_call', arguments: { action: 'story_app_pair_history', params },
+      });
+      expect((await failed({ ...pair, revision: 'old' })).isError).toBe(true);
+      expect((await failed({ ...pair, storyKey: 'other' })).isError).toBe(true);
+      expect(await app('story_app_pair_history', pair)).toMatchObject({ matched: 1 });
+      const saved = await preview();
+      expect(saved).toBeLessThan(before);
+      expect((await failed({ ...pair, jsonText: jsonText.replace('input-1', 'edited') })).isError).toBe(true);
+      expect(await preview()).toBe(saved);
+      expect(log.readTurns('hero')).toEqual(turns);
+      expect(log.listSlots('hero')).toHaveLength(1);
+    }
+    if (source === 'extension') {
+      const before = await preview();
+      const messages = turns.slice(0, 2).map(t => ({
+        key: JSON.stringify(['assistant', t.turnId]), previous: null, value: { extra: extra(t.index) },
+      }));
+      await app('story_app_set_chat_variables', { ...scope, previous: {}, variables: {}, messages, pairRevision: original });
+      await app('story_app_set_chat_variables', {
+        ...scope, previous: {}, variables: {}, metadata: { previous: {}, value: metadata }, pairRevision: original,
+      });
+      expect(await preview()).toBeLessThan(before);
+    }
+    const prompt = { id: 'st:baibai_book_memory_history', native: true, position: 'in_chat', depth: 9999,
+      role: 'system' as const, content: 'Header\n【Day 1】' + summary + '\nFooter' };
+    const state = { ...prompt, id: 'st:baibai_book_memory_state', content: 'state text', depth: 1 };
+    const scripts = source === 'extension' ? [prompt, state] : [];
+    const marker = markerOf('继续');
+    const shared = storage.getSession('default');
+    shared.pendingDirectorScriptPrompts = scripts;
+    storage.saveSession(shared);
+    const boot = JSON.stringify(bootWriter(turnIdOf(marker)));
+    expect(boot.split(summary)).toHaveLength(source === 'none' ? 1 : 2);
+    expect(boot.includes('leaf-1 ')).toBe(source === 'none');
+    expect(boot).toContain('leaf-3 ');
+    expect(boot).toContain('prose-11');
+    expect(log.getFileRevision('hero')!.revision).toBe(original);
+    if (source === 'extension') {
+      expect(boot).toContain('state text');
+      const { buildTurnDelta, markTurnDeltaDelivered } = await import('../src/agy/turn-delta.js');
+      const next = storage.getSession('default');
+      next.pendingDirectorScriptPrompts = scripts;
+      storage.saveSession(next);
+      const delta = () => buildTurnDelta({ storage, storyKey: 'hero' })!.text;
+      expect(delta()).not.toContain(summary);
+      expect(delta()).toContain('state text');
+      const pairing = next.scopedVariables!.pairedHistoryByStoryKey!;
+      const originalBook = pairing.hero;
+      delete pairing.hero;
+      storage.saveSession(next);
+      expect(delta()).toContain(summary);
+      pairing.hero = originalBook;
+      next.pendingDirectorScriptPrompts = [{ ...prompt, content: 'updated summary' }, state];
+      storage.saveSession(next);
+      expect(delta()).toContain('updated summary');
+      markTurnDeltaDelivered(storage, buildTurnDelta({ storage, storyKey: 'hero' })!);
+      const back = storage.getSession('default');
+      back.pendingDirectorScriptPrompts = scripts;
+      storage.saveSession(back);
+      expect(delta()).toContain(summary);
+    }
+  });
+
+  it('gives only the writer a one-turn replacement, preserving original input for lore, choices and commits', async () => {
+    const log = new StoryLogStore(dataDir);
+    storage.saveCard({
+      ...storage.getCard('hero')!,
+      embeddedLorebook: {
+        id: 'book', name: '内嵌书', scanDepth: 4, tokenBudget: 4096, recursiveScanning: false,
+        maxRecursionSteps: 0, importedAt: new Date().toISOString(),
+        entries: ['原始钥匙', '原始门锁', '替换指令'].map((key, i) => ({
+          uid: String(i), keys: [key], secondaryKeys: [], selective: false, selectiveLogic: 0, constant: false,
+          enabled: true, order: i, position: 'after_char', comment: '线索', content: `线索编号-${i}`,
+        })),
+      },
+    });
+    const first = await stageInput('拿起原始钥匙', '替换指令甲');
+    expect(first.applied).toBe(true);
+    expect(storage.getSession('default').stagedSidePaneInput).toBe('拿起原始钥匙');
+    const dispatch = markerOf(first.signal);
+    expect(dispatch).not.toMatch(/原始钥匙|替换指令/);
+    const turnId = turnIdOf(dispatch);
+    expect(handleSessionStart({ conversationId: 'other' }, storage)).toEqual({});
+    expect((await call('story_get_state', { pullTurnContext: true })).turnDelta).toBeNull();
+    const fresh = JSON.stringify(bootWriter(turnId));
+    expect(fresh).toContain('替换指令甲');
+    expect(fresh).toContain('线索编号-0');
+    expect(fresh).not.toMatch(/原始钥匙|线索编号-2/);
+    await call('story_commit_turn', { turnId, narrative: '入门。', userMessage: '替换指令甲' });
+
+    const second = await stageInput('查看原始门锁', '替换指令乙');
+    const reuse = markerOf(second.signal);
+    expect(reuse).toContain('Turn Router · Reuse');
+    const pull = async () => (await call('story_get_state', { pullTurnContext: true })).turnDelta;
+    const delta = await pull();
+    expect(delta.userInput).toBe('替换指令乙');
+    expect(delta.text).toContain('[User Input]\n替换指令乙');
+    expect(delta.text).toContain('线索编号-1');
+    expect(delta.text).not.toMatch(/原始门锁|线索编号-2/);
+    expect(JSON.stringify(await pull())).not.toMatch(/原始门锁|替换指令/);
+    await call('story_commit_turn', {
+      turnId: turnIdOf(reuse), narrative: '来到路口。', userMessage: delta.userInput, options: ['上山', '返回驿站'],
+    });
+    expect(log.readTurns('hero').map(t => t.userMessage)).toEqual(['拿起原始钥匙', '查看原始门锁']);
+    expect(JSON.stringify(storage.getSession('default'))).not.toContain('替换指令');
+    const third = await stageInput('选2', '替换指令丙');
+    expect(third.applied).toBe(false);
+    const choice = turnIdOf(markerOf(third.signal));
+    const action = await pull();
+    expect(action.text).toContain('选2\n【已选行动】返回驿站');
+    expect(action.text).not.toContain('替换指令');
+    await call('story_commit_turn', { turnId: choice, narrative: '到达。' });
+    const disabled = await stageInput('原文直接发送');
+    markerOf(disabled.signal);
+    expect((await pull()).userInput).toBe('原文直接发送');
+  });
+
+  it('refuses malformed, unbound, or out-of-mode writer input without disturbing a staged turn', async () => {
+    const current = await stageInput('原文', '当前指令');
+    const expected = { cardId: 'hero', chatSlot: 'default', turnId: null };
+    const reject = async (override: Record<string, unknown>) => {
+      const params = { submissionId: randomUUID(), text: '原文', writerInput: '错误指令', expected, ...override };
+      const res = await client.callTool({
+        name: 'story_app_call', arguments: { action: 'story_app_stage_director_input', params },
+      });
+      expect(res.isError).toBe(true);
+      expect(storage.getSession('default').stagedSubmissionId).toBe(current.submissionId);
+    };
+    await reject({ expected: undefined });
+    await reject({ submissionId: undefined });
+    await reject({ promptsOnly: true });
+    await reject({ writerInput: '  ' });
+    await reject({ writerInput: '长'.repeat(64 * 1024 + 1) });
+    await reject({ expected: { ...expected, turnId: 'stale' } });
+    storage.saveConfig({ directorMode: false });
+    await reject({});
+  });
+
+  it('isolates retries, cancellation, expired replacements and a changed save', async () => {
+    const previous = await stageInput('同样原文', '第一次替换');
+    const current = await stageInput('同样原文', '第二次替换');
+    expect(markerOf(previous.signal)).toBe('');
+    const cancel = (submissionId: string) => call('story_app_call', {
+      action: 'story_app_cancel_submission', params: { submissionId },
+    });
+    expect((await cancel(previous.submissionId)).canceled).toBe(false);
+    const stale = turnIdOf(markerOf(current.signal));
+    expect((await cancel(current.submissionId)).canceled).toBe(true);
+    expect(bootWriter(stale)).toEqual({});
+    const retry = await stageInput('同样原文', '第三次替换');
+    const id = turnIdOf(markerOf(retry.signal));
+    expect(bootWriter(stale)).toEqual({});
+    expect(JSON.stringify(bootWriter(id))).toContain('第三次替换');
+    await call('story_commit_turn', { turnId: id, narrative: '第一楼' });
+    const expiring = await stageInput('原文', '超时替换');
+    markerOf(expiring.signal);
+    const session = storage.getSession('default');
+    session.pendingDirectorInputAt = Date.now() - 301_000;
+    storage.saveSession(session);
+    expect((await call('story_get_state', { pullTurnContext: true })).turnDelta).toBeNull();
+    await cancel(expiring.submissionId);
+    const switched = await stageInput('原文', '换档替换');
+    storage.saveConfig({ activeChatSlots: { hero: 'new' } });
+    expect(markerOf(switched.signal)).toBe('');
+    expect(storage.getSession('default').stagedScriptPromptScope).toBeUndefined();
+  });
+
   it('reuses the running writer on the next turn instead of spawning a fresh one', () => {
     const first = markerOf('推开书店的门');
     expect(first).toContain('[Story Director · Turn Router]');
@@ -244,6 +482,60 @@ describe('writer and planner leases across turns', () => {
     // Every dispatch marker carries the progress-note rule for the main window.
     expect(first).toContain('喵～');
     expect(second).toContain('喵～');
+  });
+
+  it.each(['inherit', 'pro'] as const)('checks a pre-upgrade %s writer before waking it', async (writerModel) => {
+    const config = storage.saveConfig({ writerModel });
+    const turnId = turnIdOf(markerOf('进门'));
+    bootWriter(turnId);
+    await call('story_commit_turn', { turnId, narrative: '门边放着花盆。' });
+    const shared = storage.getSession('default');
+    // The prior version recorded the requested tier even when the manifest forced inheritance.
+    shared.writerLease!.contextSignature = computeLeaseSignature({
+      storyKey: 'hero', cardId: 'hero', personaKey: `${config.userName}|${config.userPersona}`,
+      contextEpoch: shared.storyContextEpoch, extra: writerModel,
+      contentKey: computeLeaseContentKey({ card: storage.getCard('hero')!, preset: null, lorebooks: [] }),
+    });
+    storage.saveSession(shared);
+    const next = markerOf('查看花盆');
+    if (writerModel === 'inherit') {
+      expect(next).toContain(`send_message(Recipient="${writerConv}"`);
+    } else {
+      expect(next).toContain('TypeName="story-writer", Role="Story Turn Writer", Model="pro"');
+      const fresh = bootWriter(turnIdOf(next), 'replacement-writer');
+      const prompt = fresh.injectSteps?.map(s => s.systemMessage.systemMessage).join('');
+      expect(prompt?.split('门边放着花盆。')).toHaveLength(2);
+      expect(markerOf('观察窗户')).toContain('send_message(Recipient="replacement-writer"');
+    }
+  });
+
+  it.each(['self', 'story-writer-enhanced'] as const)('replaces only changed agents when switching a Flash writer to %s', async (directorSubagentType) => {
+    storage.saveConfig({
+      writerModel: 'flash',
+      plotPlanner: { ...resolvePlotPlannerConfig(), enabled: true, interval: 1, subagentModel: 'flash_lite' },
+    });
+    const first = markerOf('推门进店');
+    expect(first).toContain('TypeName="story-writer", Role="Story Turn Writer", Model="flash"');
+    const boot = handleSessionStart({
+      conversationId: switchPlanner, rootConversationId: mainWindow, lastUserInput: '[STORY_PLOT_JOB] 执行前置剧情规划',
+    }, storage);
+    const jobId = boot.injectSteps?.map(s => s.systemMessage.systemMessage).join('').match(/- jobId:\s*(\S+)/)?.[1];
+    expect(jobId).toBeTruthy();
+    await call('story_update_state', { analysisCommit: { jobId, content: '<plot>问路</plot>' } });
+    bootWriter(turnIdOf(first));
+    await call('story_commit_turn', { turnId: turnIdOf(first), narrative: '店里站着一位老人。' });
+
+    await call('story_app_call', { action: 'story_app_update_config', params: { directorSubagentType } });
+    const second = markerOf('走向老人');
+    expect(second).toContain(`manage_subagents(Action="kill", ConversationIds=["${writerConv}"])`);
+    expect(second).not.toContain(`send_message(Recipient="${writerConv}"`);
+    if (directorSubagentType === 'self') {
+      expect(second).toContain('TypeName="self", Role="Story Turn Writer", Prompt=');
+      expect(second).toContain(`send_message(Recipient="${switchPlanner}"`);
+    } else {
+      expect(second).toContain('TypeName="story-writer-enhanced", Role="Story Turn Writer", Model="flash"');
+      expect(second).toContain('TypeName="story-plot-planner-enhanced", Role="Story Plot Planner", Model="flash_lite"');
+    }
   });
 
   it('retires the lease once it served the configured number of turns', () => {
@@ -277,6 +569,30 @@ describe('writer and planner leases across turns', () => {
     storage.saveConfig({ activeCardId: 'hero2' });
     const afterCard = markerOf('第四句');
     expect(afterCard).toContain('[Story Director · Turn Router · Replace]');
+  });
+
+  it('replaces the writer on hide and restore without losing the saved floor', async () => {
+    const turnId = turnIdOf(markerOf('敲门'));
+    bootWriter(turnId);
+    await call('story_commit_turn', { turnId, narrative: '屋中密信' });
+    const log = new StoryLogStore(dataDir);
+    const setHidden = (hidden: boolean) => call('story_app_call', {
+      action: 'story_app_set_hidden_turns',
+      params: {
+        range: '1', hidden,
+        expected: { cardId: 'hero', chatSlot: 'default', revision: log.getFileRevision('hero')!.revision },
+      },
+    });
+    await setHidden(true);
+    const next = markerOf('进门');
+    expect(next).toContain('Turn Router · Replace');
+    const second = turnIdOf(next);
+    expect(JSON.stringify(bootWriter(second, 'writer-2'))).not.toMatch(/屋中密信|敲门/);
+    await call('story_commit_turn', { turnId: second, narrative: '寻物' });
+    await setHidden(false);
+    const restored = markerOf('再看一遍');
+    expect(restored).toContain('Turn Router · Replace');
+    expect(JSON.stringify(bootWriter(turnIdOf(restored), 'writer-3'))).toContain('屋中密信');
   });
 
   it('retires the lease when a floor the writer already served was rolled back', async () => {
@@ -1084,10 +1400,14 @@ describe('writer and planner leases across turns', () => {
     expect(thirdText).not.toContain('LIGHTHOUSE_LORE_BODY');
   });
 
-  it('delivers turn delta to a woken plain-text writer even when host omits wake-up marker from lastUserInput', async () => {
-    const first = markerOf('第一轮输入');
+  it.each([false, true])('delivers a plain-text writer delta without a wake-up marker (replacement: %s)', async (replace) => {
+    const first = markerOf(replace ? (await stageInput('第一轮输入', '甲轮写手文本')).signal : '第一轮输入');
     const t1 = turnIdOf(first);
-    bootWriter(t1);
+    if (replace) {
+      const boot = handleSessionStart({ conversationId: writerConv, rootConversationId: mainWindow }, storage);
+      expect(JSON.stringify(boot)).toContain('甲轮写手文本');
+      expect(JSON.stringify(boot)).not.toContain('第一轮输入');
+    } else bootWriter(t1);
 
     // Commit turn 1 via Stop hook (plain_text_stop_hook mode)
     const transcript1 = path.join(homeDir, '.gemini', 'antigravity', 'brain', writerConv, '.system_generated', 'logs', 'transcript.jsonl');
@@ -1117,7 +1437,7 @@ describe('writer and planner leases across turns', () => {
     expect(stop1Done).toEqual({});
 
     // Turn 2: director reuses writerConv
-    const second = markerOf('第二轮神秘线索');
+    const second = markerOf(replace ? (await stageInput('第二轮神秘线索', '乙轮写手文本')).signal : '第二轮神秘线索');
     expect(second).toContain('[Story Director · Turn Router · Reuse]');
     expect(second).toContain(`send_message(Recipient="${writerConv}"`);
 
@@ -1127,7 +1447,8 @@ describe('writer and planner leases across turns', () => {
       storage,
     );
     const deltaText = (wake2.injectSteps ?? []).map((s) => s.systemMessage?.systemMessage ?? '').join('\n');
-    expect(deltaText).toContain('第二轮神秘线索');
+    expect(deltaText).toContain(replace ? '乙轮写手文本' : '第二轮神秘线索');
+    if (replace) expect(deltaText).not.toMatch(/第二轮神秘线索|甲轮写手文本/);
 
     // If turn 2 stops BEFORE the model writes any new reply, never commit turn 1's receipt line
     fs.appendFileSync(
@@ -1157,6 +1478,7 @@ describe('writer and planner leases across turns', () => {
     const turns = new StoryLogStore(dataDir).readTurns('hero');
     expect(turns).toHaveLength(2);
     expect(turns[1].narrative).toBe('第二轮正文内容');
+    expect(turns.map(turn => turn.userMessage)).toEqual(['第一轮输入', '第二轮神秘线索']);
   });
 
   it('retires writer immediately after 1 turn when writerLeaseMaxTurns is set to 1 (reuse off)', () => {

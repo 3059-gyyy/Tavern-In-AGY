@@ -1,10 +1,15 @@
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { afterEach, describe, expect, it } from 'vitest';
-import { fullscreenErrorMessage, matchesFullscreenKey } from '../src/ui/PanelFullscreen';
+import { formatFullscreenShortcut, fullscreenErrorMessage, matchesFullscreenKey } from '../src/ui/PanelFullscreen';
 import { BLOCKED_COMPANION_ACTIONS } from '../src/agy/companion-web';
 import { resetFullscreenSessionForTest, toggleFullscreen } from '../src/agy/panel-fullscreen';
+import { TavernStorage } from '../src/core/storage';
+import { createDefaultConfig } from '../src/core/types';
 
 function makeFakeChild() {
   const child = new EventEmitter() as ChildProcessWithoutNullStreams;
@@ -31,6 +36,55 @@ describe('panel fullscreen', () => {
     expect(matchesFullscreenKey(key, '')).toBe(false);
     expect(matchesFullscreenKey(key, 'Ctrl+Shift+F')).toBe(false);
     expect(matchesFullscreenKey({ code: 'F9' } as KeyboardEvent, 'F9')).toBe(true);
+  });
+
+  it('formats presets and custom shortcuts while rejecting unsafe keys', () => {
+    expect(formatFullscreenShortcut({ code: 'KeyF', altKey: true, shiftKey: true } as KeyboardEvent)).toBe('Alt+Shift+F');
+    expect(formatFullscreenShortcut({ code: 'KeyF', ctrlKey: true, shiftKey: true } as KeyboardEvent)).toBe('Ctrl+Shift+F');
+    expect(formatFullscreenShortcut({ code: 'Enter', altKey: true, shiftKey: true } as KeyboardEvent)).toBe('Alt+Shift+Enter');
+    expect(formatFullscreenShortcut({ code: 'F9' } as KeyboardEvent)).toBe('F9');
+    expect(formatFullscreenShortcut({ code: 'F10' } as KeyboardEvent)).toBe('F10');
+    expect(formatFullscreenShortcut({ code: 'Digit1', ctrlKey: true, altKey: true } as KeyboardEvent)).toBe('Ctrl+Alt+1');
+    expect(formatFullscreenShortcut({ code: 'Backquote', altKey: true } as KeyboardEvent)).toBe('Alt+Backquote');
+    expect(formatFullscreenShortcut({ code: 'F12' } as KeyboardEvent)).toBe('F12');
+    expect(formatFullscreenShortcut({ code: 'Space', ctrlKey: true } as KeyboardEvent)).toBe('Ctrl+Space');
+    expect(formatFullscreenShortcut({ code: 'ArrowUp', altKey: true } as KeyboardEvent)).toBe('Alt+ArrowUp');
+
+    for (const rejected of [
+      { code: 'Escape' },
+      { code: 'KeyA' },
+      { code: 'KeyA', shiftKey: true },
+      { code: 'KeyF', metaKey: true },
+      { code: 'ControlLeft', ctrlKey: true },
+      { code: 'AltLeft', altKey: true },
+      { code: 'ShiftLeft', shiftKey: true },
+    ]) {
+      expect(formatFullscreenShortcut(rejected as KeyboardEvent)).toBeNull();
+    }
+  });
+
+  it('matches custom shortcuts', () => {
+    expect(matchesFullscreenKey({ code: 'Digit1', ctrlKey: true, altKey: true } as KeyboardEvent, 'Ctrl+Alt+1')).toBe(true);
+    expect(matchesFullscreenKey({ code: 'F12' } as KeyboardEvent, 'F12')).toBe(true);
+    expect(matchesFullscreenKey({ code: 'Backquote', altKey: true } as KeyboardEvent, 'Alt+Backquote')).toBe(true);
+    expect(matchesFullscreenKey({ code: 'Digit2', ctrlKey: true, altKey: true } as KeyboardEvent, 'Ctrl+Alt+1')).toBe(false);
+  });
+
+  it('persists panelFullscreenShortcut in TavernStorage config across reloads', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavern-fullscreen-cfg-'));
+    try {
+      expect(createDefaultConfig().panelFullscreenShortcut).toBeUndefined();
+      const writer = new TavernStorage(tmpDir);
+      writer.saveConfig({ proseFontSize: 16 });
+      expect(writer.getConfig().panelFullscreenShortcut).toBeUndefined();
+      writer.saveConfig({ panelFullscreenShortcut: 'Ctrl+Alt+1' });
+      const reader = new TavernStorage(tmpDir);
+      expect(reader.getConfig().panelFullscreenShortcut).toBe('Ctrl+Alt+1');
+      reader.saveConfig({ panelFullscreenShortcut: '' });
+      expect(writer.getConfig().panelFullscreenShortcut).toBe('');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   it('leaves text editing, composition, held keys and consumed events alone', () => {
