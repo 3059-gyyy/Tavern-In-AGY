@@ -172,7 +172,6 @@ export function AppView() {
   const composerTextRef = useRef<string>('');
   const [data, setData] = useState<BootstrapData | null>(null);
   const [extMenuHasItems, setExtMenuHasItems] = useState(false);
-  const slashRegistry = useMemo(createHostSlashCommandRegistry, []);
   const latestDataForProxyRef = useRef<BootstrapData | null>(null);
   latestDataForProxyRef.current = data;
   const [tab, setTab] = useState<TabKey>('chat');
@@ -398,6 +397,7 @@ export function AppView() {
   }, hostUuidv4), []);
   const extensionPrompts = useMemo(() => createExtensionPromptRegistry(extensionMacros.substituteParams), [extensionMacros]);
   const preparingRef = useRef<AbortController | null>(null);
+  const slashRegistry = useMemo(() => createHostSlashCommandRegistry(() => !!preparingRef.current), []);
   const [preparing, setPreparing] = useState(false);
   const waitingGeneration = useRef<{
     scope: string; previousIndex: number; type: 'normal' | 'swipe'; submissionId: string | null;
