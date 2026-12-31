@@ -3649,6 +3649,7 @@ export function AppView() {
       {companionMode && <CompanionMobileToast message={statusMsg} />}
 
       <UserPersonas open={tab === 'personas'} request={requestPersonas} onSnapshot={onPersonaSnapshot}
+        activeCardId={data.config.activeCardId} cards={data.cards}
         refresh={personaRefresh} pending={Boolean(pendingSend)} />
 
         <div className="main-scroll" style={tab === 'chat' || tab === 'personas' ? { display: 'none' } : undefined}>

@@ -799,12 +799,16 @@ export interface UserPersona {
 export interface UserPersonaLibrary {
   activeId: string;
   profiles: UserPersona[];
+  /** Optional map of cardId -> personaId for automatic persona switching when changing cards. */
+  cardBindings?: Record<string, string>;
 }
 
 export type UserPersonaChange =
   | { type: 'create'; name: string; description: string }
   | { type: 'edit'; id: string; name: string; description: string }
-  | { type: 'activate' | 'delete'; id: string };
+  | { type: 'activate' | 'delete'; id: string }
+  | { type: 'bind'; id: string; cardId: string }
+  | { type: 'unbind'; cardId: string };
 
 export const READING_WIDTH_PERCENTAGES = ['60%', '70%', '80%', '90%', '100%'] as const;
 

@@ -286,4 +286,47 @@ describe('player personas through the side-pane MCP bridge', () => {
     expect(result.storyTurns).toMatchObject([{ userName: '沈砚', userMessage: '开门了\n\n我进来', narrative: '你好' }]);
   });
 
+  it('binds personas to cards, auto-switches persona on card change, supports unbind and cleans up on delete', async () => {
+    storage.saveCard({
+      id: 'villain', name: '古堡', description: '', personality: '', scenario: '',
+      firstMessage: '你好', messageExample: '', systemPrompt: '', postHistoryInstructions: '',
+      creatorNotes: '', tags: [], importedAt: new Date().toISOString(),
+    });
+    const original = await call(action);
+    const added = await call(action, { revision: original.revision, change: create });
+    // Bind 林溪 to villain, and 沈砚 to hero
+    const bound1 = await call(action, {
+      revision: added.revision,
+      change: { type: 'bind', id: added.activeId, cardId: 'villain' },
+    });
+    expect(bound1.cardBindings).toEqual({ villain: added.activeId });
+    const bound2 = await call(action, {
+      revision: bound1.revision,
+      change: { type: 'bind', id: original.activeId, cardId: 'hero' },
+    });
+    expect(bound2.cardBindings).toEqual({ villain: added.activeId, hero: original.activeId });
+    expect(storage.getConfig().userName).toBe('沈砚');
+
+    // Switching activeCardId to villain should auto-switch persona to 林溪
+    const switchedToVillain = await call('story_app_update_config', { activeCardId: 'villain' });
+    expect(switchedToVillain.config).toMatchObject({ activeCardId: 'villain', userName: '林溪', userPersona: create.description });
+
+    // Switching back to hero should auto-switch persona back to 沈砚
+    const switchedToHero = await call('story_app_update_config', { activeCardId: 'hero' });
+    expect(switchedToHero.config).toMatchObject({ activeCardId: 'hero', userName: '沈砚' });
+
+    // Unbind hero and delete 林溪 (should also clean villain binding)
+    const afterSwitch = await call(action);
+    const unbound = await call(action, {
+      revision: afterSwitch.revision,
+      change: { type: 'unbind', cardId: 'hero' },
+    });
+    expect(unbound.cardBindings).toEqual({ villain: added.activeId });
+    const deleted = await call(action, {
+      revision: unbound.revision,
+      change: { type: 'delete', id: added.activeId },
+    });
+    expect(deleted.cardBindings).toBeUndefined();
+  });
+
 });
