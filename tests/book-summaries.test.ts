@@ -8,7 +8,7 @@ import { createDefaultConfig, type ScopedVariablesBuckets, type StoryTurn } from
 import type { BootstrapData } from '../src/ui/app-model.js';
 import { buildChatRows } from '../src/ui/chat-rows.js';
 import {
-  acceptsBookWindow, applyBookWindow, restoreBookWindow,
+  acceptsBookWindow, applyBookWindow, restoreBookWindow, supplyBookSummaries,
 } from '../src/ui/compat/book-summaries.js';
 import { createMessageFields } from '../src/ui/compat/message-fields.js';
 
@@ -43,6 +43,28 @@ describe('managed book compatibility', () => {
     expect(rows[1].extra).toBe(first);
     expect(rows[3].extra).toBeUndefined();
     expect(rows[3].mes).toBe('reply 2');
+  });
+  it('keeps the story untouched and respects manual leaves, imported history, edits and hidden turns', () => {
+    const view = createView();
+    const first = { bbs_leaf: { text: 'manual' } };
+    view.rows[1].extra = first;
+    const enabled = { ...settings, preferPresetSummary: true };
+    const add = (options: unknown = enabled) => supplyBookSummaries(options, view, turns, () => ({}), () => 'uuid');
+    expect(add(settings)).toBe(0);
+    expect(add({ ...enabled, summaryOnlyMode: false })).toBe(0);
+    expect(add({ ...enabled, preferPresetSummary: 'true' })).toBe(0);
+    expect(view.rows[3].extra).toBeUndefined();
+    expect(supplyBookSummaries(enabled, view, turns, () => ({ baibai_book: { summaries: [{ imported: true }] } }), () => '')).toBe(0);
+    view.rows[3].mes = 'edit';
+    expect(add()).toBe(0);
+    view.rows[3].mes = 'reply 2';
+    expect(supplyBookSummaries(enabled, view, turns.map(t => ({ ...t, hidden: true })), () => ({}), () => '')).toBe(0);
+    const before = structuredClone(turns);
+    expect(add()).toBe(1);
+    expect(turns).toEqual(before);
+    expect(add()).toBe(0);
+    expect(view.rows[1].extra).toBe(first);
+    expect(view.rows[3]).toMatchObject({ mes: 'reply 2', extra: { bbs_leaf: { text: 'facts 2', source: 'preset', sourceSummary: 'facts 2', swipe: 0 } } });
   });
   it('mirrors marked ranges only and never removes a foreign hide', () => {
     const { rows } = createView();

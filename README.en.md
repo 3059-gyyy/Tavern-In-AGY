@@ -90,6 +90,7 @@ Before using, modifying, or distributing this project, please read and follow th
   - **Sliding-Window Turn Summaries** and **TableDB Structured Memory** are completely decoupled and can be toggled independently or combined.
   - **Reuse existing chapter summaries** is off by default. Enable it with sliding-window memory before importing a JSONL file with BaiBai Book summaries. To pair an existing save, select the matching file in the save menu. Pairing leaves the story untouched. Export includes valid chapters while the option is enabled.
   - When rebuilding context, the plugin keeps recent prose and eight recent turn summaries. Older turns can use shorter verified chapters. Editing, switching replies, or hiding turns invalidates the affected chapters. Reuse makes no model requests. BaiBai Book still uses its configured channel to fill gaps or merge summaries.
+  - Some custom editions also offer a preset-summary preference. With this preference, summary-only mode, and automatic summaries enabled for the current character, normal sends supply existing turn summaries to empty extension entries. Existing entries and manual edits are preserved. Official 1.3.7 lacks this preference.
   - Table data, row locks, and snapshots are isolated per save slot; importing a template never wipes existing saves without explicit confirmation.
 - **Periodic Archive & Plot Director**:
   - Optional RUBY v3–compatible periodic profile analyzer to synthesize evolving lorebook dossiers;

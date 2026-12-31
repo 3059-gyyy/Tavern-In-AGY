@@ -10,7 +10,7 @@ import { useWorldbookBridge } from './useWorldbookBridge';
 import { useExtensionSession, useManagedExtensions } from './useManagedExtensions';
 import { createExtensionMacros } from './compat/extension-macros';
 import { createExtensionPromptRegistry } from './compat/extension-prompts';
-import { finishExtensionGeneration, hasGenerationListeners, prepareExtensionGeneration, waitForPreparation } from './compat/extension-generation';
+import { finishExtensionGeneration, hasGenerationListeners, waitForPreparation } from './compat/extension-generation';
 import { beginExtensionCapture } from './compat/extension-effects';
 import { BUILTIN_EXTENSION_NAMES } from './compat/extension-lifecycle';
 import { useExtensionSettings } from './useExtensionSettings';
@@ -1353,16 +1353,12 @@ export function AppView() {
           const helper = helperRuntime?.generationBridge();
           if (helperRuntime && !helper) throw new Error('卡片助手尚未就绪，请稍后重试');
           const rows = (pendingSwipeView.current ?? chatViewRef.current.view).rows;
-          const prompts = await prepareExtensionGeneration({
+          return extensionHistory.prepare({
             source: eventSource, helper, runtime, resolvePrompts: extensionPrompts.resolve,
             onDiagnostic: recordGenerationStage,
             rows: [...rows, { name: base?.config.userName || 'User', is_user: true, is_system: false, mes: text, message: text }],
             text, type, contextSize: base?.config.writerLeaseMaxContextTokens || 100_000, signal: controller.signal,
-          });
-          checkCurrent();
-          const pending = extensionHistory.flushBeforeSend(prompts);
-          if (pending) await pending;
-          return prompts;
+          }, checkCurrent);
         });
       }
       checkCurrent();
@@ -2658,9 +2654,9 @@ export function AppView() {
   const metadata = useChatMetadata(appRef, data, scoped, chatView, chatReset);
   const extensionHistory = useExtensionHistory({
     scope: proxyScope, rows: chatView.rows, buffer: chatBuffer, runtime: extensionSession.runtime,
-    execute: slashRegistry.executeSlashCommandsWithOptions, flush: metadata.flushPending,
+    execute: slashRegistry.executeSlashCommandsWithOptions, metadata, uuid: hostUuidv4,
     current: () => metadata.isCurrent() && !pendingSwipeView.current && chatViewRef.current.hasManagedExtensions
-      ? { data: chatViewRef.current.data, settings: extensionSettingsRef.current, name: activeCard?.name } : undefined,
+      ? { ...chatViewRef.current, settings: extensionSettingsRef.current, name: activeCard?.name } : undefined,
   });
 
   // 只比较已提交的楼层总数。翻页、取消输入和临时候选都不是删除。
