@@ -18,9 +18,12 @@ import {
   startUpdate,
   updateStatus,
   compareVersions,
+  launchWorkerViaExplorer,
   reconcileUpdateStateAfterInstall,
   runUpdateJob,
   runUpdateWorkerCli,
+  WORKER_GRANT_NAME,
+  WORKER_READY_NAME,
 } from '../lib/update-manager.mjs';
 
 const tempDirs: string[] = [];
@@ -1269,5 +1272,112 @@ describe('runUpdateWorkerCli', () => {
     expect(fs.existsSync(cachePath + '.sha256')).toBe(true);
     expect(fs.existsSync(logPath + '.1')).toBe(true);
     expect(fs.statSync(logPath).size).toBeLessThan(16 * 1024);
+  });
+
+  it('completes the explorer handshake and writes granted: true even when explorer exits with 1', async () => {
+    const dataDir = makeTempDir('tavern-up-explorer-ok-');
+    const jobDir = path.join(dataDir, 'jobs', 'job-exp-ok');
+    fs.mkdirSync(jobDir, { recursive: true });
+    const nonce = 'nonce-exp-ok';
+    const result = await launchWorkerViaExplorer({
+      cmdPath: 'C:\\fake\\run-update-worker.cmd',
+      jobDir,
+      lockNonce: nonce,
+      dataDir,
+      handshakeTimeoutMs: 1000,
+      pollMs: 15,
+      spawnImpl: () => {
+        setTimeout(() => {
+          fs.writeFileSync(
+            path.join(jobDir, WORKER_READY_NAME),
+            JSON.stringify({ pid: 55123, nonce, at: Date.now() }),
+            'utf8',
+          );
+        }, 20);
+        return { unref() {}, on() {} };
+      },
+    });
+    expect(result).toEqual({ ok: true, method: 'explorer', pid: 55123 });
+    const grant = JSON.parse(fs.readFileSync(path.join(jobDir, WORKER_GRANT_NAME), 'utf8'));
+    expect(grant.granted).toBe(true);
+    expect(grant.nonce).toBe(nonce);
+    expect(grant.pid).toBe(55123);
+  });
+
+  it.skipIf(process.platform !== 'win32')(
+    'rejects late explorer workers and falls back to plan-direct.json on handshake timeout',
+    async () => {
+      const home = makeTempDir('tavern-up-exp-fb-');
+      const p = maintenancePaths(home);
+      const pluginRoot = makePluginRoot();
+      fs.writeFileSync(path.join(pluginRoot, 'scripts', 'run-update-worker.cmd'), '@echo off\r\n', 'utf8');
+      fs.writeFileSync(path.join(pluginRoot, 'scripts', 'launch-update-worker.ps1'), '# stub\n', 'utf8');
+      const digest = sha256(Buffer.from('bundle'));
+      const directCalls: any[] = [];
+      const res = await startUpdate({
+        dataDir: p.data,
+        home,
+        version: '1.1.0',
+        asset: assetFor('1.1.0', digest),
+        mode: 'download',
+        attemptId: 'att-exp-fb',
+        pluginRoot,
+        launchViaExplorer: true,
+        handshakeTimeoutMs: 60,
+        explorerSpawn: () => ({ unref() {}, on() {} }),
+        spawn: (...args: any[]) => {
+          directCalls.push(args);
+          return { unref() {}, on() {} };
+        },
+      });
+      expect(res.status).toBe('preparing');
+      expect(directCalls.length).toBe(1);
+      const directPlanPath = directCalls[0][1][1] as string;
+      const jobDir = path.dirname(directPlanPath);
+      expect(path.basename(directPlanPath)).toBe('plan-direct.json');
+      expect(JSON.parse(fs.readFileSync(directPlanPath, 'utf8')).requireGrant).toBe(false);
+      expect(JSON.parse(fs.readFileSync(path.join(jobDir, 'plan.json'), 'utf8')).requireGrant).toBe(true);
+      const grant = JSON.parse(fs.readFileSync(path.join(jobDir, WORKER_GRANT_NAME), 'utf8'));
+      expect(grant.granted).toBe(false);
+      const lock = JSON.parse(fs.readFileSync(path.join(p.data, 'update.lock'), 'utf8'));
+      expect(lock.launchMode).toBe('direct');
+    },
+  );
+
+  it('aborts runUpdateWorkerCli cleanly when requireGrant is true and grant is denied', async () => {
+    const dataDir = makeTempDir('tavern-up-grant-deny-');
+    const jobDir = path.join(dataDir, 'jobs', 'job-deny');
+    fs.mkdirSync(jobDir, { recursive: true });
+    const plan = {
+      ...makePlan({
+        home: makeTempDir('tavern-up-grant-deny-home-'),
+        version: '1.1.0',
+        digest: 'a'.repeat(64),
+        job: jobDir,
+        lockNonce: 'nonce-deny',
+        attemptId: 'att-deny',
+      }),
+      requireGrant: true,
+    };
+    const planPath = path.join(jobDir, 'plan.json');
+    fs.writeFileSync(planPath, JSON.stringify(plan), 'utf8');
+    fs.writeFileSync(
+      path.join(jobDir, WORKER_GRANT_NAME),
+      JSON.stringify({ nonce: 'nonce-deny', granted: false, at: Date.now() }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(dataDir, 'update.lock'),
+      JSON.stringify({ pid: process.pid, nonce: 'winner-nonce', startedAt: Date.now() }),
+      'utf8',
+    );
+
+    const result = await runUpdateWorkerCli([planPath]);
+    expect(result).toEqual({ status: 'aborted' });
+    const ready = JSON.parse(fs.readFileSync(path.join(jobDir, WORKER_READY_NAME), 'utf8'));
+    expect(ready.nonce).toBe('nonce-deny');
+    expect(ready.pid).toBe(process.pid);
+    expect(JSON.parse(fs.readFileSync(path.join(dataDir, 'update.lock'), 'utf8')).nonce).toBe('winner-nonce');
+    expect(fs.existsSync(path.join(dataDir, 'update-state.json'))).toBe(false);
   });
 });

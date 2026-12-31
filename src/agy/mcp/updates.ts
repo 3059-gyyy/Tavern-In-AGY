@@ -37,6 +37,8 @@ export function readUpdateLockState(dataDir: string): { lock: UpdateLockRecord |
       const startedAt = Number(raw?.startedAt);
       const nonce = typeof raw?.nonce === 'string' ? raw.nonce : '';
       const phase = raw?.phase === 'launching' || raw?.phase === 'running' ? raw.phase : undefined;
+      const launchMode =
+        raw?.launchMode === 'explorer' || raw?.launchMode === 'direct' ? raw.launchMode : undefined;
       const jobId = typeof raw?.jobId === 'string' && raw.jobId ? raw.jobId : undefined;
       const stage = typeof raw?.stage === 'string' && raw.stage ? raw.stage : undefined;
       const heartbeatAt =
@@ -51,6 +53,7 @@ export function readUpdateLockState(dataDir: string): { lock: UpdateLockRecord |
           nonce,
           startedAt,
           ...(phase ? { phase } : {}),
+          ...(launchMode ? { launchMode } : {}),
           ...(jobId ? { jobId } : {}),
           ...(stage ? { stage } : {}),
           ...(heartbeatAt !== undefined ? { heartbeatAt } : {}),
