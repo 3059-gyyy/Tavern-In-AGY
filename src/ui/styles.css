@@ -1268,6 +1268,27 @@ body {
   display: flex;
   gap: 6px;
   justify-content: flex-end;
+  flex-wrap: wrap;
+}
+.character-library-updater-section {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.character-library-updater-divider {
+  border-top: 1px dashed var(--ink-border);
+  margin: 2px 0;
+}
+.character-library-updater-notes {
+  padding: 5px 7px;
+  border: 1px solid var(--ink-border);
+  background: var(--ink-header);
+  border-radius: 2px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.character-library-updater-badge {
+  color: var(--ink-accent);
 }
 .character-library-empty { padding: 10px 0; }
 

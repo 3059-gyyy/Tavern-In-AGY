@@ -839,6 +839,12 @@ export function createStApiFetch(
         remoteUrl: '',
       });
     }
+    if (pathname === '/api/users/me' && method === 'GET') {
+      return Response.json({
+        handle: 'tavern-in-agy-local',
+        name: 'Local',
+      });
+    }
     if (pathname === '/api/settings/get' && method === 'POST') {
       const extSettings = deps.getExtensionSettings?.() ?? (typeof window !== 'undefined'
         ? ((window as unknown as { extension_settings?: Record<string, unknown> }).extension_settings ?? {})

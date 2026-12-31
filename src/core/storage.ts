@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { githubRepository } from './extension-source.js';
+import { summarizeCardUpdater, type CardUpdaterInfo } from './card-updater.js';
 import { readUserPersonas, resolvePersonaForCard, withoutCardBinding } from './user-personas.js';
 import {
   addCardMediaOrigins,
@@ -302,7 +303,7 @@ function hydrateLegacyCardHelperScripts(card: CharacterCard): CharacterCard {
   };
 }
 
-const CARD_INDEX_VERSION = 1;
+const CARD_INDEX_VERSION = 2;
 const CARD_INDEX_FILENAME = '.card-index.json';
 
 export interface CardSummaryRecord {
@@ -318,6 +319,7 @@ export interface CardSummaryRecord {
   embeddedLorebookCount: number;
   hasFrontendHtml: boolean;
   hasHelperScripts: boolean;
+  updaterInfo?: CardUpdaterInfo;
   importedAt: string;
   /** Complete deduplicated CSP resource origins derived identically to collectDynamicResourceDomains(). */
   allResourceOrigins: string[];
@@ -365,6 +367,7 @@ function buildCardSummaryRecord(card: CharacterCard): CardSummaryRecord {
     if (helper.content) extractOriginsFromText(helper.content, origins);
   }
 
+  const updaterInfo = summarizeCardUpdater(card);
   return {
     id: card.id,
     name: card.name,
@@ -384,6 +387,7 @@ function buildCardSummaryRecord(card: CharacterCard): CardSummaryRecord {
       ),
     ),
     hasHelperScripts: Boolean(card.tavernHelperScripts?.some((s) => s.enabled)),
+    ...(updaterInfo ? { updaterInfo } : {}),
     importedAt: card.importedAt,
     allResourceOrigins: Array.from(origins),
   };

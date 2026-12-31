@@ -1,5 +1,40 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { batchCardAvatars, getCardLibraryPage, indexCardLibrary, parseCardLibraryPageInput, CardAvatarCache, type CardLibraryEntry } from '../core/card-library';
+import type { CardUpdaterInfo } from '../core/card-updater';
+
+export interface CardUpdateUiConflict {
+  kind: 'scripts' | 'regex' | 'entries';
+  id: string;
+  name: string;
+}
+
+export interface CardUpdateUiBackup {
+  available: boolean;
+  fromBuild?: number;
+  toBuild?: number;
+  backedUpAt?: string;
+}
+
+export interface CardUpdateUiCheckResult {
+  supported: boolean;
+  currentBuild?: number;
+  latestBuild?: number;
+  hasUpdate?: boolean;
+  steps?: Array<{ from: number; to: number; notes: string; sha256: string }>;
+  notes?: string;
+  checkedAt?: string;
+}
+
+export interface CardUpdateUiState {
+  checking?: boolean;
+  applying?: boolean;
+  rollingBack?: boolean;
+  checkResult?: CardUpdateUiCheckResult;
+  conflicts?: CardUpdateUiConflict[];
+  backup?: CardUpdateUiBackup;
+  message?: string;
+  error?: string;
+}
 
 interface LibraryCard extends CardLibraryEntry {
   avatarDataUrl?: string;
@@ -7,6 +42,7 @@ interface LibraryCard extends CardLibraryEntry {
   scenario: string;
   hasEmbeddedLorebook: boolean;
   embeddedLorebookCount: number;
+  updaterInfo?: CardUpdaterInfo;
 }
 
 interface Props {
@@ -16,18 +52,23 @@ interface Props {
   activateDisabled: boolean;
   deleteDisabled: boolean;
   replaceDisabled?: boolean;
+  updaterStates?: Record<string, CardUpdateUiState>;
   onSelect: (id: string | null) => void;
   onDelete: (id: string) => void;
   onReplace?: (id: string, name: string, file: File) => void;
+  onCheckEmbeddedUpdate?: (id: string, name: string) => void;
+  onApplyEmbeddedUpdate?: (id: string, name: string, forceOverwriteModified?: boolean) => void;
+  onRollbackEmbeddedUpdate?: (id: string, name: string) => void;
   requestFavorites: (change?: { id: string; favorite: boolean }, signal?: AbortSignal) => Promise<string[]>;
   loadAvatars: (ids: string[], signal: AbortSignal) => Promise<Array<{ id: string; dataUrl: string }>>;
 }
 
-export function CharacterCardLibrary({ cards, activeId, avatarRefresh, activateDisabled, deleteDisabled, replaceDisabled, onSelect, onDelete, onReplace, loadAvatars, requestFavorites }: Props) {
+export function CharacterCardLibrary({ cards, activeId, avatarRefresh, activateDisabled, deleteDisabled, replaceDisabled, updaterStates, onSelect, onDelete, onReplace, onCheckEmbeddedUpdate, onApplyEmbeddedUpdate, onRollbackEmbeddedUpdate, loadAvatars, requestFavorites }: Props) {
   const [input, setInput] = useState('');
   const [query, setQuery] = useState('');
   const [pendingReplaceId, setPendingReplaceId] = useState<string | null>(null);
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
+  const [pendingRollbackId, setPendingRollbackId] = useState<string | null>(null);
   const [favoriteIds, setFavoriteIds] = useState<ReadonlySet<string> | null>(null);
   const [onlyFavorites, setOnlyFavorites] = useState(false);
   const [favoriteBusy, setFavoriteBusy] = useState(false);
@@ -102,6 +143,7 @@ export function CharacterCardLibrary({ cards, activeId, avatarRefresh, activateD
     avatarCache.current.retain(idSet);
     setPendingReplaceId((cur) => (cur && idSet.has(cur) ? cur : null));
     setPendingDeleteId((cur) => (cur && idSet.has(cur) ? cur : null));
+    setPendingRollbackId((cur) => (cur && idSet.has(cur) ? cur : null));
   }, [cards]);
 
   useEffect(() => {
@@ -289,6 +331,8 @@ export function CharacterCardLibrary({ cards, activeId, avatarRefresh, activateD
               const isActive = activeId === card.id;
               const isFavorite = favoriteIds?.has(card.id) ?? false;
               const avatar = card.avatarDataUrl ?? avatars.get(card.id);
+              const updaterState = updaterStates?.[card.id];
+              const updaterBusy = Boolean(updaterState?.checking || updaterState?.applying || updaterState?.rollingBack);
               return (
                 <li key={card.id} className="character-library-card" aria-current={isActive || undefined}>
                   <div className="character-library-cover" aria-hidden="true">
@@ -300,6 +344,11 @@ export function CharacterCardLibrary({ cards, activeId, avatarRefresh, activateD
                     {card.scenario && <div className="muted character-library-scenario" title={card.scenario}>情境：{card.scenario}</div>}
                     <div className="muted">
                       {card.hasEmbeddedLorebook ? `内嵌世界书 ${card.embeddedLorebookCount} 条` : '无内嵌世界书'}
+                      {card.updaterInfo && (
+                        <span className="character-library-updater-badge" title={`内置更新源：${card.updaterInfo.baseHost}`}>
+                          {' '}· 内置更新器（批次 {card.updaterInfo.currentBuild}）
+                        </span>
+                      )}
                     </div>
                   </div>
                   <div className="character-library-actions">
@@ -335,17 +384,120 @@ export function CharacterCardLibrary({ cards, activeId, avatarRefresh, activateD
                   </div>
                   {onReplace && pendingReplaceId === card.id && (
                     <div className="character-library-replace-confirm" role="region" aria-label={`确认更新 ${card.name}`}>
+                      {card.updaterInfo && onCheckEmbeddedUpdate && onApplyEmbeddedUpdate && (
+                        <>
+                          <div className="character-library-updater-section">
+                            <strong>内置在线更新</strong>
+                            <span className="muted">
+                              当前批次：{card.updaterInfo.currentBuild} · 来源：{card.updaterInfo.baseHost}
+                            </span>
+                            {updaterState?.message && (
+                              <span role="status">{updaterState.message}</span>
+                            )}
+                            {updaterState?.error && (
+                              <span role="alert" style={{ color: '#e59a8d' }}>{updaterState.error}</span>
+                            )}
+                            {updaterState?.checkResult?.supported && updaterState.checkResult.hasUpdate && (
+                              <div className="character-library-updater-notes">
+                                <div>
+                                  发现新版：批次 <strong>{updaterState.checkResult.currentBuild}</strong> →{' '}
+                                  <strong>{updaterState.checkResult.latestBuild}</strong>
+                                  {updaterState.checkResult.steps && updaterState.checkResult.steps.length > 1
+                                    ? `（共 ${updaterState.checkResult.steps.length} 步）`
+                                    : ''}
+                                </div>
+                                {updaterState.checkResult.notes && (
+                                  <div className="muted">{updaterState.checkResult.notes}</div>
+                                )}
+                              </div>
+                            )}
+                            {updaterState?.conflicts && updaterState.conflicts.length > 0 && (
+                              <div className="character-library-updater-notes">
+                                <div>检测到以下条目与官方原版摘要不一致（可能含本地改动）：</div>
+                                <div className="muted">
+                                  {updaterState.conflicts.map((item) => item.name).join('、')}
+                                </div>
+                              </div>
+                            )}
+                            <div className="character-library-replace-actions">
+                              <button
+                                type="button"
+                                className="btn"
+                                disabled={Boolean(replaceDisabled) || updaterBusy}
+                                onClick={() => onCheckEmbeddedUpdate(card.id, card.name)}
+                              >
+                                {updaterState?.checking ? '检查中…' : '检查在线更新'}
+                              </button>
+                              {updaterState?.conflicts && updaterState.conflicts.length > 0 ? (
+                                <button
+                                  type="button"
+                                  className="btn btn-primary"
+                                  disabled={Boolean(replaceDisabled) || updaterBusy}
+                                  onClick={() => onApplyEmbeddedUpdate(card.id, card.name, true)}
+                                >
+                                  {updaterState?.applying ? '更新中…' : '备份并覆盖更新'}
+                                </button>
+                              ) : updaterState?.checkResult?.hasUpdate ? (
+                                <button
+                                  type="button"
+                                  className="btn btn-primary"
+                                  disabled={Boolean(replaceDisabled) || updaterBusy}
+                                  onClick={() => onApplyEmbeddedUpdate(card.id, card.name, false)}
+                                >
+                                  {updaterState?.applying ? '更新中…' : '下载并更新（自动备份）'}
+                                </button>
+                              ) : null}
+                              {updaterState?.backup?.available && onRollbackEmbeddedUpdate && (
+                                pendingRollbackId === card.id ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      className="btn btn-danger"
+                                      disabled={Boolean(replaceDisabled) || updaterBusy}
+                                      onClick={() => {
+                                        setPendingRollbackId(null);
+                                        onRollbackEmbeddedUpdate(card.id, card.name);
+                                      }}
+                                    >
+                                      {updaterState?.rollingBack ? '恢复中…' : `确认恢复（批次 ${updaterState.backup.fromBuild ?? '旧版'}）`}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn"
+                                      disabled={updaterBusy}
+                                      onClick={() => setPendingRollbackId(null)}
+                                    >
+                                      取消
+                                    </button>
+                                  </>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="btn"
+                                    disabled={Boolean(replaceDisabled) || updaterBusy}
+                                    onClick={() => setPendingRollbackId(card.id)}
+                                  >
+                                    恢复上次更新前备份
+                                  </button>
+                                )
+                              )}
+                            </div>
+                          </div>
+                          <div className="character-library-updater-divider" />
+                        </>
+                      )}
+                      {card.updaterInfo && <strong>本地文件覆盖更新</strong>}
                       <span className="muted">
                         用新版 .png / .json 覆盖此卡的设定、内嵌世界书、正则与脚本；<strong>所有聊天记录、存档与收藏会完整保留</strong>（.json 保留原头像）。
                       </span>
                       <div className="character-library-replace-actions">
-                        <label className="btn btn-primary" style={{ cursor: replaceDisabled ? 'not-allowed' : 'pointer' }}>
+                        <label className="btn btn-primary" style={{ cursor: replaceDisabled || updaterBusy ? 'not-allowed' : 'pointer' }}>
                           选择新卡文件
                           <input
                             type="file"
                             accept=".png,.json"
                             hidden
-                            disabled={Boolean(replaceDisabled)}
+                            disabled={Boolean(replaceDisabled) || updaterBusy}
                             onChange={(e) => {
                               const file = e.currentTarget.files?.[0];
                               e.currentTarget.value = '';
@@ -355,7 +507,10 @@ export function CharacterCardLibrary({ cards, activeId, avatarRefresh, activateD
                             }}
                           />
                         </label>
-                        <button type="button" className="btn" onClick={() => setPendingReplaceId(null)}>取消</button>
+                        <button type="button" className="btn" disabled={updaterBusy} onClick={() => {
+                          setPendingRollbackId(null);
+                          setPendingReplaceId(null);
+                        }}>取消</button>
                       </div>
                     </div>
                   )}

@@ -5,13 +5,25 @@ import { resolveStoryKey } from '../../core/story-log.js';
 import { clearTurnHandoff } from '../../core/story-turn-handoff.js';
 import { toTavernRegex } from '../../core/tavern-helper-compat.js';
 import { createDefaultState } from '../../core/types.js';
+import { clearAllLeases } from '../../core/writer-lease.js';
+import {
+  applyCardEmbeddedUpdate,
+  checkCardEmbeddedUpdate,
+  getCardUpdateBackupInfo,
+  rollbackCardEmbeddedUpdate,
+} from '../card-update-service.js';
 import { embeddedWorldInfoIndex, helperContentHash, isHtmlBeautifyRegex } from './asset-metadata.js';
 import { DEFAULT_SESSION_ID, getActiveStoryKey, type ActionContext } from './context.js';
 import { APP_ONLY_META } from './registry.js';
 
 type Dependencies = Pick<
   ActionContext,
-  'registerAppAction' | 'storage' | 'buildBootstrapPayload' | 'syncAppResourceMetadata' | 'syncSessionToStoryKey'
+  | 'registerAppAction'
+  | 'storage'
+  | 'buildBootstrapPayload'
+  | 'syncAppResourceMetadata'
+  | 'syncSessionToStoryKey'
+  | 'ensureEjsReadyForActiveOpening'
 >;
 
 export function registerCardActions(deps: Dependencies) {
@@ -21,6 +33,7 @@ export function registerCardActions(deps: Dependencies) {
     buildBootstrapPayload,
     syncAppResourceMetadata,
     syncSessionToStoryKey,
+    ensureEjsReadyForActiveOpening,
   } = deps;
 
   registerAppAction(
@@ -384,6 +397,102 @@ export function registerCardActions(deps: Dependencies) {
       return {
         content: [{ type: 'text', text: `merged attributes on ${nextCard.name}` }],
         structuredContent: { ok: true, cardId: nextCard.id },
+      };
+    },
+  );
+
+  registerAppAction(
+    'story_app_check_card_update',
+    {
+      title: 'Check Embedded Character Card Update',
+      description: 'Inspect whether a character card declares a supported built-in signed updater and check for newer builds.',
+      inputSchema: {
+        cardId: z.string().min(1).max(256),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({ cardId }) => {
+      const card = storage.getCard(cardId);
+      if (!card) {
+        return { isError: true, content: [{ type: 'text', text: `找不到角色卡: ${cardId}` }] };
+      }
+      const backup = getCardUpdateBackupInfo(storage, cardId);
+      const result = await checkCardEmbeddedUpdate(card, { backup });
+      return {
+        content: [{ type: 'text', text: result.supported ? `checked ${card.name}: ${result.currentBuild} -> ${result.latestBuild}` : `no updater on ${card.name}` }],
+        structuredContent: result as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  registerAppAction(
+    'story_app_apply_card_update',
+    {
+      title: 'Apply Embedded Character Card Update',
+      description: 'Verify, back up, and apply signed updates declared by a character card while preserving chats and saves.',
+      inputSchema: {
+        cardId: z.string().min(1).max(256),
+        forceOverwriteModified: z.boolean().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({ cardId, forceOverwriteModified }) => {
+      const result = await applyCardEmbeddedUpdate(storage, cardId, { forceOverwriteModified });
+      if (result.ok && !result.alreadyUpToDate) {
+        const cfg = storage.getConfig();
+        if (cfg.activeCardId === cardId) {
+          const shared = storage.getSession(DEFAULT_SESSION_ID);
+          clearAllLeases(shared);
+          storage.saveSession(shared);
+          syncSessionToStoryKey(cfg, getActiveStoryKey(cfg));
+        }
+        syncAppResourceMetadata();
+        await ensureEjsReadyForActiveOpening();
+      }
+      return {
+        content: [{
+          type: 'text',
+          text: !result.ok
+            ? `conflicts found (${result.conflicts.length})`
+            : result.alreadyUpToDate
+              ? 'already up to date'
+              : `updated ${cardId}: ${result.fromBuild} -> ${result.toBuild}`,
+        }],
+        structuredContent: {
+          ...result,
+          ...(result.ok && !result.alreadyUpToDate ? { bootstrap: buildBootstrapPayload() } : {}),
+        } as Record<string, unknown>,
+      };
+    },
+  );
+
+  registerAppAction(
+    'story_app_rollback_card_update',
+    {
+      title: 'Rollback Embedded Character Card Update',
+      description: 'Restore the character card snapshot saved right before the last embedded update.',
+      inputSchema: {
+        cardId: z.string().min(1).max(256),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({ cardId }) => {
+      const result = rollbackCardEmbeddedUpdate(storage, cardId);
+      const cfg = storage.getConfig();
+      if (cfg.activeCardId === cardId) {
+        const shared = storage.getSession(DEFAULT_SESSION_ID);
+        clearAllLeases(shared);
+        storage.saveSession(shared);
+        syncSessionToStoryKey(cfg, getActiveStoryKey(cfg));
+      }
+      syncAppResourceMetadata();
+      await ensureEjsReadyForActiveOpening();
+      return {
+        content: [{ type: 'text', text: `rolled back ${cardId} to ${result.restoredBuild ?? 'backup'}` }],
+        structuredContent: {
+          ...result,
+          bootstrap: buildBootstrapPayload(),
+        } as Record<string, unknown>,
       };
     },
   );

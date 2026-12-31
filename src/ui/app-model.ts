@@ -3,6 +3,7 @@ import type {
   ChatSlotSummary, CompanionWebStatusSummary, LiveCharacterState, ManagedExtensionInfo,
   RegexScript, StoryTurn, TavernConfig, TavernHelperScript,
 } from '../core/types';
+import type { CardUpdaterInfo } from '../core/card-updater';
 import type { CompanionAppClient } from './companion-client';
 import type { ImBridgeStatusSummary } from './ImBridgeSettings';
 import type { AnalyzerStatusSummary } from './PeriodicAnalyzerSettings';
@@ -70,6 +71,7 @@ export interface CardSummary {
   embeddedLorebookEntries?: EmbeddedLoreEntrySummary[];
   hasFrontendHtml?: boolean;
   hasHelperScripts?: boolean;
+  updaterInfo?: CardUpdaterInfo;
   regexScripts?: RegexSummary[];
   regexRevision?: string;
   helperScripts?: HelperScriptSummary[];
