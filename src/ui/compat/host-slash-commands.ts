@@ -135,7 +135,7 @@ function failure(error: unknown) {
   return { pipe: '', isAborted: false, isError: true, errorMessage: error instanceof Error ? error.message : String(error) };
 }
 
-export function createHostSlashCommandRegistry() {
+export function createHostSlashCommandRegistry(isPreparing?: () => boolean) {
   const commands: Record<string, Command> = Object.create(null);
   const owners = new Map<string, Registration[]>();
   const lookup = (name: string) => {
@@ -189,6 +189,11 @@ export function createHostSlashCommandRegistry() {
     } catch (error) {
       if (options.handleParserErrors === false) throw error;
       return failure(error);
+    }
+    // 部分扩展中止生成后会用 /sendas 插入提示。助手把它异步转成新输入，
+    // 等它回到侧栏时原发送锁已经释放，可能无限触发同一拦截器。转发前检查整条命令。
+    if (isPreparing?.() && steps.some(s => !s.entry && /^(send|sendas|trigger)$/i.test(s.name))) {
+      return failure('扩展正在准备本轮生成，无法重复发送消息');
     }
     const abortController = options.abortController ?? new AbortController();
     const scope = { parent: options.scope, pipe: '' };

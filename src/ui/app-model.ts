@@ -23,7 +23,7 @@ export type AppToolCall = (
 // bootstrap 只携带正文摘要。楼层变量按需读取，不能假定此处已拿到完整 StoryTurn。
 export type StoryTurnItem = Pick<StoryTurn,
   | 'userOnly' | 'turnId' | 'index' | 'userMessage' | 'userName' | 'narrative'
-  | 'displayNarrative' | 'memorySummary' | 'statsSnapshot' | 'createdAt'
+  | 'displayNarrative' | 'memorySummary' | 'statsSnapshot' | 'hidden' | 'createdAt'
 >;
 export type LiveState = Omit<LiveCharacterState, 'customFields' | 'updatedAt'>;
 export type WaveOption = NonNullable<StoryTurn['options']>[number];
@@ -39,7 +39,7 @@ export interface EmbeddedLoreEntrySummary {
   displayIndex?: number;
 }
 
-export interface HelperScriptSummary extends Pick<TavernHelperScript, 'id' | 'button'> {
+export interface HelperScriptSummary extends Pick<TavernHelperScript, 'id' | 'button' | 'writerAdapter'> {
   index: number;
   name: string;
   enabled: boolean;
@@ -130,7 +130,11 @@ export interface BootstrapData {
   scopedVariables?: SandboxScopedVariables;
   latestOptions: WaveOption[];
   storyTurns: StoryTurnItem[];
+  hiddenTurnCount?: number;
+  hiddenChangedCount?: number;
+  hiddenChangedIndices?: number[];
   chatSlots?: ChatSlotSummary[];
+  duplicatedSlotId?: string;
   activeChatSlot?: string;
   storyRevision?: string;
   globalRegexScripts?: RegexSummary[];

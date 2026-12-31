@@ -61,6 +61,22 @@ describe('managed extension slash commands', () => {
     expect(next).not.toHaveBeenCalled();
   });
 
+  it('never starts a second send from a generation interceptor, including a piped command', async () => {
+    let preparing = true;
+    const host = createHostSlashCommandRegistry(() => preparing);
+    const helper = vi.fn(async () => 'receipt');
+    vi.stubGlobal('window', { triggerSlash: helper });
+    host.registerSlashCommand('info', () => 'ready');
+    for (const cmd of ['/sendas name="Guide" missing history', '/send hello', '/setinput hello || /trigger']) {
+      expect(await host.executeSlashCommandsWithOptions(cmd)).toMatchObject({ isError: true });
+    }
+    expect(helper).not.toHaveBeenCalled();
+    expect((await host.executeSlashCommandsWithOptions('/info')).pipe).toBe('ready');
+    preparing = false;
+    expect((await host.executeSlashCommandsWithOptions('/sendas name="Guide" hello')).pipe).toBe('receipt');
+    expect(helper).toHaveBeenCalledTimes(1);
+  });
+
   it('forwards the entire original helper chain once and keeps the send receipt', async () => {
     const host = createHostSlashCommandRegistry();
     const shadow = vi.fn();

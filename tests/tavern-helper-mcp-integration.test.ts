@@ -8,6 +8,9 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { routeAppToolCalls } from './helpers/mcp-client.js';
 import { applyRegexScripts } from '../src/core/regex-engine.js';
+import { parseLorebookJson } from '../src/core/lorebook-engine.js';
+import { parsePresetJson } from '../src/core/preset-parser.js';
+import { StoryLogStore } from '../src/core/story-log.js';
 import { TavernStorage } from '../src/core/storage.js';
 import { prepareGlobalHelperImport } from '../src/ui/GlobalHelperManager.js';
 import type { AppRpcClient, AppToolResult } from '../src/ui/app-rpc.js';
@@ -79,6 +82,61 @@ describe('TavernHelper MCP actions end-to-end integration', () => {
     expect(new TavernStorage(dataDir).getConfig()).toMatchObject({
       panelFullscreenShortcut: '', memoryPlugin: { ...initial, usePresetSummary: false },
     });
+  });
+
+  it('previews saved history and rendered slots without executing templates or writing session state', async () => {
+    const storage = new TavernStorage(dataDir);
+    const log = new StoryLogStore(dataDir);
+    const preset = parsePresetJson({
+      prompts: [
+        { identifier: 'init', content: '{{setvar::name::访客}}' },
+        { identifier: 'charDescription', marker: true },
+        { identifier: 'worldInfoBefore', marker: true },
+        { identifier: 'chatHistory', marker: true },
+        { identifier: 'depth', injection_position: 1, injection_depth: 2, content: '预设深度二' },
+      ],
+      extensions: { regex_scripts: [
+        { findRegex: '/待替换/g', replaceString: '已替换', placement: [2], minDepth: 1, markdownOnly: true, promptOnly: true },
+      ] },
+    }, { id: 'style' });
+    const book = parseLorebookJson({ entries: [
+      { position: 0, key: ['花园'], content: '命中词条' },
+      { position: 0, key: ['隐秘'], content: '不应命中' },
+      { position: 4, depth: 3, constant: true, content: '深度三' },
+      { position: 4, depth: 0, constant: true, content: '深度零' },
+    ] });
+    storage.savePreset(preset);
+    storage.saveLorebook(book);
+    storage.saveCard({
+      id: 'actor', name: '向导', description: '{{getvar::name}}遇见{{char}} <%= 2 + 2 %>',
+      personality: '', scenario: '', firstMessage: '开场', messageExample: '', systemPrompt: '',
+      postHistoryInstructions: '', creatorNotes: '', tags: [], importedAt: '',
+    });
+    const scope = { cardId: 'actor', chatSlot: 'default', presetId: preset.id };
+    storage.saveConfig({
+      activeCardId: 'actor', activePresetId: preset.id, activeLorebookIds: [book.id],
+      enablePostHistoryInjection: true,
+      memoryPlugin: { enabled: true, recentFullFloors: 2, summaryLengthHint: 160, customPrompt: '', summaryDisplayMode: 'fold' },
+    });
+    log.appendTurn('actor', { userMessage: '出门', narrative: '旧正文', memorySummary: '旧摘要' });
+    log.appendTurn('actor', { userMessage: '观察', narrative: '花园待替换' });
+    const preview = (identifier?: string) => call('story_app_preview_context', { ...scope, identifier });
+    const session = storage.saveSession({ ...storage.getSession('default'), variables: { name: '读者' } });
+    const revision = log.getFileRevision('actor')!.revision;
+    const before = await preview();
+    expect(before.estimatedContextTokens).toBeGreaterThan(0);
+    expect(before).not.toHaveProperty('slotContent');
+    log.appendTurn('actor', { hidden: true, userMessage: '隐秘', narrative: '忽略'.repeat(3000) });
+    const history = await preview('chatHistory');
+    expect(history.estimatedContextTokens).toBe(before.estimatedContextTokens);
+    expect(history.slotContent).toMatch(/开场[\s\S]*旧摘要[\s\S]*花园已替换[\s\S]*深度三[\s\S]*预设深度二[\s\S]*深度零/);
+    expect(history.slotContent).not.toMatch(/忽略|隐秘|待替换|旧正文/);
+    expect((await preview('charDescription')).slotContent).toBe('访客遇见向导 <%= 2 + 2 %>');
+    expect((await preview('worldInfoBefore')).slotContent).toBe('命中词条');
+    expect(storage.getSession('default')).toEqual(session);
+    expect((await callRaw('story_app_preview_context', { ...scope, revision })).isError).toBe(true);
+    expect((await callRaw('story_app_preview_context', { ...scope, chatSlot: 'other' })).isError).toBe(true);
+    expect((await callRaw('story_app_preview_context', { ...scope, presetId: 'other' })).isError).toBe(true);
   });
 
   it('supports allowHostDomHelperMount config toggle with default true', async () => {
@@ -227,6 +285,41 @@ describe('TavernHelper MCP actions end-to-end integration', () => {
     expect((await call('story_app_get_card_frontend')).helperScripts).toEqual([]);
     await call('story_app_delete_global_helper', target);
     expect((await call('story_app_bootstrap')).globalHelperScripts).toEqual([]);
+  });
+
+  it('binds a writer adapter only by explicit choice and forgets it when the chosen script is replaced', async () => {
+    const first = { id: 'first', name: 'Sample', content: 'let a=1', enabled: false, writerAdapter: 'twintail' };
+    const second = { ...first, id: 'second', content: 'let b=1' };
+    const importScripts = (items: typeof first[]) => call('story_app_import_helper_script', {
+      filename: 'sample.json', jsonText: JSON.stringify(items),
+    });
+    const { globalHelperScripts: scripts } = await importScripts([first, second]);
+    expect(scripts.every((s: any) => !s.writerAdapter)).toBe(true);
+    const select = (index: number, writerAdapter: 'twintail' | null = 'twintail') => ({
+      id: scripts[index].id, index, contentHash: scripts[index].contentHash, writerAdapter,
+    });
+    const action = 'story_app_set_writer_adapter';
+    const bound = await call(action, select(0));
+    expect(bound.globalHelperScripts[0]).toMatchObject({ enabled: false, writerAdapter: 'twintail' });
+    expect((await call('story_app_get_card_frontend')).helperScripts).toEqual([]);
+    const toggle = (enabled: boolean) => call('story_app_toggle_global_helper', { id: first.id, enabled });
+    await toggle(true);
+    expect((await call('story_app_get_card_frontend')).helperScripts).toMatchObject([
+      { id: first.id, source: 'global', writerAdapter: 'twintail' },
+    ]);
+    await toggle(false);
+    expect((await call('story_app_get_card_frontend')).helperScripts).toEqual([]);
+    expect((await call('story_app_bootstrap')).globalHelperScripts[0].writerAdapter).toBe('twintail');
+    await call(action, select(1));
+    const persisted = () => new TavernStorage(dataDir).getGlobalHelperScripts().filter(s => s.writerAdapter).map(s => s.id);
+    expect(persisted()).toEqual([second.id]);
+    await call(action, select(1, null));
+    expect(persisted()).toEqual([]);
+    await call(action, select(1));
+    await importScripts([{ ...second, content: 'let b=2' }]);
+    expect(persisted()).toEqual([]);
+    expect((await callRaw(action, select(1))).isError).toBe(true);
+    expect(persisted()).toEqual([]);
   });
 
   it('handles preset full lifecycle, Blocker-1 (CE-1A/CE-1B), Blocker-2 (CE-3), Major-2 (CE-4B), uploadId, receiptOnly:false, active delete, rename errors, and toggle guards', async () => {

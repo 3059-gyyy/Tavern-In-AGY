@@ -56,6 +56,8 @@ export interface TavernHelperScript {
   info?: string;
   data?: Record<string, unknown>;
   source?: 'global' | 'preset' | 'card';
+  /** 仅由侧栏手动指定，随全局脚本停用而暂停。导入助手 JSON 时忽略。 */
+  writerAdapter?: 'twintail';
   button?: { enabled: boolean; buttons: TavernHelperScriptButton[] };
 }
 
@@ -178,6 +180,8 @@ export interface StoryTurn {
   statData?: Record<string, unknown>;
   /** Explicit message-variable replacement, including intentionally removed or empty data. */
   statDataReplaced?: boolean;
+  /** When true, this floor stays in the log and UI but is omitted from prompt history sent to the model. */
+  hidden?: boolean;
   options?: Array<{ label: string; category: string; text: string }>;
   createdAt: string;
 }
@@ -194,6 +198,8 @@ export interface MemoryPluginConfig {
   enabled: boolean;
   /** Let the preset alone decide whether and how to write a summary. */
   usePresetSummary?: boolean;
+  /** Read verified multi-turn summaries on resume. Never generate them. */
+  pairedHistory?: boolean;
   /** Number of latest floors (each user input = 1 floor, each assistant narrative = 1 floor) sent in full prose */
   recentFullFloors: number;
   /** Target character length hint for the per-turn summary (default 200) */
@@ -234,6 +240,8 @@ export interface PromptPaddingConfig {
 
 export interface PendingForkContext {
   cardId: string;
+  /** 同一份外部 JSONL 可以反复导入到不同槽位，回复 ID 并不跨存档唯一。 */
+  storyKey?: string;
   turns: StoryTurn[];
   state: LiveCharacterState;
   statData?: Record<string, unknown>;
@@ -249,6 +257,7 @@ export interface ScopedVariablesSnapshot {
 }
 
 export interface ScopedVariablesBuckets {
+  pairedHistoryByStoryKey?: Record<string, import('./paired-history.js').PairedHistory>;
   messageFieldsByStoryKey?: Record<string, Record<string, Record<string, unknown>>>;
   metadataByStoryKey?: Record<string, Record<string, unknown>>;
   chatByStoryKey?: Record<string, Record<string, unknown>>;
@@ -277,6 +286,8 @@ export interface ScriptPromptScope {
   turnId: string | null;
   submissionId: string;
   text: string;
+  /** 仅供本轮写手展示。快照、世界书与存档始终依据 text 原文。 */
+  writerInput?: string;
 }
 
 /** Which reusable subagent role a lease belongs to. The background analyzer is deliberately absent: it is disposable. */
@@ -304,6 +315,7 @@ export interface AgentLease {
   servedFloorsHash: string;
   /** World-book entry keys the leased subagent has already seen, so the delta only sends new ones. */
   seenLorebookKeys?: string[];
+  pairedPromptDigest?: string;
   /** Digest of the static prompt blocks (Author's Note + memory contract) the lease already holds. */
   staticPromptDigest?: string;
   /** Planner lease only: section digests (e.g. `index`) of the task prompt it already holds, for incremental tasks. */
@@ -328,6 +340,8 @@ export interface SessionRuntime {
   sessionStartCardId?: string;
   sessionStartStoryKey?: string;
   sessionStartContextEpoch?: number;
+  /** 有隐藏楼层时，非导演模式从存档读取扫描窗口，宿主转录仍含隐藏前的原文。 */
+  sessionStartHasHiddenTurns?: boolean;
   /** Changes when the active save or its history is replaced. */
   storyContextEpoch?: number;
   sessionStartPresetId?: string;
@@ -365,12 +379,21 @@ export interface SessionRuntime {
   pendingDirectorPromptScope?: ScriptPromptScope;
   /** Fallback user message captured by PreInvocation in case story_commit_turn omits userMessage */
   lastUserInputForCommit?: string;
+  /** 写手拿到过替换文本，提交时忽略其回显的 userMessage。 */
+  writerInputReplaced?: boolean;
   /** Last issued handoff ID, retained after consumption so untagged/delayed writes cannot bypass it. */
   lastIssuedCommitId?: string;
   /** Assigned by the RP origin hook, not provided by the writer. */
   directorOriginConversationId?: string;
   /** An immutable, per-child binding after seeing the parent's dispatch marker in host metadata. */
-  writerTurnBinding?: { turnId: string; rootConversationId: string; requiresDelta?: boolean };
+  writerTurnBinding?: {
+    turnId: string;
+    rootConversationId: string;
+    requiresDelta?: boolean;
+    /** Only the host's PreToolUse hook can mark this child as the submitter. Rebinding drops both fields. */
+    mcpSubmitted?: true;
+    receipt?: { floor: number; savedId: string; revision: string; notice: string; stopped?: true };
+  };
   /** Bound turnId for plain-text Stop hook auto-commit (works with or without rootConversationId). */
   stopHookTurnId?: string;
   /** Turn ID already auto-committed by the Stop hook so the 2nd-round receipt turn never double-commits or loops. */
@@ -401,6 +424,10 @@ export interface SessionRuntime {
   directorCommittedAt?: number;
   /** Unique USER_INPUT step stamp from transcript.jsonl (`step_index|created_at`) for exact per-turn PreInvocation deduplication */
   lastDispatchedUserStep?: string;
+  /** The RP window expects one verified receipt, scoped to its last dispatched input. */
+  mcpOnceTurnId?: string;
+  /** Set only for a single writer action on the current mcpOnceTurnId. */
+  pendingWriterWait?: { storyKey: string; recipient?: string };
   /** USER_INPUT step stamp of the latest `/rp` bind so follow-up tool invocations in the same `/rp` turn never rotate activeRpRelayToken */
   lastRpBindStepStamp?: string;
   /** Timestamp (`stagedSidePaneInputAt`) of the side-pane staged input already dispatched by PreInvocation */
@@ -769,6 +796,7 @@ export interface SessionSnapshot {
 }
 
 export interface ChatSlotSummary {
+  customName?: string;
   revision?: string;
   slotId: string;
   storyKey: string;
@@ -786,12 +814,16 @@ export interface UserPersona {
 export interface UserPersonaLibrary {
   activeId: string;
   profiles: UserPersona[];
+  /** Optional map of cardId -> personaId for automatic persona switching when changing cards. */
+  cardBindings?: Record<string, string>;
 }
 
 export type UserPersonaChange =
   | { type: 'create'; name: string; description: string }
   | { type: 'edit'; id: string; name: string; description: string }
-  | { type: 'activate' | 'delete'; id: string };
+  | { type: 'activate' | 'delete'; id: string }
+  | { type: 'bind'; id: string; cardId: string }
+  | { type: 'unbind'; cardId: string };
 
 export const READING_WIDTH_PERCENTAGES = ['60%', '70%', '80%', '90%', '100%'] as const;
 
@@ -817,9 +849,9 @@ export interface TavernConfig {
   directorMode?: boolean;
   /** Which subagent type Director Mode dispatches per turn: pure `story-writer` (default), enhanced `story-writer-enhanced`, or built-in `self` */
   directorSubagentType?: DirectorSubagentType;
-  /** How the writer subagent delivers story output: 'mcp_tool' (story_commit_turn) or 'plain_text_stop_hook' (default: zero tool calls, Stop hook auto-commit + 2nd-round short receipt) */
+  /** Plain text by default. MCP can use the writer's own confirmation or a verified local receipt. */
   writerCommitMode?: WriterCommitMode;
-  /** Model tier passed to invoke_subagent for the writer subagent (default 'inherit' = follow the main window) */
+  /** Tier or picker display name requested on writer dispatch. The host decides availability. */
   writerModel?: DirectorWriterModel;
   /** Turns one story-writer subagent may serve before it is retired and respawned (default 8, 0 = unlimited) */
   writerLeaseMaxTurns?: number;
@@ -853,6 +885,8 @@ export interface TavernConfig {
   authorsNoteEnabled?: boolean;
   /** Per-card active multi-playthrough chat slot id (`cardId -> slotId`, default `'default'`) */
   activeChatSlots?: Record<string, string>;
+  /** 用户自定义的显示名，按 storyKey 保存，不改变存档文件名。 */
+  chatSlotNames?: Record<string, string>;
   /** Selected opening greeting index per storyKey (0 = firstMessage, 1..N = alternateGreetings) */
   activeGreetingIndices?: Record<string, number>;
   /** Number of recent floors (user + assistant messages) shown by default before clicking "load earlier" (default 10 = 5 turns) */
@@ -1289,8 +1323,21 @@ export function createDefaultState(): LiveCharacterState {
 }
 
 export type DirectorSubagentType = 'story-writer' | 'story-writer-enhanced' | 'self';
-export type WriterCommitMode = 'mcp_tool' | 'plain_text_stop_hook';
-export type DirectorWriterModel = 'flash' | 'flash_lite' | 'pro' | 'inherit';
+export type WriterCommitMode = 'mcp_tool' | 'mcp_once' | 'plain_text_stop_hook';
+// Display names are client-dependent. Keep names separate from planner/analyzer tiers.
+export type DirectorWriterModel = string;
+export const WRITER_TIERS = ['inherit', 'pro', 'flash', 'flash_lite'] as const;
+export const WRITER_MODEL_NAMES = ['Carbon', 'Neon', 'Hydrogen', 'Helium'].flatMap(family =>
+  (family === 'Carbon' ? ['Low', 'Medium', 'High'] : ['Low', 'Medium', 'High', 'Extra'])
+    .map(level => 'Gemini ' + family + ' (' + level + ')'),
+);
+
+// This value is quoted in director instructions. Check label syntax here.
+// The host's picker determines which names are actually available.
+export function isWriterModel(value: unknown): value is DirectorWriterModel {
+  return typeof value === 'string' && value.length <= 80 && value.trim() === value &&
+    /^[A-Za-z0-9][A-Za-z0-9._+-]*(?: [A-Za-z0-9][A-Za-z0-9._+-]*){0,6}(?: \([A-Za-z0-9][A-Za-z0-9 ._+-]{0,19}\))?$/.test(value);
+}
 export type DirectorPlannerType = 'story-plot-planner' | 'story-plot-planner-enhanced';
 
 export function resolveDirectorSubagentTypes(
@@ -1315,8 +1362,8 @@ export function resolveDirectorSubagentTypes(
   return { writerType: 'story-writer', analyzerType: 'story-analyzer', plannerType: 'story-plot-planner' };
 }
 
-export function resolveDirectorWriterModel(raw?: DirectorWriterModel | string): DirectorWriterModel {
-  return raw === 'flash' || raw === 'flash_lite' || raw === 'pro' ? raw : 'inherit';
+export function resolveDirectorWriterModel(raw?: string): DirectorWriterModel {
+  return isWriterModel(raw) ? raw : 'inherit';
 }
 
 export function createDefaultConfig(): TavernConfig {

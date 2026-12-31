@@ -18,6 +18,7 @@ const extension = `
   import { getContext } from '../../../../scripts/extensions.js';
   const p = window.generationProbe;
   p.formatters = [messageFormatting, script.messageFormatting];
+  p.uploadHeaders = () => script.getRequestHeaders({ omitContentType: true });
   const ctx = getContext();
   p.saveReply = ctx.saveChat;
   p.bindBooks = () => {
@@ -75,6 +76,17 @@ const activeHelper = `
   eventOn(tavern_events.GENERATION_STARTED, () => {
     window.starts++;
     injectPrompts([{id:'local',content:'from-helper'}]);
+  });`;
+
+const mixedHelper = `
+  eventOn(tavern_events.CHAT_COMPLETION_PROMPT_READY, payload => {
+    payload.chat[0].content = payload.chat[0].content.slice(1);
+    payload.chat.splice(1, 0, {role:'system',content:'local addition'});
+  });
+  eventOn(tavern_events.CHAT_COMPLETION_SETTINGS_READY, request => {
+    window.helperRows = request.messages.map(m => m.content);
+    request.messages = request.messages.map(m => ({...m}));
+    request.messages[2].content = 'before input ' + request.messages[2].content;
   });`;
 
 Object.assign(App.prototype, {
@@ -138,7 +150,8 @@ async function scenario(name: string) {
   mode = name;
   (window as any).generationProbe = state = { events: [], stages: [], sends: [], cancels: [], abort: mode === 'abort' };
   const scripts = ['empty', 'both', 'legacy'].includes(mode) ? [{
-    id: 'example', name: 'example', enabled: true, content: (mode !== 'empty' ? activeHelper : '') + 'window.loadedProbe=true;',
+    id: 'example', name: 'example', enabled: true,
+    content: (mode !== 'empty' ? activeHelper : '') + (mode === 'both' ? mixedHelper : '') + 'window.loadedProbe=true;',
   }] : [];
   if (mode === 'switch') scripts.push({ id: 'global', name: 'global', enabled: true, content: 'window.loadedProbe=true;' });
   const directorMode = mode === 'both';
@@ -164,6 +177,11 @@ async function scenario(name: string) {
       window.fetch = (...args) => inner(...args);
       const res = await window.fetch('/csrf-token');
       check(res.ok && helper().requestCount === 1, 'layered request failed to reach host exactly once');
+      const { token } = await res.json();
+      const headers = state.uploadHeaders();
+      check(token && headers['X-CSRF-Token'] === token && !('Content-Type' in headers), 'invalid upload headers');
+      check(context().getRequestHeaders()['X-CSRF-Token'] === token &&
+        helper().getRequestHeaders()['X-CSRF-Token'] === token, 'inconsistent local token');
     } finally {
       window.fetch = original;
     }
@@ -227,7 +245,8 @@ async function scenario(name: string) {
       const expected = ['native Test', 'from-interceptor', 'from-prompt'];
       if (mode === 'both') {
         check(helper().starts === 1, 'duplicate iframe events');
-        expected.push('from-helper');
+        check(helper().helperRows.join() === 'tart,local addition,probe,from-interceptor', 'shared completion messages');
+        expected.push('from-helper', 'local addition', 'before input');
       }
       check(stage.injectedPrompts.map((p: any) => p.content).sort().join() === expected.sort().join(), 'prompt count');
       check(state.stages.length === 1 && state.sends.length === 1 && stage.text === 'probe' &&

@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef } from 'react';
+import { recordDiagnostic } from './runtime-diagnostics';
+import { isPreparationStage } from './compat/sandbox-protocol';
 import { normalizeScriptButtons } from '../core/helper-scripts';
 import type { ScriptInjectedPrompt, TavernHelperScriptButton } from '../core/types';
 import { replyToApiProxy, type SandboxApiProxy } from './sandbox-api-proxy';
@@ -23,6 +25,7 @@ import type { HelperGenerationBridge } from './compat/extension-generation';
 
 export interface MvuZodRuntimeHandle {
   generationBridge: () => HelperGenerationBridge | undefined;
+  getScriptHostExport: (scriptId: string, key: string) => unknown;
   previewSettlement: (turnId: string) => void;
   clickButton: (scriptId: string, buttonName: string) => void;
   prepareGeneration: (userText: string, generationType?: string) => Promise<ScriptInjectedPrompt[]>;
@@ -113,6 +116,19 @@ export function MvuZodRuntimeHost({
       const target = iframeRef.current?.contentWindow;
       return (target as (Window & { __tavernGenerationBridge?: HelperGenerationBridge }) | null)?.__tavernGenerationBridge;
     },
+    getScriptHostExport(scriptId, key) {
+      const target = iframeRef.current?.contentWindow as (Window & {
+        __tavernGetScriptHostExport?: (scriptId: string, key: string) => unknown;
+      }) | null;
+      if (!target || !iframeLoadedRef.current) return;
+      try {
+        const exported = target.__tavernGetScriptHostExport?.(scriptId, key);
+        // 其它脚本或扩展可能已从 iframe 外部接管同名字段，不触发未知的 getter。
+        if (Object.getOwnPropertyDescriptor(window, key)?.value === exported) return exported;
+      } catch {
+        // 忽略已卸载或跨域的 iframe。
+      }
+    },
     previewSettlement(turnId) {
       if (onSettlementPreview) iframeRef.current?.contentWindow?.postMessage({ type: 'tavern:previewSettlement', turnId }, '*');
     },
@@ -148,12 +164,14 @@ export function MvuZodRuntimeHost({
       return new Promise<ScriptInjectedPrompt[]>((resolve) => {
         const timer = window.setTimeout(() => {
           pendingPreparesRef.current.delete(requestId);
+          recordDiagnostic({ source: 'helper', event: 'prepare.failed', level: 'warn', reason: 'timeout' });
           resolve([]);
         }, 195_000);
         pendingPreparesRef.current.set(requestId, { resolve, timer });
         try {
           target.postMessage({ type: 'tavern:prepareGeneration', requestId, userText, generationType }, '*');
-        } catch {
+        } catch (error) {
+          recordDiagnostic({ source: 'helper', event: 'prepare.failed', level: 'error', reason: 'transport', error });
           window.clearTimeout(timer);
           pendingPreparesRef.current.delete(requestId);
           resolve([]);
@@ -177,7 +195,7 @@ export function MvuZodRuntimeHost({
   const scriptsSignature = useMemo(
     () =>
       frontend
-        ? JSON.stringify([frontend.cardId, frontend.presetId, runtimeRevision, panelScope, enabledScripts.map(s => [s.id, s.name, s.content.length, s.button])])
+        ? JSON.stringify([frontend.cardId, frontend.presetId, runtimeRevision, panelScope, enabledScripts.map(s => [s.id, s.name, s.source, s.contentHash, s.content.length, s.button, s.writerAdapter])])
         : '',
     [frontend, enabledScripts, runtimeRevision, panelScope],
   );
@@ -249,6 +267,10 @@ export function MvuZodRuntimeHost({
           encoding: msg.encoding === 'base64' ? 'base64' : 'utf8',
           mimeType: typeof msg.mimeType === 'string' ? msg.mimeType : undefined,
         });
+      } else if (msg.type === 'tavern:prepareGenerationStage') {
+        if (pendingPreparesRef.current.has(msg.preparationId) && isPreparationStage(msg.stage)) {
+          recordDiagnostic({ source: 'helper', event: msg.stage });
+        }
       } else if (msg.type === 'tavern:prepareGenerationResult' && typeof msg.requestId === 'string') {
         const pending = pendingPreparesRef.current.get(msg.requestId);
         if (pending) {
@@ -440,7 +462,18 @@ export function MvuZodRuntimeHost({
   const srcDoc = useMemo(() => {
     if (!frontend || (!panelScope && enabledScripts.length === 0)) return '';
     bakedStatJsonRef.current = stableStringify(statData ?? {});
-    const html = buildHelperScriptsStageHtml(enabledScripts, {
+    // 嵌套侧栏的外层窗口可能跨域。全局助手在注册菜单时就会查找 top，
+    // 此时用户还没选择写手适配。只在外层不可读时替换普通全局助手的窗口。
+    let needsSidebarWindow = false;
+    if (panelScope && window.top !== window) {
+      try { void window.top?.document; } catch { needsSidebarWindow = true; }
+    }
+    const stageScripts = enabledScripts.map(script => ({
+      ...script,
+      useHostWindow: Boolean(panelScope && script.source === 'global' && (script.writerAdapter || needsSidebarWindow)),
+      allowHostExport: Boolean(panelScope && script.source === 'global' && script.writerAdapter),
+    }));
+    const html = buildHelperScriptsStageHtml(stageScripts, {
       userName,
       charName: frontend.cardName,
     });

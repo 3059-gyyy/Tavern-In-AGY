@@ -16,6 +16,7 @@ interface ManagedExtensionsSettingsProps {
   onImportFiles?: (files: FileList) => Promise<void>;
   helpers?: React.ComponentProps<typeof GlobalHelperList>['scripts'];
   onToggleHelper?: React.ComponentProps<typeof GlobalHelperList>['onToggle'];
+  onSetWriterAdapter?: React.ComponentProps<typeof GlobalHelperList>['onSetWriterAdapter'];
   onImportHelper?: (file: File) => Promise<boolean>;
   onInstallUrl?: (url: string, branch?: string, catalogCommit?: string) => Promise<boolean | void>;
   installingCatalogUrl?: string | null;
@@ -53,7 +54,7 @@ export function ManagedExtensionsSettings({
   busy = false,
   onToggle,
   onImportFiles,
-  helpers, onToggleHelper, onImportHelper,
+  helpers, onToggleHelper, onImportHelper, onSetWriterAdapter,
   onInstallUrl,
   installingCatalogUrl,
   onCheckUpdates,
@@ -463,7 +464,8 @@ export function ManagedExtensionsSettings({
         <div className="card-box" style={{ minWidth: 0 }}>
           <strong>全局助手脚本</strong>
           <div className="muted">与「预设」共用开关，启用后可读取和修改所有角色的对话。请只启用可信脚本。</div>
-          <GlobalHelperList scripts={helpers} busy={actionBusy} onToggle={onToggleHelper} />
+          <GlobalHelperList scripts={helpers} busy={actionBusy} onToggle={onToggleHelper}
+            onSetWriterAdapter={onSetWriterAdapter} />
         </div>
       )}
       {manager}

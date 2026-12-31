@@ -3,7 +3,7 @@
 // 新增脚本可参考 compat/helper-scripts.ts 的 buildInlineHelperTags，在这里接入生成结果。
 // iframe 读不到宿主模块的局部变量，不要让内嵌脚本直接引用它们。
 
-import { IFRAME_EVENT_TYPES, ST_EVENT_TYPES } from './st-context';
+import { getRequestHeaders, IFRAME_EVENT_TYPES, ST_EVENT_TYPES } from './st-context';
 import { createChatApiFetch } from './sandbox-api-proxy';
 import { buildSandboxExportBridgeScript } from './export-bridge';
 import { sandboxJQueryScript } from './compat/panel-bridge';
@@ -526,11 +526,14 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       if (typeof prop !== 'string') return true;
       return !prop.startsWith('__TAVERN_') && !prop.startsWith('__tavern');
     }
-    parentProxy = new Proxy(originalParent, {
-      get(target, prop) {
+    // 脚本可能在异步初始化后才导出 API，届时当前脚本 ID 已清空。
+    // 以写入时使用的窗口代理识别来源，所有代理仍共用监听器与卸载记录。
+    const scriptParentIds = new WeakMap();
+    const parentWindowHandler = {
+      get(target, prop, receiver) {
         if (prop === '__tavernRawTarget') return target;
         if ((prop === 'parent' || prop === 'window' || prop === 'self' || prop === 'top' || prop === 'globalThis') && canOverrideProxyGet(target, prop)) {
-          return parentProxy;
+          return scriptParentIds.has(receiver) ? receiver : parentProxy;
         }
         if (prop === 'document' && canOverrideProxyGet(target, prop)) {
           return parentDocumentProxy;
@@ -550,7 +553,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         if (typeof val === 'function') {
           // 助手会用严格相等判断自己的拦截器是否安装成功。再包一层会让它重复安装，
           // 其它扩展接管 fetch 后，旧拦截器仍会处理同一请求。
-          if (recordedParentWrites.get(prop)?.assignedFunction === val || !canOverrideProxyGet(target, prop)) return val;
+          if (recordedParentWrites.get(prop)?.assignedFunctions?.has(val) || !canOverrideProxyGet(target, prop)) return val;
           let wrapped = parentWinFnCache.get(val);
           if (!wrapped) {
             const isJq = prop === '$' || prop === 'jQuery';
@@ -558,7 +561,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
             const isRemoveListener = prop === 'removeEventListener';
             wrapped = new Proxy(val, {
               apply(rawFn, thisArg, args) {
-                const effectiveThis = (thisArg === parentProxy || thisArg == null) ? target : thisArg;
+                const effectiveThis = (thisArg === parentProxy || scriptParentIds.has(thisArg) || thisArg == null) ? target : thisArg;
                 if (isJq && args.length > 0) {
                   const nextArgs = args.slice();
                   nextArgs[0] = unwrapProxyArg(nextArgs[0]);
@@ -582,11 +585,17 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         }
         return val;
       },
-      set(target, prop, value) {
+      set(target, prop, value, receiver) {
         if (shouldTrackParentWrite(prop)) {
           if (window.__tavernPagehideDispatched) {
             if (value !== undefined && value !== null && value !== false) {
-              recordedParentWrites.delete(prop);
+              // 脚本主动还原 fetch 等函数时，保存的是代理。将代理留在宿主会引用已卸载的 iframe。
+              const record = recordedParentWrites.get(prop);
+              const original = record?.originalValue;
+              if (scriptParentIds.has(receiver) && parentWinFnCache.get(original) === value) value = original;
+              // 两个助手依次包装同一函数时，后卸载的助手可能只还原到上一层。
+              // 保留这条记录，让最终清理继续恢复宿主原函数。
+              if (!record?.assignedFunctions?.has(value)) recordedParentWrites.delete(prop);
             }
           } else if (!recordedParentWrites.has(prop)) {
             let exists = false;
@@ -600,7 +609,12 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         }
         const written = Reflect.set(target, prop, value, target);
         const record = recordedParentWrites.get(prop);
-        if (written && record) record.assignedFunction = typeof value === 'function' ? value : undefined;
+        if (written && record) {
+          if (typeof value === 'function') (record.assignedFunctions ??= new WeakSet()).add(value);
+          const scriptId = scriptParentIds.get(receiver);
+          record.hostExport = scriptId && window.__TAVERN_SCRIPT_REGISTRY__?.get(scriptId)?.allowHostExport === true
+            ? { scriptId, value } : undefined;
+        }
         return written;
       },
       deleteProperty(target, prop) {
@@ -613,12 +627,27 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
           } catch {}
           recordedParentWrites.set(prop, { exists, originalValue });
         }
-        return Reflect.deleteProperty(target, prop);
+        const removed = Reflect.deleteProperty(target, prop);
+        const record = recordedParentWrites.get(prop);
+        if (removed && record) record.hostExport = undefined;
+        return removed;
       },
       has(target, prop) {
         return Reflect.has(target, prop);
       },
-    });
+    };
+    parentProxy = new Proxy(originalParent, parentWindowHandler);
+    window.__tavernScriptHostWindow = function() {
+      const id = window.__TAVERN_CURRENT_SCRIPT_ID__;
+      if (!isStageAlive() || window.__TAVERN_SCRIPT_REGISTRY__?.get(id)?.useHostWindow !== true) return;
+      const view = new Proxy(originalParent, parentWindowHandler);
+      scriptParentIds.set(view, id);
+      return view;
+    };
+    window.__tavernGetScriptHostExport = function(scriptId, key) {
+      const item = recordedParentWrites.get(key)?.hostExport;
+      if (item && item.scriptId === scriptId && isStageAlive()) return item.value;
+    };
     try {
       Object.defineProperty(window, 'parent', {
         get: () => parentProxy,
@@ -663,6 +692,11 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       recordedParentListeners.length = 0;
       for (const [prop, record] of recordedParentWrites.entries()) {
         try {
+          // 别覆盖助手挂载后由宿主或其他扩展接管的函数。
+          if (record.assignedFunctions) {
+            const current = Object.getOwnPropertyDescriptor(originalParent, prop)?.value;
+            if (typeof current === 'function' && !record.assignedFunctions.has(current)) continue;
+          }
           if (record.exists) {
             Reflect.set(originalParent, prop, record.originalValue, originalParent);
           } else {
@@ -822,6 +856,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     }
   }
   const LISTENERS = new Map();
+  const getRequestHeaders = ${getRequestHeaders.toString()};
   const apiRequests = new Map();
   const rawDocBaseUri = (typeof document !== 'undefined' && document && typeof document.baseURI === 'string')
     ? document.baseURI
@@ -928,6 +963,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
           if (parsedUrl.origin === sandboxBaseParsed.origin || parsedUrl.origin === 'https://tavern.local') {
             pathOnly = parsedUrl.pathname;
           }
+        }
+        if (pathOnly === '/csrf-token' && String(init?.method ?? input?.method ?? 'GET').toUpperCase() === 'GET') {
+          return Promise.resolve(Response.json({ token: getRequestHeaders()['X-CSRF-Token'] }));
         }
         if (
           pathOnly.startsWith('/api/') &&
@@ -1416,7 +1454,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         widgetId: WID,
         type: 'tavern:updateScopedVars',
         scope: scope,
-        target: scope === 'chat' ? statWriteScope() : undefined,
+        target: scope === 'chat' || scope === 'script' ? statWriteScope() : undefined,
         scriptId: scriptId,
         data: cloneDeep(data || {}),
       }, '*');
@@ -3338,7 +3376,6 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   }
   const eventTypes = ${safeJsonForInlineScript(ST_EVENT_TYPES)};
   const eventSource = { on: eventOn, once: eventOnce, makeFirst: eventMakeFirst, makeLast: eventMakeLast, off: eventRemoveListener, removeListener: eventRemoveListener, emit: eventEmit, emitAndWait: eventEmitAndWait };
-  const getRequestHeaders = () => ({ 'Content-Type': 'application/json' });
   const fallbackSettings = {
     regexBinding: {},
     variables: { global: {} },
@@ -4772,6 +4809,10 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         activeGenAbort = controller;
         (async function(){
           try {
+            // 混合路径在宿主记录事件。纯助手路径在实际调用前通知，监听器挂起时也能定位阶段。
+            const reportStage = stage => {
+              originalParent.postMessage({ widgetId: WID, type: 'tavern:prepareGenerationStage', preparationId: reqId, stage }, '*');
+            };
             const userChatIndex = beginGenerationUser(userText);
             const options = {
               automatic_trigger: false,
@@ -4781,6 +4822,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
             };
             await emitPairAndWait(tavern_events.MESSAGE_SENT, eventTypes.MESSAGE_SENT, userChatIndex);
             await emitPairAndWait(tavern_events.USER_MESSAGE_RENDERED, eventTypes.USER_MESSAGE_RENDERED, userChatIndex);
+            reportStage(eventTypes.GENERATION_STARTED);
             await emitPairAndWait(tavern_events.GENERATION_STARTED, eventTypes.GENERATION_STARTED, genType, options, false);
             await emitPairAndWait(tavern_events.GENERATION_AFTER_COMMANDS, eventTypes.GENERATION_AFTER_COMMANDS, genType, options, false);
             const prompts = await resolveActiveInjectedPrompts();
@@ -4791,8 +4833,10 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
               const originals = new Map(chat.map(message => [message, { ...message }]));
               const priorMessages = Array.from(originals.values());
               const payload = { chat, dryRun: false };
+              reportStage(eventTypes.CHAT_COMPLETION_PROMPT_READY);
               await emitPairAndWait(tavern_events.CHAT_COMPLETION_PROMPT_READY, eventTypes.CHAT_COMPLETION_PROMPT_READY, payload);
               const request = { type: genType, messages: payload.chat };
+              reportStage(eventTypes.CHAT_COMPLETION_SETTINGS_READY);
               await emitPairAndWait(tavern_events.CHAT_COMPLETION_SETTINGS_READY, eventTypes.CHAT_COMPLETION_SETTINGS_READY, request);
               if (!controller?.signal.aborted) {
                 for (const [index, message] of request.messages.entries()) {

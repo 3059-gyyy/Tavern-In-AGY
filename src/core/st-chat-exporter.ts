@@ -1,3 +1,4 @@
+import { exportHistorySnapshot, type PairedHistory } from './paired-history.js';
 import type { StoryTurn } from './types.js';
 
 interface ChatExport {
@@ -9,22 +10,27 @@ interface ChatExport {
   turns: StoryTurn[];
   choices?: StoryTurn[];
   variables?: Record<string, unknown>;
+  slotName?: string;
+  pairedHistory?: PairedHistory;
 }
 
 function replyExtra(turn: StoryTurn) {
-  return { reasoning: turn.thought, tavern_memory_summary: turn.memorySummary };
+  return { reasoning: turn.thought, tavern_memory_summary: turn.memorySummary, tavern_hidden_turn: turn.hidden };
 }
 
 /** Export the saved messages, before any display regexes or extension DOM edits. */
 export function serializeSillyTavernChat({
-  characterName, userName, legacyUserName, greetings, greetingIndex, turns, choices, variables,
+  characterName, userName, legacyUserName, greetings, greetingIndex, turns, choices, variables, slotName, pairedHistory,
 }: ChatExport): string {
   const created = turns[0]?.createdAt ?? new Date().toISOString();
+  const opening = Math.max(0, Math.min(greetingIndex, greetings.length - 1));
   const lines = [JSON.stringify({
     user_name: userName, character_name: characterName, create_date: created,
-    chat_metadata: variables ? { variables } : {},
+    chat_metadata: {
+      variables, tavern_slot_name: slotName,
+      tavern_paired_history: exportHistorySnapshot(pairedHistory, turns, opening),
+    },
   })];
-  const opening = Math.max(0, Math.min(greetingIndex, greetings.length - 1));
   if (greetings[opening]?.trim()) {
     lines.push(JSON.stringify({
       name: characterName, is_user: false, is_system: false, send_date: created,
@@ -36,7 +42,7 @@ export function serializeSillyTavernChat({
       lines.push(JSON.stringify({
         name: turn.userName || legacyUserName || userName, is_user: true, is_system: false,
         send_date: turn.createdAt, mes: turn.userMessage ?? '',
-        extra: turn.userOnly ? { tavern_user_only: true } : {},
+        extra: turn.userOnly ? { tavern_user_only: true, tavern_hidden_turn: turn.hidden } : {},
       }));
     }
     if (turn.userOnly) continue;

@@ -15,6 +15,14 @@ it.skipIf(!chrome)('fits runtime settings and ignores old update checks after st
   await runBrowserFixture('tests/runtime-settings.fixture.tsx');
 }, 60_000);
 
+it.skipIf(!chrome)('keeps persona bindings scoped to the selected card on narrow and wide panels', async () => {
+  await runBrowserFixture('tests/persona-bindings.fixture.tsx');
+}, 60_000);
+
+it.skipIf(!chrome)('reviews and exports a redacted diagnostic snapshot on desktop and Companion', async () => {
+  await runBrowserFixture('tests/runtime-diagnostics.fixture.tsx');
+}, 60_000);
+
 it.skipIf(!chrome)('dispatches generation once with and without an active helper and cancels stale sends', async () => {
   await runBrowserFixture('tests/st-extension-generation.fixture.tsx');
 }, 60_000);
@@ -57,6 +65,10 @@ it.skipIf(!chrome)('shows extension toast messages without blocking sidebar cont
 
 it.skipIf(!chrome)('activates managed modules inside cross-origin srcdoc and blob sidebars', async () => {
   await runBrowserFixture('tests/extension-frame.fixture.ts');
+}, 60_000);
+
+it.skipIf(!chrome)('keeps opted-in helper window lookups and cleanup inside a nested sidebar', async () => {
+  await runBrowserFixture('tests/helper-window.fixture.ts');
 }, 60_000);
 
 async function runBrowserFixture(entry: string) {

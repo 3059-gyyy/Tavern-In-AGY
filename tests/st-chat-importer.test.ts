@@ -3,9 +3,30 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { parseSillyTavernChatJsonl } from '../src/core/st-chat-importer.js';
+import { serializeSillyTavernChat } from '../src/core/st-chat-exporter.js';
 import { StoryLogStore, resolveStoryKey } from '../src/core/story-log.js';
 
 describe('parseSillyTavernChatJsonl', () => {
+  it('round trips visibility for user-only turns and each candidate independently', () => {
+    const createdAt = '2026-01-01T01:00:00.000Z';
+    const a = { index: 2, turnId: 'a', narrative: 'A', userMessage: '继续', createdAt };
+    const b = { ...a, turnId: 'b', narrative: 'B', hidden: true };
+    for (const selected of [a, b]) {
+      const jsonl = serializeSillyTavernChat({
+        characterName: '角色', userName: '玩家', greetings: [], greetingIndex: 0,
+        turns: [
+          { index: 1, turnId: 'u', userOnly: true, userMessage: '先停下', narrative: '', createdAt, hidden: true },
+          selected,
+        ],
+        choices: [a, b],
+      });
+      const result = parseSillyTavernChatJsonl(jsonl);
+      expect(result.turns[0]).toMatchObject({ userOnly: true, hidden: true });
+      expect(Boolean(result.turns[1].hidden)).toBe(selected === b);
+      expect(result.replyChoices?.map(c => Boolean(c.hidden))).toEqual([false, true]);
+    }
+  });
+
   it('parses standard ST jsonl, deduplicates matched alternate greeting, and extracts stat_data & reasoning', () => {
     const greetings = [
       'Opening zero text that is long enough to be distinct from others.',

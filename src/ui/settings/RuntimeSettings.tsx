@@ -1,4 +1,7 @@
 import React from 'react';
+import { isWriterModel } from '../../core/types';
+import { selectedWriterModel, WriterModelOptions } from '../WriterModelOptions';
+import { SlotActions } from '../reader/SlotActions';
 import { DeleteSlotButton } from '../reader/DeleteHistoryButton';
 import type { BootstrapData } from '../app-model';
 import type { SettingsActions } from './useSettingsDrafts';
@@ -8,21 +11,25 @@ interface RuntimeSettingsProps {
   activeCard: Pick<BootstrapData['cards'][number], 'name'> | null;
   actions: Pick<SettingsActions, 'callTool' | 'setStatusMsg'>;
   pendingSend: boolean;
+  blockSlotChanges?: boolean;
   updateFlowLocked: boolean;
   writerSwitchLocked: boolean;
   handleSelectDirectorSubagent: (value: string) => Promise<void>;
 }
 
 export function RuntimeSettings({
-  data, activeCard, actions, pendingSend, updateFlowLocked, writerSwitchLocked, handleSelectDirectorSubagent,
+  data, activeCard, actions, pendingSend, blockSlotChanges, updateFlowLocked, writerSwitchLocked, handleSelectDirectorSubagent,
 }: RuntimeSettingsProps) {
   const { callTool, setStatusMsg } = actions;
   const slotsLocked = pendingSend || updateFlowLocked;
+  const modelLocked = slotsLocked || writerSwitchLocked || data.config.directorSubagentType === 'self';
+  const model = selectedWriterModel(data.config);
+  const nameInput = React.useRef<HTMLInputElement>(null);
   return (
     <>
       {activeCard && (data.chatSlots?.length ?? 0) > 0 && (
         <div className="card-box">
-          <div className="row">
+          <div className="row slot-row">
             <strong>多周目存档管理（{activeCard.name}）</strong>
             <button
               className="btn btn-xs btn-primary"
@@ -38,12 +45,12 @@ export function RuntimeSettings({
           {(data.chatSlots ?? []).map((slot) => {
             const isCurrent = (data.activeChatSlot || 'default') === slot.slotId;
             return (
-              <div key={slot.slotId} className="row">
+              <div key={slot.storyKey} className="row slot-row">
                 <span className={isCurrent ? '' : 'muted'}>
                   {isCurrent ? '● ' : ''}
                   {slot.label}
                 </span>
-                <div style={{ display: 'flex', gap: 4 }}>
+                <div className="slot-row-actions">
                   {!isCurrent && (
                     <button
                       className="btn btn-xs"
@@ -55,6 +62,8 @@ export function RuntimeSettings({
                       切换
                     </button>
                   )}
+                  <SlotActions slot={slot} disabled={slotsLocked || Boolean(blockSlotChanges)}
+                    callTool={callTool} setStatusMsg={setStatusMsg} />
                   <DeleteSlotButton slot={slot} disabled={slotsLocked} callTool={callTool} setStatusMsg={setStatusMsg} />
                 </div>
               </div>
@@ -104,7 +113,7 @@ export function RuntimeSettings({
           <div>
             <div>子智能体落盘方式</div>
             <div className="muted">
-              默认使用「纯文本直出 + Stop 钩子自动落盘」：子智能体全程零工具调用，直接流式输出纯文本正文，由本地 Stop 钩子自动落盘至侧边栏再返回极简 1 行回执；也可随时切回经典 <code>story_commit_turn</code> 工具提交。跨轮复用的写手在两种方式下都同样有效。
+              默认纯文本直出，由 Stop 钩子保存。经典 MCP 由写手提交后确认。单次提交由本机核实保存后回报楼号，减少写手收尾调用。仅支持普通写手，其他写手或无法核实时按经典 MCP 确认。
             </div>
           </div>
           <select
@@ -112,49 +121,54 @@ export function RuntimeSettings({
             value={data.config.writerCommitMode ?? 'plain_text_stop_hook'}
             disabled={pendingSend}
             onChange={async (e) => {
-              const nextMode =
-                e.target.value === 'mcp_tool'
-                  ? 'mcp_tool'
-                  : 'plain_text_stop_hook';
+              const { value, selectedOptions } = e.target;
+              const nextMode = value === 'mcp_tool' || value === 'mcp_once' ? value : 'plain_text_stop_hook';
+              const label = selectedOptions[0].text;
               const ok = await callTool('story_app_update_config', {
                 writerCommitMode: nextMode,
               });
-              setStatusMsg(
-                ok
-                  ? nextMode === 'plain_text_stop_hook'
-                    ? '已切换为「纯文本直出 + Stop 钩子自动落盘」（默认 · 零工具调用）'
-                    : '已切换为「MCP 工具提交（story_commit_turn）」'
-                  : '切换子智能体落盘方式失败',
-              );
+              setStatusMsg(ok ? `已切换为「${label}」` : '切换子智能体落盘方式失败');
             }}
           >
             <option value="plain_text_stop_hook">纯文本直出 + Stop 钩子自动落盘（默认 · 零工具调用）</option>
             <option value="mcp_tool">MCP 工具提交（经典 · story_commit_turn）</option>
+            <option value="mcp_once">MCP 单次提交（普通写手 · 本机回执）</option>
           </select>
         </div>
         <div className="row runtime-setting-row" style={{ marginTop: 8 }}>
           <div>
             <div>写手模型档位</div>
             <div className="muted">
-              传给 <code>invoke_subagent</code> 的 <code>Model</code>：默认 <code>inherit</code> 跟随主窗口所选模型；也可让写手单独用 <code>pro</code> / <code>flash</code> / <code>flash_lite</code>，主窗口保持轻量模型。内置 <code>self</code> 始终跟随主窗口，此项不生效。
+              默认跟随主窗口，也可用 <code>pro</code> 等档位让宿主分配。指定模型需客户端支持，当前限个人 Google 账号在 Gemini 主对话中选择可用的 Gemini 模型。更换后下轮重建写手。内置 <code>self</code> 始终跟随主窗口。
             </div>
           </div>
           <select
             className="input runtime-setting-select"
-            value={data.config.writerModel ?? 'inherit'}
-            disabled={
-              writerSwitchLocked ||
-              data.config.directorSubagentType === 'self'
-            }
+            value={model}
+            title={model}
+            aria-label="写手模型档位"
+            disabled={modelLocked}
             onChange={(e) => {
               void callTool('story_app_update_config', { writerModel: e.target.value });
             }}
           >
-            <option value="inherit">inherit（默认 · 跟随主窗口）</option>
-            <option value="pro">pro（强推理）</option>
-            <option value="flash">flash（轻量快速）</option>
-            <option value="flash_lite">flash_lite（极速低耗）</option>
+            <WriterModelOptions current={model} />
           </select>
+          <details key={data.config.writerModel} style={{ width: '100%' }}>
+            <summary>指定其他模型</summary>
+            <p className="muted">请照填模型选择器里的显示名和思考档。内部 ID 可能不生效。保存只检查格式，请在首次派发后核对实际模型。</p>
+            <input className="input" aria-label="指定写手模型名称" maxLength={80} ref={nameInput}
+              disabled={modelLocked} placeholder="Gemini Neon (High)" style={{ width: '100%' }} />
+            <button type="button" className="btn btn-xs" disabled={modelLocked} onClick={async () => {
+              const writerModel = nameInput.current?.value.trim();
+              if (!isWriterModel(writerModel)) {
+                setStatusMsg('请按模型名称填写，可含英文、数字、空格、点、加减号、下划线和末尾档位括号。');
+                return;
+              }
+              const saved = await callTool('story_app_update_config', { writerModel });
+              setStatusMsg(saved ? '已保存写手模型偏好 · ' + writerModel : '未能保存写手模型');
+            }}>应用模型</button>
+          </details>
         </div>
         <div className="row runtime-setting-row" style={{ marginTop: 8 }}>
           <div>

@@ -12,6 +12,7 @@ import { handlePreInvocation } from '../src/agy/hook-pre-invocation.js';
 import { handleSessionStart } from '../src/agy/hook-session-start.js';
 import { buildChatRows } from '../src/ui/chat-rows.js';
 import { stageImInboundTurn } from '../src/agy/im-dispatcher.js';
+import { tryHandleImSlashCommand } from '../src/agy/im-commands.js';
 import { countStoryFloors } from '../src/core/memory-engine.js';
 
 describe('player personas through the side-pane MCP bridge', () => {
@@ -284,6 +285,103 @@ describe('player personas through the side-pane MCP bridge', () => {
     ].map(row => JSON.stringify(row)).join('\n');
     const result = await call('story_app_import_chat_history', { filename: 'story.jsonl', cardId: 'hero', jsonText });
     expect(result.storyTurns).toMatchObject([{ userName: '沈砚', userMessage: '开门了\n\n我进来', narrative: '你好' }]);
+  });
+
+  async function bindTwoCards() {
+    storage.saveCard({ ...storage.getCard('hero')!, id: 'villain', name: '古堡' });
+    const original = await call(action);
+    const added = await call(action, { revision: original.revision, change: create });
+    await call('story_app_update_config', { activeCardId: 'villain' });
+    const bound1 = await call(action, {
+      revision: added.revision,
+      change: { type: 'bind', id: added.activeId, cardId: 'villain' },
+    });
+    expect(bound1.cardBindings).toEqual({ villain: added.activeId });
+    await call('story_app_update_config', { activeCardId: 'hero' });
+    const bound2 = await call(action, {
+      revision: bound1.revision,
+      change: { type: 'bind', id: original.activeId, cardId: 'hero' },
+    });
+    expect(bound2.cardBindings).toEqual({ villain: added.activeId, hero: original.activeId });
+    expect(storage.getConfig().userName).toBe('沈砚');
+    return { original, added, bound2 };
+  }
+
+  it('binds personas to cards, auto-switches persona on card change, supports unbind and cleans up on delete', async () => {
+    const { added } = await bindTwoCards();
+
+    // Switching activeCardId to villain should auto-switch persona to 林溪
+    const switchedToVillain = await call('story_app_update_config', { activeCardId: 'villain' });
+    expect(switchedToVillain.config).toMatchObject({ activeCardId: 'villain', userName: '林溪', userPersona: create.description });
+
+    // Switching back to hero should auto-switch persona back to 沈砚
+    const switchedToHero = await call('story_app_update_config', { activeCardId: 'hero' });
+    expect(switchedToHero.config).toMatchObject({ activeCardId: 'hero', userName: '沈砚' });
+
+    // Unbind hero and delete 林溪 (should also clean villain binding)
+    const afterSwitch = await call(action);
+    const unbound = await call(action, {
+      revision: afterSwitch.revision,
+      change: { type: 'unbind', cardId: 'hero' },
+    });
+    expect(unbound.cardBindings).toEqual({ villain: added.activeId });
+    const deleted = await call(action, {
+      revision: unbound.revision,
+      change: { type: 'delete', id: added.activeId },
+    });
+    expect(deleted.cardBindings).toBeUndefined();
+  });
+
+  it('respects a manual override on the same card and applies bindings through IM and helper switches', async () => {
+    const { added, bound2 } = await bindTwoCards();
+    await call(action, { revision: bound2.revision, change: { type: 'activate', id: added.activeId } });
+    await call('story_app_new_chat_slot');
+    await call('story_app_switch_character_by_name', { name: '书店' });
+    expect(storage.getConfig().userName).toBe('林溪');
+    await call('story_app_update_config', { activeCardId: 'villain' });
+    await tryHandleImSlashCommand(storage, {
+      id: 'cmd', provider: 'telegram', chatId: 'tmp', messageId: 'm1', text: '/card 书店', receivedAt: Date.now(),
+    }, vi.fn());
+    expect(storage.getConfig()).toMatchObject({ activeCardId: 'hero', userName: '沈砚' });
+    await call('story_app_switch_character_by_name', { name: '古堡' });
+    expect(storage.getConfig()).toMatchObject({ activeCardId: 'villain', userName: '林溪' });
+  });
+
+  it('uses the destination persona for unnamed imports and preserves explicit authors', async () => {
+    await bindTwoCards();
+    const jsonText = [
+      { user_name: 'unused', character_name: '古堡', chat_metadata: {} },
+      { is_user: true, mes: '开门' },
+      { name: '沈砚', is_user: true, mes: '招手' },
+      { name: '古堡', is_user: false, mes: '你好' },
+    ].map(row => JSON.stringify(row)).join('\n');
+    const result = await call('story_app_import_chat_history', { cardId: 'villain', filename: 'story.jsonl', jsonText });
+    expect(result.config).toMatchObject({ activeCardId: 'villain', userName: '林溪' });
+    expect(result.storyTurns.map((t: { userName: string }) => t.userName)).toEqual(['林溪', '沈砚']);
+  });
+
+  it('rejects stale bindings after another client switches to an unbound card without changing the player', async () => {
+    const { added, bound2 } = await bindTwoCards();
+    storage.saveCard({ ...storage.getCard('hero')!, id: 'other', name: '码头' });
+    await call('story_app_update_config', { activeCardId: 'other' });
+    const current = await call(action);
+    expect(current.revision).toBe(bound2.revision);
+    for (const change of [{ type: 'bind', id: added.activeId, cardId: 'hero' }, { type: 'unbind', cardId: 'hero' }]) {
+      const result = await client.callTool({ name: action, arguments: { revision: bound2.revision, change } });
+      expect(result.isError).toBe(true);
+    }
+    expect(await call(action)).toEqual(current);
+    expect(storage.getConfig().userName).toBe('沈砚');
+  });
+
+  it('cleans up just the deleted card even if several cards share a persona', async () => {
+    const { added, bound2 } = await bindTwoCards();
+    await call(action, { revision: bound2.revision, change: { type: 'bind', id: added.activeId, cardId: 'hero' } });
+    await call('story_app_delete_asset', { kind: 'card', id: 'villain' });
+    expect((await call(action)).cardBindings).toEqual({ hero: added.activeId });
+    await call('story_app_delete_asset', { kind: 'card', id: 'hero' });
+    expect(storage.getConfig().userPersonas?.cardBindings).toBeUndefined();
+    expect(storage.getConfig().userName).toBe('林溪');
   });
 
 });

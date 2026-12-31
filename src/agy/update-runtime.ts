@@ -74,6 +74,7 @@ export interface UpdateLockRecord {
   nonce: string;
   startedAt: number;
   phase?: 'launching' | 'running';
+  launchMode?: 'explorer' | 'direct';
   jobId?: string;
   stage?: string;
   heartbeatAt?: number;

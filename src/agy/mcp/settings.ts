@@ -12,6 +12,7 @@ import { clearPlotHandoff, clearTurnHandoff } from '../../core/story-turn-handof
 import {
   READING_WIDTH_PERCENTAGES,
   createDefaultState,
+  isWriterModel,
   resolveDirectorWriterModel,
   type TavernConfig,
 } from '../../core/types.js';
@@ -60,8 +61,8 @@ export function registerSettingsActions(deps: Dependencies, consumeUploadPayload
         statelessPerTurn: z.boolean().optional(),
         directorMode: z.boolean().optional(),
         directorSubagentType: z.enum(['self', 'story-writer', 'story-writer-enhanced']).optional(),
-        writerCommitMode: z.enum(['mcp_tool', 'plain_text_stop_hook']).optional(),
-        writerModel: z.enum(['flash', 'flash_lite', 'pro', 'inherit']).optional(),
+        writerCommitMode: z.enum(['mcp_tool', 'mcp_once', 'plain_text_stop_hook']).optional(),
+        writerModel: z.string().refine(isWriterModel, '请填写有效的写手模型名称').optional(),
         writerLeaseMaxTurns: z.number().int().min(0).max(200).optional(),
         writerLeaseMaxContextTokens: z.number().int().min(0).max(1_000_000).optional(),
         plannerLeaseMaxTurns: z.number().int().min(0).max(200).optional(),
@@ -83,6 +84,7 @@ export function registerSettingsActions(deps: Dependencies, consumeUploadPayload
           .object({
             enabled: z.boolean().optional(),
             usePresetSummary: z.boolean().optional(),
+            pairedHistory: z.boolean().optional(),
             recentFullFloors: z.number().int().min(1).max(200).optional(),
             summaryLengthHint: z.number().int().min(50).max(800).optional(),
             customPrompt: z.string().optional(),
@@ -281,18 +283,25 @@ export function registerSettingsActions(deps: Dependencies, consumeUploadPayload
           z.object({ type: z.literal('edit'), id: z.string(), name: z.string(), description: z.string() }),
           z.object({ type: z.literal('activate'), id: z.string() }),
           z.object({ type: z.literal('delete'), id: z.string() }),
+          z.object({ type: z.literal('bind'), id: z.string(), cardId: z.string() }),
+          z.object({ type: z.literal('unbind'), cardId: z.string() }),
         ]).optional(),
       },
       _meta: APP_ONLY_META,
     },
     async ({ change, revision }) => {
       const current = storage.getConfig();
+      // 切到未绑定的卡不会改变玩家列表版本，另一个窗口仍可能拿着旧卡的绑定按钮。
+      if ((change?.type === 'bind' || change?.type === 'unbind') &&
+          (!current.activeCardId || change.cardId !== current.activeCardId || storage.getCard(change.cardId)?.id !== change.cardId)) {
+        throw new Error('当前角色卡已切换或删除，请刷新侧栏后再试');
+      }
       const next = change ? storage.saveConfig(changeUserPersona(current, change, revision)) : current;
       const library = readUserPersonas(next);
       return {
         content: [{ type: 'text', text: 'ok' }],
         structuredContent: {
-          ...library, revision: personaRevision(library), legacyUserName: next.legacyUserName,
+          ...library, revision: personaRevision(library), legacyUserName: next.legacyUserName, activeCardId: next.activeCardId,
         },
       };
     },

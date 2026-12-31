@@ -14,7 +14,7 @@ describe('standard model endpoints called directly by cards', () => {
     const messages = [{ role: 'user', content: 'OK?' }];
     const req = new Request(url, {
       method: 'POST',
-      headers: { authorization: 'Bearer fixture', Cookie: 'irrelevant', 'x-card-auth': 'irrelevant' },
+      headers: { authorization: 'Bearer fixture', Cookie: 'irrelevant', 'x-card-auth': 'irrelevant', 'X-CSRF-Token': 'local' },
       body: JSON.stringify({ model: 'local-test', messages, stream: true, max_tokens: 256, temperature: 0.3,
         custom_url: 'unused', reverse_proxy: 'unused', proxy_password: 'unused',
         custom_include_headers: { Cookie: 'unused' }, custom_include_body: { max_tokens: 789 } }),

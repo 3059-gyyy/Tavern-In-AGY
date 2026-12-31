@@ -1,10 +1,12 @@
+import { deltaPrompts, pairedHistoryKey, pairedSpans } from '../core/st-history.js';
+import { pairingEnabled } from '../core/paired-history.js';
 import type { CharacterCard, Lorebook, Preset, SessionRuntime, TavernConfig } from '../core/types.js';
 import { TavernStorage } from '../core/storage.js';
 import { getActiveStoryKey, StoryLogStore } from '../core/story-log.js';
 import { clearStagedSubmission } from '../core/story-turn-handoff.js';
 import { layoutExtensionPrompts } from '../core/extension-prompt-layout.js';
-import { matchesPromptSnapshot } from './submission-scope.js';
-import { LORE_SCAN_RECENT_TURNS, scanLorebooks } from '../core/lorebook-engine.js';
+import { isFreshSubmission, matchesPromptSnapshot } from './submission-scope.js';
+import { scanLorebooks } from '../core/lorebook-engine.js';
 import { CURRENT_USER_INPUT_NOTICE, formatCompactState } from '../core/prompt-assembler.js';
 import { evaluateMacros, type MacroContext } from '../core/macro-engine.js';
 import { renderEjsTemplate } from '../core/ejs-engine.js';
@@ -45,6 +47,7 @@ export interface TurnDelta {
   seenLorebookKeys: string[];
   /** Digest of the static prompt blocks (Author's Note + memory contract) this delta carried. */
   staticPromptDigest: string;
+  pairedPromptDigest?: string;
   /** True when the Author's Note / memory contract were re-sent because they changed. */
   staticPromptsDelivered: boolean;
   /** True when script-injected prompts were delivered and should not be sent again this turn. */
@@ -77,7 +80,10 @@ export function buildTurnDelta(params: BuildTurnDeltaParams): TurnDelta | null {
   const storyLog = new StoryLogStore(storage.rootDir);
   if (scope && (scope.submissionId !== shared.activeSubmissionId || scope.text !== shared.lastUserInputForCommit ||
       getActiveStoryKey(config) !== storyKey || !matchesPromptSnapshot(config, storyLog, scope))) return null;
-  const extension = layoutExtensionPrompts(shared.pendingDirectorScriptPrompts);
+  if (scope?.writerInput && (!config.enabled || !config.directorMode || shared.writerLease?.pendingReuseTurnId !== turnId ||
+      scope.text !== shared.pendingDirectorInput || !isFreshSubmission(shared.pendingDirectorInputAt))) return null;
+  const delivered = pairingEnabled(config) && shared.writerLease?.storyKey === storyKey
+    ? shared.writerLease.pairedPromptDigest : undefined;
 
   const card = config.activeCardId ? storage.getCard(config.activeCardId) : null;
   const preset = config.activePresetId ? storage.getPreset(config.activePresetId) : null;
@@ -85,19 +91,29 @@ export function buildTurnDelta(params: BuildTurnDeltaParams): TurnDelta | null {
 
   const turns = (() => {
     try {
-      // Keep one extra turn to resolve a choice at the start of the scan window.
-      return storyLog.readTurns(storyKey).slice(-LORE_SCAN_RECENT_TURNS - 1);
+      return storyLog.readTurns(storyKey);
     } catch {
       return [];
     }
   })();
-  const { userInput, scanMessages } = buildStoryInput(turns, shared.lastUserInputForCommit ?? '', config, card, storyKey);
+  // 即使原生注入文本未变，切换候选或重新配对也可能已经让覆盖区间失效。
+  // 只有实际交付后才更新记录，避免 A → B → A 时漏发送。
+  const pending = shared.pendingDirectorScriptPrompts;
+  const pairedPromptDigest = pending?.some(p => p.id === pairedHistoryKey)
+    ? pairedSpans(config, shared.scopedVariables, storyKey, turns, pending).delivered : delivered;
+  const prompts = deltaPrompts(pending, pairedPromptDigest === delivered ? delivered : undefined);
+  const extension = layoutExtensionPrompts(prompts);
+  const { userInput, scanMessages } = buildStoryInput(
+    turns, shared.lastUserInputForCommit ?? '', config, card, storyKey, { recentOnly: true },
+  );
+  // 唤醒钩子可能已经交付了替换后的输入。再次拉取不能把原文当作第二条指令。
+  const writerInput = shared.writerInputReplaced ? scope?.writerInput : userInput;
   const parts: string[] = [];
   parts.push(`[Current Story Turn · Delta]\nturnId: ${turnId}`);
   // The leased writer already has the card and history. Preserve the ST positions as
   // labelled additions around the one real input, without replaying or editing history.
   parts.push(...extension.before, ...extension.after, ...extension.preUser.map(p => p.text));
-  if (userInput) parts.push(`${CURRENT_USER_INPUT_NOTICE}\n[User Input]\n${userInput}`);
+  if (writerInput) parts.push(`${CURRENT_USER_INPUT_NOTICE}\n[User Input]\n${writerInput}`);
   parts.push(...extension.postUser);
 
   const plan = shared.pendingPlotPlan;
@@ -233,7 +249,7 @@ export function buildTurnDelta(params: BuildTurnDeltaParams): TurnDelta | null {
 
   return {
     turnId,
-    userInput: shared.lastUserInputForCommit,
+    userInput: shared.writerInputReplaced ? writerInput : shared.lastUserInputForCommit,
     plotPlanText: activePlan?.planText,
     promotedLoreText: promoted.text || undefined,
     triggeredLoreText,
@@ -244,7 +260,8 @@ export function buildTurnDelta(params: BuildTurnDeltaParams): TurnDelta | null {
     seenLorebookKeys,
     staticPromptDigest,
     staticPromptsDelivered,
-    scriptPromptsDelivered: Boolean(scriptPromptsText || shared.pendingDirectorScriptPrompts?.some(p => p.native)),
+    pairedPromptDigest,
+    scriptPromptsDelivered: Boolean(scope?.writerInput || scriptPromptsText || shared.pendingDirectorScriptPrompts?.some(p => p.native)),
   };
 }
 
@@ -260,6 +277,7 @@ export function markTurnDeltaDelivered(storage: TavernStorage, delta: TurnDelta)
   shared.lastDeltaPullTurnId = delta.turnId;
   if (shared.writerLease) {
     shared.writerLease.seenLorebookKeys = delta.seenLorebookKeys;
+    shared.writerLease.pairedPromptDigest = delta.pairedPromptDigest;
     if (delta.staticPromptsDelivered) shared.writerLease.staticPromptDigest = delta.staticPromptDigest;
     shared.writerLease.lastUsedAt = Date.now();
   }
@@ -267,6 +285,10 @@ export function markTurnDeltaDelivered(storage: TavernStorage, delta: TurnDelta)
   if (delta.scriptPromptsDelivered) {
     shared.pendingDirectorScriptPrompts = undefined;
     const scope = shared.pendingDirectorPromptScope;
+    if (scope?.writerInput) {
+      shared.pendingDirectorInput = undefined;
+      shared.pendingDirectorInputAt = undefined;
+    }
     shared.pendingDirectorPromptScope = undefined;
     if (scope && scope.submissionId === shared.stagedSubmissionId) clearStagedSubmission(shared);
   }

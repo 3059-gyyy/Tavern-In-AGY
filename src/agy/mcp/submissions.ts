@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { choiceNumber } from '../../core/story-input.js';
 import { clearStagedSubmission, clearTurnHandoff } from '../../core/story-turn-handoff.js';
 import { matchesPromptSnapshot } from '../submission-scope.js';
 import { DEFAULT_SESSION_ID, getActiveStoryKey, type ActionContext } from './context.js';
@@ -18,6 +19,7 @@ export function registerSubmissionActions(deps: Dependencies) {
         'Stages the real user turn text and any pre-generation helper-script prompt injections locally so the side-pane reader can send only a minimal floor-trigger signal to the main director chat.',
       inputSchema: {
         text: z.string().optional(),
+        writerInput: z.string().max(64 * 1024).trim().min(1).optional(),
         submissionId: z.string().uuid().optional(),
         expected: z.object({
           cardId: z.string(), chatSlot: z.string(), turnId: z.string().nullable(),
@@ -45,13 +47,19 @@ export function registerSubmissionActions(deps: Dependencies) {
       },
       _meta: APP_ONLY_META,
     },
-    async ({ text, submissionId, expected, paneId, companionId, promptsOnly, source, imTarget, injectedPrompts }) => {
+    async ({ text, writerInput, submissionId, expected, paneId, companionId, promptsOnly, source, imTarget, injectedPrompts }) => {
       const trimmed = (text ?? '').trim();
+      const config = storage.getConfig();
+      if (writerInput !== undefined && (promptsOnly || !config.enabled || !config.activeCardId || !config.directorMode)) {
+        return { isError: true, content: [{ type: 'text', text: '仅可为导演模式下本轮发送的用户输入指定写手文本。' }] };
+      }
       const cleanedPrompts = (injectedPrompts ?? []).filter((p) => p && typeof p.content === 'string' && p.content.trim().length > 0);
-      if ((expected || cleanedPrompts.some(p => p.native)) &&
-          (!expected || !submissionId || !trimmed || !matchesPromptSnapshot(storage.getConfig(), storyLog, expected))) {
+      if ((writerInput !== undefined || expected || cleanedPrompts.some(p => p.native)) &&
+          (!expected || !submissionId || !trimmed || !matchesPromptSnapshot(config, storyLog, expected))) {
         return { isError: true, content: [{ type: 'text', text: '本轮提交信息不完整，或楼层、存档已切换，已取消暂存。' }] };
       }
+      // 数字选择留给 buildStoryInput 根据上一楼选项展开，不能被助手替换。
+      const replacement = writerInput && writerInput !== trimmed && !choiceNumber(trimmed) ? writerInput : undefined;
       const now = Date.now();
       const session = storage.getSession(DEFAULT_SESSION_ID);
       // Stage ONLY into stagedSidePaneInput (never pendingDirectorInput directly) so unbound / failed sends
@@ -65,15 +73,15 @@ export function registerSubmissionActions(deps: Dependencies) {
         session.lastTurnSource = source ?? 'ui';
         session.lastTurnImTarget = source === 'im' ? imTarget : undefined;
       }
-      session.stagedScriptPromptScope = cleanedPrompts.length > 0 && expected && submissionId
-        ? { ...expected, submissionId, text: trimmed }
+      session.stagedScriptPromptScope = (cleanedPrompts.length || replacement) && expected && submissionId
+        ? { ...expected, submissionId, text: trimmed, writerInput: replacement }
         : undefined;
       session.stagedScriptPrompts = cleanedPrompts.length > 0 ? cleanedPrompts : undefined;
       session.stagedScriptPromptsAt = cleanedPrompts.length > 0 ? now : undefined;
       storage.saveSession(session);
       // The side pane only holds the latest 200 turns, so it cannot number the next floor on its own.
       // Count the whole log here so its trigger signal matches the index the next commit will get.
-      const nextTurnIndex = promptsOnly ? undefined : storyLog.readTurns(getActiveStoryKey(storage.getConfig())).length + 1;
+      const nextTurnIndex = promptsOnly ? undefined : storyLog.readTurns(getActiveStoryKey(config)).length + 1;
       // IM process output (relay / sidebar path): post the quiet "正在构思…" placeholder for this floor.
       if (!promptsOnly && source === 'im' && imTarget) {
         void getHeavySubsystems().imProgress.emitImProcessStage(storage, 'started', { target: imTarget, ...(nextTurnIndex ? { floor: nextTurnIndex } : {}) }).catch(
@@ -85,6 +93,7 @@ export function registerSubmissionActions(deps: Dependencies) {
         structuredContent: {
           ok: true,
           promptCount: cleanedPrompts.length,
+          ...(writerInput !== undefined ? { writerInputApplied: Boolean(replacement) } : {}),
           ...(nextTurnIndex !== undefined ? { nextTurnIndex } : {}),
         },
       };

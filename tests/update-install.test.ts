@@ -1,4 +1,6 @@
 import fs from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -18,9 +20,12 @@ import {
   startUpdate,
   updateStatus,
   compareVersions,
+  launchWorkerViaExplorer,
   reconcileUpdateStateAfterInstall,
   runUpdateJob,
   runUpdateWorkerCli,
+  WORKER_GRANT_NAME,
+  WORKER_READY_NAME,
 } from '../lib/update-manager.mjs';
 
 const tempDirs: string[] = [];
@@ -35,6 +40,36 @@ afterEach(() => {
     try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
   }
 });
+
+it.runIf(process.platform === 'win32')('passes the exact staged plan to Node under a non-ASCII Windows path', async () => {
+  // Exercise the packaged launcher with a local argument recorder. No installer, host or network.
+  const root = makeTempDir('tavern-启动 & (test) ');
+  const job = path.join(root, 'jobs', 'test');
+  const scripts = path.join(job, 'bootstrap', 'scripts');
+  fs.mkdirSync(scripts, { recursive: true });
+  for (const name of ['run-update-worker.cmd', 'launch-update-worker.ps1']) {
+    fs.copyFileSync(path.resolve('scripts', name), path.join(scripts, name));
+  }
+  const worker = path.join(scripts, 'update-worker.mjs');
+  const planPath = path.join(job, 'plan.json');
+  const received = path.join(scripts, 'args.json');
+  fs.writeFileSync(worker, `
+    import { writeFileSync } from 'node:fs';
+    writeFileSync(new URL('./args.json', import.meta.url), JSON.stringify(process.argv));
+  `);
+  const launch = (requireGrant: boolean) => {
+    fs.writeFileSync(planPath, JSON.stringify({ format: 1, job, nodePath: process.execPath, lockNonce: 'test', requireGrant }));
+    return spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/c', 'run-update-worker.cmd'], {
+      cwd: scripts, windowsHide: true, timeout: 12_000, encoding: 'utf8',
+    });
+  };
+  expect(launch(false).status).toBe(1);
+  expect(fs.existsSync(received)).toBe(false);
+  const started = launch(true);
+  expect(started.status, started.stderr).toBe(0);
+  await expect.poll(() => fs.existsSync(received), { timeout: 5000 }).toBe(true);
+  expect(JSON.parse(fs.readFileSync(received, 'utf8'))).toEqual([process.execPath, worker, planPath]);
+}, 32_000);
 
 function makeSource(version: string, extraFiles: Record<string, string> = {}): string {
   const dir = makeTempDir('tavern-up-src-');
@@ -1269,5 +1304,205 @@ describe('runUpdateWorkerCli', () => {
     expect(fs.existsSync(cachePath + '.sha256')).toBe(true);
     expect(fs.existsSync(logPath + '.1')).toBe(true);
     expect(fs.statSync(logPath).size).toBeLessThan(16 * 1024);
+  });
+
+  it('completes the explorer handshake and writes granted: true even when explorer exits with 1', async () => {
+    const dataDir = makeTempDir('tavern-up-explorer-ok-');
+    const jobDir = path.join(dataDir, 'jobs', 'job-exp-ok');
+    fs.mkdirSync(jobDir, { recursive: true });
+    const nonce = 'nonce-exp-ok';
+    const result = await launchWorkerViaExplorer({
+      cmdPath: 'C:\\fake\\run-update-worker.cmd',
+      jobDir,
+      lockNonce: nonce,
+      dataDir,
+      handshakeTimeoutMs: 1000,
+      pollMs: 15,
+      spawnImpl: () => {
+        const child = new EventEmitter();
+        queueMicrotask(() => child.emit('exit', 1));
+        setTimeout(() => {
+          fs.writeFileSync(
+            path.join(jobDir, WORKER_READY_NAME),
+            JSON.stringify({ pid: 55123, nonce, at: Date.now() }),
+            'utf8',
+          );
+        }, 20);
+        return child;
+      },
+    });
+    expect(result).toEqual({ ok: true, method: 'explorer', pid: 55123 });
+    const grant = JSON.parse(fs.readFileSync(path.join(jobDir, WORKER_GRANT_NAME), 'utf8'));
+    expect(grant.granted).toBe(true);
+    expect(grant.nonce).toBe(nonce);
+    expect(grant.pid).toBe(55123);
+  });
+
+  it('does not report a successful launch if the worker cannot receive its grant', async () => {
+    const dataDir = makeTempDir('tavern-up-grant-fail-');
+    const jobDir = path.join(dataDir, 'jobs', 'no-grant');
+    fs.mkdirSync(path.join(jobDir, WORKER_GRANT_NAME), { recursive: true });
+    const nonce = 'blocked-grant';
+    fs.writeFileSync(path.join(jobDir, WORKER_READY_NAME), JSON.stringify({ pid: 55123, nonce }));
+    const result = await launchWorkerViaExplorer({
+      cmdPath: 'stub.cmd', jobDir, lockNonce: nonce, dataDir, spawnImpl: () => new EventEmitter(),
+    });
+    expect(result.ok).toBe(false);
+  });
+
+  it('denies a late worker when the launcher reports an asynchronous error', async () => {
+    const dataDir = makeTempDir('tavern-up-explorer-error-');
+    const jobDir = path.join(dataDir, 'jobs', 'job-async-error');
+    const child = new EventEmitter();
+    const result = await launchWorkerViaExplorer({
+      cmdPath: 'stub.cmd', jobDir, lockNonce: 'async-error', dataDir, pollMs: 10,
+      spawnImpl: () => {
+        queueMicrotask(() => child.emit('error', new Error('launch failed')));
+        return child;
+      },
+    });
+    expect(result).toMatchObject({ ok: false, reason: 'launch failed' });
+    expect(JSON.parse(fs.readFileSync(path.join(jobDir, WORKER_GRANT_NAME), 'utf8'))).toMatchObject({
+      granted: false, nonce: 'async-error',
+    });
+  });
+
+  it('ignores a grant for another worker or a superseded launch without changing the update lock', async () => {
+    const home = makeTempDir('tavern-up-grant-other-');
+    const { data: dataDir } = maintenancePaths(home);
+    const job = path.join(dataDir, 'jobs', 'job-other');
+    fs.mkdirSync(job, { recursive: true });
+    const plan = { ...makePlan({ home, job, version: '1.1.0', digest: '' }), requireGrant: true };
+    const planPath = path.join(job, 'plan.json');
+    fs.writeFileSync(planPath, JSON.stringify(plan));
+    const grantPath = path.join(job, WORKER_GRANT_NAME);
+    const lockPath = path.join(dataDir, 'update.lock');
+    for (const [pid, phase] of [[process.pid + 1, 'launching'], [process.pid, 'running']] as const) {
+      const lock = { pid: process.pid, phase, nonce: plan.lockNonce, jobId: path.basename(job), launchMode: 'explorer' };
+      fs.writeFileSync(lockPath, JSON.stringify(lock));
+      fs.writeFileSync(grantPath, JSON.stringify({ pid, nonce: plan.lockNonce, granted: true }));
+      expect(await runUpdateWorkerCli([planPath])).toEqual({ status: 'aborted' });
+      expect(JSON.parse(fs.readFileSync(lockPath, 'utf8'))).toEqual(lock);
+      expect(readState(dataDir)).toBeNull();
+    }
+  });
+
+  it('keeps a newer attempt intact when a previous spawn reports a delayed error', async () => {
+    const home = makeTempDir('tavern-up-late-error-');
+    const { data: dataDir } = maintenancePaths(home);
+    const child = new EventEmitter();
+    const opts = {
+      home, dataDir, version: '1.1.0', asset: assetFor('1.1.0', 'a'.repeat(64)), pluginRoot: makePluginRoot(),
+    };
+    await startUpdate({ ...opts, attemptId: 'old', spawn: () => child });
+    child.emit('exit', 1);
+    await startUpdate({ ...opts, attemptId: 'new', spawn: () => new EventEmitter() });
+    child.emit('error', new Error('delayed failure'));
+    expect(readState(dataDir)).toMatchObject({ status: 'preparing', attemptId: 'new' });
+  });
+
+  it.skipIf(process.platform !== 'win32')('hands off an offline download once and releases the lock after success', async () => {
+    const home = makeTempDir('tavern-up-更新 & (本地)-');
+    const { data: dataDir } = maintenancePaths(home);
+    const pluginRoot = makePluginRoot();
+    for (const file of ['run-update-worker.cmd', 'launch-update-worker.ps1']) {
+      fs.writeFileSync(path.join(pluginRoot, 'scripts', file), '');
+    }
+    const bytes = encodePackage(collectPackage(makeSource('1.1.0')));
+    const cachePath = path.join(dataDir, 'update-cache', releaseName('1.1.0'));
+    fs.mkdirSync(path.dirname(cachePath), { recursive: true });
+    fs.writeFileSync(cachePath, bytes);
+    let worker: Promise<unknown> | undefined;
+    const res = await startUpdate({
+      dataDir, home, version: '1.1.0', mode: 'download', pluginRoot, asset: assetFor('1.1.0', sha256(bytes)),
+      launchViaExplorer: true,
+      explorerSpawn: (_exe: string, [cmd]: string[]) => {
+        const jobDir = path.resolve(path.dirname(cmd), '..', '..');
+        worker = runUpdateWorkerCli([path.join(jobDir, 'plan.json')]);
+        return new EventEmitter();
+      },
+      spawn: () => { throw new Error('unexpected second worker'); },
+    });
+    expect(res.status).toBe('preparing');
+    expect(await worker).toMatchObject({ status: 'ready', attemptId: res.attemptId });
+    expect(readState(dataDir)).toMatchObject({ status: 'ready', attemptId: res.attemptId });
+    expect(fs.existsSync(path.join(dataDir, 'update.lock'))).toBe(false);
+  });
+
+  it.skipIf(process.platform !== 'win32')(
+    'rejects late explorer workers and falls back to plan-direct.json on handshake timeout',
+    async () => {
+      const home = makeTempDir('tavern-up-exp-fb-');
+      const p = maintenancePaths(home);
+      const pluginRoot = makePluginRoot();
+      fs.writeFileSync(path.join(pluginRoot, 'scripts', 'run-update-worker.cmd'), '@echo off\r\n', 'utf8');
+      fs.writeFileSync(path.join(pluginRoot, 'scripts', 'launch-update-worker.ps1'), '# stub\n', 'utf8');
+      const digest = sha256(Buffer.from('bundle'));
+      const directCalls: any[] = [];
+      const res = await startUpdate({
+        dataDir: p.data,
+        home,
+        version: '1.1.0',
+        asset: assetFor('1.1.0', digest),
+        mode: 'download',
+        attemptId: 'att-exp-fb',
+        pluginRoot,
+        launchViaExplorer: true,
+        handshakeTimeoutMs: 60,
+        explorerSpawn: () => ({ unref() {}, on() {} }),
+        spawn: (...args: any[]) => {
+          directCalls.push(args);
+          return { unref() {}, on() {} };
+        },
+      });
+      expect(res.status).toBe('preparing');
+      expect(directCalls.length).toBe(1);
+      const directPlanPath = directCalls[0][1][1] as string;
+      const jobDir = path.dirname(directPlanPath);
+      expect(path.basename(directPlanPath)).toBe('plan-direct.json');
+      expect(JSON.parse(fs.readFileSync(directPlanPath, 'utf8')).requireGrant).toBe(false);
+      expect(JSON.parse(fs.readFileSync(path.join(jobDir, 'plan.json'), 'utf8')).requireGrant).toBe(true);
+      const grant = JSON.parse(fs.readFileSync(path.join(jobDir, WORKER_GRANT_NAME), 'utf8'));
+      expect(grant.granted).toBe(false);
+      const lock = JSON.parse(fs.readFileSync(path.join(p.data, 'update.lock'), 'utf8'));
+      expect(lock.launchMode).toBe('direct');
+    },
+  );
+
+  it('aborts runUpdateWorkerCli cleanly when requireGrant is true and grant is denied', async () => {
+    const dataDir = makeTempDir('tavern-up-grant-deny-');
+    const jobDir = path.join(dataDir, 'jobs', 'job-deny');
+    fs.mkdirSync(jobDir, { recursive: true });
+    const plan = {
+      ...makePlan({
+        home: makeTempDir('tavern-up-grant-deny-home-'),
+        version: '1.1.0',
+        digest: 'a'.repeat(64),
+        job: jobDir,
+        lockNonce: 'nonce-deny',
+        attemptId: 'att-deny',
+      }),
+      requireGrant: true,
+    };
+    const planPath = path.join(jobDir, 'plan.json');
+    fs.writeFileSync(planPath, JSON.stringify(plan), 'utf8');
+    fs.writeFileSync(
+      path.join(jobDir, WORKER_GRANT_NAME),
+      JSON.stringify({ nonce: 'nonce-deny', granted: false, at: Date.now() }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(dataDir, 'update.lock'),
+      JSON.stringify({ pid: process.pid, nonce: 'winner-nonce', startedAt: Date.now() }),
+      'utf8',
+    );
+
+    const result = await runUpdateWorkerCli([planPath]);
+    expect(result).toEqual({ status: 'aborted' });
+    const ready = JSON.parse(fs.readFileSync(path.join(jobDir, WORKER_READY_NAME), 'utf8'));
+    expect(ready.nonce).toBe('nonce-deny');
+    expect(ready.pid).toBe(process.pid);
+    expect(JSON.parse(fs.readFileSync(path.join(dataDir, 'update.lock'), 'utf8')).nonce).toBe('winner-nonce');
+    expect(fs.existsSync(path.join(dataDir, 'update-state.json'))).toBe(false);
   });
 });

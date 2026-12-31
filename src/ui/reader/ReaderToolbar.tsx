@@ -1,12 +1,18 @@
 import React, { type ChangeEventHandler } from 'react';
+import { selectedWriterModel, WriterModelOptions } from '../WriterModelOptions';
 import { callAppTool } from '../app-rpc';
 import type { AppClient, AppToolCall, BootstrapData, StoryTurnItem } from '../app-model';
 import { ReaderIcon, ReaderMenu } from '../ReaderMenu';
+import { stageUploadTextWithApp } from '../upload';
+import { SlotActions } from './SlotActions';
 import { DeleteSlotButton } from './DeleteHistoryButton';
+import { ContextEstimate } from './ContextEstimate';
+import { TurnVisibilityRange, type ChangeVisibility } from './TurnVisibility';
 import type { ReaderControls } from './reader-controls';
 
 export interface ToolbarProps {
-  data: Pick<BootstrapData, 'config' | 'chatSlots' | 'activeChatSlot' | 'storyTurns'>;
+  data: Pick<BootstrapData, 'config' | 'chatSlots' | 'activeChatSlot' | 'storyTurns' | 'storyRevision' | 'panelPreview' | 'hiddenTurnCount'>;
+  changeVisibility: ChangeVisibility;
   appRef: React.RefObject<AppClient | null>;
   hasCard: boolean;
   statusMsg: string;
@@ -20,13 +26,37 @@ export interface ToolbarProps {
 }
 
 export function ReaderToolbar({
-  data, appRef, hasCard, statusMsg, setStatusMsg, callTool, handleImportChatHistory, prepareReplay,
-  handleSelectDirectorSubagent, switchingWriter, extensionMenu, companionMode, controls, onRestore,
-}: ToolbarProps & { companionMode: boolean; controls: ReaderControls; onRestore: () => void }) {
+  data, appRef, hasCard, changeVisibility, statusMsg, setStatusMsg, callTool, handleImportChatHistory, prepareReplay,
+  handleSelectDirectorSubagent, switchingWriter, extensionMenu, visible = true, companionMode, controls, onRestore,
+}: ToolbarProps & { visible?: boolean; companionMode: boolean; controls: ReaderControls; onRestore: () => void }) {
   const { canMessage, rollingBack } = controls;
   const activeSlot = data.chatSlots?.find(slot => slot.slotId === (data.activeChatSlot || 'default'));
   const activeSlotLabel = activeSlot?.label || '存档';
   const [exporting, setExporting] = React.useState(false);
+  const [pairing, setPairing] = React.useState(false);
+  const [pairRevision, setPairRevision] = React.useState(0);
+  const pairHistory: ChangeEventHandler<HTMLInputElement> = async event => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    const app = appRef.current;
+    if (!file || !app || !activeSlot || !data.storyRevision || pairing) return;
+    setPairing(true);
+    try {
+      const staged = await stageUploadTextWithApp(app, await file.text(), '配对摘要', setStatusMsg);
+      if (!staged) return;
+      const result = await callAppTool(app, 'story_app_pair_history', {
+        storyKey: activeSlot.storyKey, revision: data.storyRevision, ...staged,
+      });
+      const count = (result.structuredContent as { matched?: number } | undefined)?.matched;
+      if (result.isError || !count) throw Error(result.content?.find(x => x.type === 'text')?.text || '未匹配到摘要');
+      setPairRevision(n => n + 1);
+      setStatusMsg('已匹配 ' + count + ' 组摘要，新写手仅使用窗口外符合条件的组');
+    } catch (error) {
+      setStatusMsg('配对失败，' + (error instanceof Error ? error.message : String(error)));
+    } finally {
+      setPairing(false);
+    }
+  };
   async function exportChat() {
     const app = appRef.current;
     if (!app || !activeSlot || exporting) return;
@@ -60,9 +90,10 @@ export function ReaderToolbar({
     }
   }
 
+  const model = selectedWriterModel(data.config);
   const writerLabel = data.config.directorSubagentType === 'self'
     ? 'self'
-    : !data.config.writerModel || data.config.writerModel === 'inherit' ? '跟随主窗' : data.config.writerModel;
+    : model === 'inherit' ? '跟随主窗' : model;
   const writerReuse = data.config.writerLeaseMaxTurns !== 1;
   const enableRegexBeautify = data.config.enableRegexBeautify !== false;
   const writerDisabled = controls.waiting || switchingWriter;
@@ -98,6 +129,8 @@ export function ReaderToolbar({
                 </select>
               </label>
             )}
+            {activeSlot && <SlotActions key={activeSlot.storyKey}
+              slot={activeSlot} disabled={controls.blockVisibility} callTool={callTool} setStatusMsg={setStatusMsg} />}
             <button
               className="btn composer-tool-btn"
               disabled={controls.blockSlots}
@@ -122,12 +155,23 @@ export function ReaderToolbar({
                 onChange={handleImportChatHistory}
               />
             </label>
+            {data.config.memoryPlugin?.enabled && data.config.memoryPlugin.pairedHistory && activeSlot &&
+              data.storyRevision && !!data.storyTurns.length && (
+                <label className="btn composer-tool-btn" title="从 ST 导出文件匹配已有摘要，成功后更新配对，不导入或修改聊天">
+                  {pairing ? '配对中…' : '配对摘要'}
+                  <input type="file" accept={companionMode ? undefined : '.jsonl,.ndjson,.txt'}
+                    disabled={controls.blockSlots || pairing} hidden onChange={pairHistory} />
+                </label>
+              )}
             <button className="btn composer-tool-btn" disabled={controls.blockSlots || exporting || !activeSlot}
               title="导出当前存档的完整 SillyTavern 聊天记录（.jsonl）" onClick={exportChat}>
               {exporting ? '导出中…' : '导出 ST 记录'}
             </button>
             {activeSlot && <DeleteSlotButton slot={activeSlot} disabled={controls.blockSlots}
               callTool={callTool} setStatusMsg={setStatusMsg} />}
+            <TurnVisibilityRange key={JSON.stringify([data.config.activeCardId, data.activeChatSlot, data.storyRevision])}
+              count={data.hiddenTurnCount ?? 0} change={changeVisibility}
+              disabled={controls.blockVisibility || !data.storyRevision || !data.storyTurns.length} />
           </ReaderMenu>
         )}
         <button
@@ -174,18 +218,14 @@ export function ReaderToolbar({
             <select
               className="input composer-tool-select"
               aria-label="写手模型档位"
-              value={data.config.writerModel ?? 'inherit'}
+              value={model}
               disabled={writerDisabled || data.config.directorSubagentType === 'self'}
               onChange={(e) => {
                 void callTool('story_app_update_config', { writerModel: e.target.value });
               }}
-              title="写手子智能体的模型档位：inherit 跟随主窗口模型（默认）；内置 self 始终跟随主窗口，不受此项影响"
+              title={model === 'inherit' ? '跟随主窗口模型。内置 self 始终跟随主窗口。' : '写手模型偏好 · ' + model}
             >
-              {['inherit', 'pro', 'flash', 'flash_lite'].map(model => (
-                <option key={model} value={model}>
-                  {companionMode && '写手 · '}{model === 'inherit' ? '跟随主窗' : model}
-                </option>
-              ))}
+              <WriterModelOptions current={model} compact={companionMode} />
             </select>
           </label>
           <div className="reader-field">
@@ -227,7 +267,12 @@ export function ReaderToolbar({
           </div>
         </ReaderMenu>
       </div>
-      {!companionMode && <div className="composer-status" title={statusMsg}>{statusMsg}</div>}
+      {!companionMode && (
+        <div className="composer-status">
+          <span className="composer-message" title={statusMsg}>{statusMsg}</span>
+          {visible && hasCard && <ContextEstimate key={pairRevision} appRef={appRef} data={data} />}
+        </div>
+      )}
     </div>
   );
 }

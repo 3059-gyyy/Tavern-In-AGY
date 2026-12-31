@@ -1,3 +1,5 @@
+import { pairedSpans } from '../../core/st-history.js';
+import { pairingEnabled } from '../../core/paired-history.js';
 import { z } from 'zod';
 import { mergeReplacedCharacterCard } from '../../core/card-library.js';
 import { addCardMediaOrigins, parseCharacterCardJson, parseCharacterCardPng } from '../../core/card-parser.js';
@@ -6,6 +8,7 @@ import { parsePresetJson } from '../../core/preset-parser.js';
 import { parseSillyTavernChatJsonl } from '../../core/st-chat-importer.js';
 import { resolveStoryKey } from '../../core/story-log.js';
 import type { CharacterCard, TavernConfig } from '../../core/types.js';
+import { resolvePersonaForCard } from '../../core/user-personas.js';
 import { clearAllLeases } from '../../core/writer-lease.js';
 import { DEFAULT_SESSION_ID, getActiveStoryKey, type ActionContext } from './context.js';
 import { APP_ONLY_META } from './registry.js';
@@ -158,6 +161,35 @@ export function registerImportActions(deps: Dependencies, consumeUploadPayload: 
     },
   );
 
+  // This action can only bind summaries. In particular it never creates a slot or imports messages.
+  registerAppAction('story_app_pair_history', {
+    title: 'Match existing story with summaries in an ST export',
+    inputSchema: {
+      storyKey: z.string().min(1), revision: z.string().min(1),
+      jsonText: z.string().optional(), uploadId: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  }, ({ storyKey, revision, jsonText, uploadId }) => {
+    const raw = uploadId ? consumeUploadPayload(uploadId) : assertJsonTextByteLimit(jsonText ?? '');
+    const config = storage.getConfig();
+    const card = config.activeCardId && storage.getCard(config.activeCardId);
+    if (!card || !pairingEnabled(config) || storyKey !== getActiveStoryKey(config) ||
+        storyLog.getFileRevision(storyKey)?.revision !== revision) throw Error('请检查记忆开关和当前存档版本');
+    const turns = storyLog.readTurns(storyKey, true);
+    const { pairedHistory } = parseSillyTavernChatJsonl(raw, {
+      greetings: [card.firstMessage, ...(card.alternateGreetings ?? [])], pairedHistory: true, matchTurns: turns,
+    });
+    const scoped = pairedHistory && { pairedHistoryByStoryKey: { [storyKey]: pairedHistory } };
+    const { spans } = pairedSpans(config, scoped, storyKey, turns);
+    if (!pairedHistory || !spans.length) throw Error('没有找到与当前存档一致的完整摘要组，原配对保持不变');
+    if (storyLog.getFileRevision(storyKey)?.revision !== revision) throw Error('存档内容已变化，请刷新后重试');
+    const session = storage.getSession(DEFAULT_SESSION_ID);
+    const buckets = session.scopedVariables ??= {};
+    (buckets.pairedHistoryByStoryKey ??= {})[storyKey] = pairedHistory;
+    storage.saveSession(session);
+    return { content: [], structuredContent: { matched: spans.length } };
+  });
+
   registerAppAction(
     'story_app_import_chat_history',
     {
@@ -192,7 +224,8 @@ export function registerImportActions(deps: Dependencies, consumeUploadPayload: 
       }
 
       const greetings = [card.firstMessage, ...(card.alternateGreetings ?? [])];
-      const parsed = parseSillyTavernChatJsonl(rawText, { greetings, fallbackUserName: config.userName || 'User' });
+      const fallbackUserName = resolvePersonaForCard(config, targetCardId)?.userName || config.userName || 'User';
+      const parsed = parseSillyTavernChatJsonl(rawText, { greetings, fallbackUserName, pairedHistory: pairingEnabled(config) });
 
       const currentSlotId = config.activeChatSlots?.[targetCardId] || 'default';
       const currentStoryKey = resolveStoryKey(targetCardId, currentSlotId);
@@ -208,7 +241,7 @@ export function registerImportActions(deps: Dependencies, consumeUploadPayload: 
       }
 
       storyLog.replaceTurns(storyKey, parsed.turns.map(turn => ({
-        ...turn, userName: turn.userName || parsed.userName || config.userName || 'User',
+        ...turn, userName: turn.userName || parsed.userName || fallbackUserName,
       })), parsed.replyChoices);
       // Reset old TableDB snapshots on this replaced slot so unrelated snapshots never contaminate imported history
       storage.deleteStoryTableDatabase(storyKey);
@@ -220,6 +253,10 @@ export function registerImportActions(deps: Dependencies, consumeUploadPayload: 
           [targetCardId]: slotId,
         },
       };
+      // 导入旧格式或其他酒馆的文件时保留空槽已有的自定义名称。
+      if (parsed.slotName && !config.chatSlotNames?.[storyKey]) {
+        nextPatch.chatSlotNames = { ...config.chatSlotNames, [storyKey]: parsed.slotName };
+      }
       if (parsed.greetingIndex !== undefined) {
         nextPatch.activeGreetingIndices = {
           ...(config.activeGreetingIndices ?? {}),
@@ -229,14 +266,20 @@ export function registerImportActions(deps: Dependencies, consumeUploadPayload: 
 
       const nextConfig = storage.saveConfig(nextPatch);
       syncSessionToStoryKey(nextConfig, storyKey);
+      const session = storage.getSession(DEFAULT_SESSION_ID);
+      const updatePair = parsed.pairedHistory || session.scopedVariables?.pairedHistoryByStoryKey?.[storyKey];
+      if (updatePair) {
+        const buckets = session.scopedVariables ??= {};
+        if (parsed.pairedHistory) (buckets.pairedHistoryByStoryKey ??= {})[storyKey] = parsed.pairedHistory;
+        else delete buckets.pairedHistoryByStoryKey![storyKey];
+      }
       if (parsed.chatVariables && Object.keys(parsed.chatVariables).length > 0) {
-        const session = storage.getSession(DEFAULT_SESSION_ID);
         const buckets = session.scopedVariables ?? {};
         const chatByStoryKey = { ...(buckets.chatByStoryKey ?? {}) };
         chatByStoryKey[storyKey] = { ...(chatByStoryKey[storyKey] ?? {}), ...parsed.chatVariables };
         session.scopedVariables = { ...buckets, chatByStoryKey };
-        storage.saveSession(session);
       }
+      if (updatePair || parsed.chatVariables) storage.saveSession(session);
 
       const summaryBits = [
         `Imported ${parsed.turns.length} turns from ${filename}`,

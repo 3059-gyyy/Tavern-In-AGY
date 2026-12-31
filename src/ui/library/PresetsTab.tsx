@@ -1,6 +1,7 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { BootstrapData, PresetPromptSummary, PresetSummary } from '../app-model';
 import { callAppTool } from '../app-rpc';
+import { useContextPreview, type ContextPreviewProps } from '../useContextPreview';
 import { GlobalHelperManager } from '../GlobalHelperManager';
 import type { LibraryActions, useScriptLibrary } from './useScriptLibrary';
 
@@ -9,14 +10,41 @@ export function usePresetEditor() {
   const [presetSearch, setPresetSearch] = useState('');
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({});
   const [showPresetHelperList, setShowPresetHelperList] = useState<boolean>(false);
-  const [editingPromptId, setEditingPromptId] = useState<string | null>(null);
+  const [editingPrompt, setEditingPrompt] = useState<{ presetId: string; identifier: string } | null>(null);
   const [editingPromptContent, setEditingPromptContent] = useState<string>('');
   const [editingPromptRole, setEditingPromptRole] = useState<'system' | 'user' | 'assistant'>('system');
   return {
     presetSearch, setPresetSearch, collapsedSections, setCollapsedSections,
-    showPresetHelperList, setShowPresetHelperList, editingPromptId, setEditingPromptId,
+    showPresetHelperList, setShowPresetHelperList, editingPrompt, setEditingPrompt,
     editingPromptContent, setEditingPromptContent, editingPromptRole, setEditingPromptRole,
   };
+}
+
+function SlotPreview({ item, close, ...props }: ContextPreviewProps & {
+  item: PresetPromptSummary;
+  close: () => void;
+}) {
+  const preview = useContextPreview(props, item.identifier);
+  const empty = item.enabled ? '（当前插槽为空）' : '（此插槽已关闭）';
+  return (
+    <div className="prompt-inline-editor">
+      <div className="row">
+        <span className="muted">插槽只读预览</span>
+        <button type="button" className="btn btn-xs" onClick={close}>关闭</button>
+      </div>
+      <span className="muted">
+        按当前存档模拟新会话，未执行 EJS 模板。新输入、临时注入和文本过滤可能改变结果。
+      </span>
+      <textarea
+        aria-label={item.name + '预览'}
+        className="textarea"
+        readOnly
+        rows={8}
+        value={!props.data.config.activeCardId ? '请先选择角色卡。' :
+          !preview ? '正在读取…' : preview.error || preview.slotContent || empty}
+      />
+    </div>
+  );
 }
 
 interface PresetsProps {
@@ -31,13 +59,18 @@ export function PresetsTab({ actions, editor, scripts, data, activePreset }: Pre
   const { appRef, callTool, setStatusMsg } = actions;
   const {
     presetSearch, setPresetSearch, collapsedSections, setCollapsedSections,
-    showPresetHelperList, setShowPresetHelperList, editingPromptId, setEditingPromptId,
+    showPresetHelperList, setShowPresetHelperList, editingPrompt, setEditingPrompt,
     editingPromptContent, setEditingPromptContent, editingPromptRole, setEditingPromptRole,
   } = editor;
   const {
     handlePresetUpload, importGlobalHelpers, runScriptMutation, renderRegexManager, regexBusy,
     pendingRegexImport, setPendingRegexImport,
   } = scripts;
+
+  // 编辑中可以同时查阅插槽，预览开合不能丢弃普通条目尚未保存的草稿。
+  const [previewSlot, setPreviewSlot] = useState<{ presetId: string; identifier: string } | null>(null);
+  const promptRequest = useRef(0);
+  useEffect(() => () => { promptRequest.current++; }, [activePreset?.id]);
 
   const groupedPresetSections = useMemo(() => {
     if (!activePreset) return [];
@@ -121,6 +154,7 @@ export function PresetsTab({ actions, editor, scripts, data, activePreset }: Pre
           busy={regexBusy || !!data.panelPreview}
           onImport={importGlobalHelpers}
           onToggle={scripts.toggleGlobalHelper}
+          onSetWriterAdapter={scripts.setWriterAdapter}
           onDelete={({ id, index }) => void runScriptMutation(async () => {
             if (await callTool('story_app_delete_global_helper', { id, index })) setStatusMsg('已移除全局助手。');
           })}
@@ -129,7 +163,7 @@ export function PresetsTab({ actions, editor, scripts, data, activePreset }: Pre
 
       {activePreset && (
         <>
-          <div className="muted">采样参数由 AGY 宿主托管。点击提示词名称可编辑正文。</div>
+          <div className="muted">采样参数由 AGY 宿主托管。点击提示词名称可编辑正文，点击插槽可预览。</div>
 
           {renderRegexManager(
             `预设正则脚本（${activePreset.name}）`,
@@ -217,17 +251,23 @@ export function PresetsTab({ actions, editor, scripts, data, activePreset }: Pre
                     {sec.items.map((item) => {
                       const estTokens =
                         item.charLength > 0 ? Math.max(1, Math.round(item.charLength / 2.5)) : 0;
-                      const isEditingPrompt = editingPromptId === item.identifier;
+                      const opened = item.marker ? previewSlot : editingPrompt;
+                      const isOpen = opened?.presetId === activePreset.id && opened.identifier === item.identifier;
                       return (
                         <div key={item.identifier}>
                           <div className={`st-prompt-row ${item.enabled ? '' : 'disabled'}`}>
                             <div
                               className="st-prompt-left"
-                              style={{ cursor: item.marker ? 'default' : 'pointer' }}
+                              style={{ cursor: 'pointer' }}
                               onClick={async () => {
-                                if (item.marker) return;
-                                if (isEditingPrompt) {
-                                  setEditingPromptId(null);
+                                const request = ++promptRequest.current;
+                                const next = { presetId: activePreset.id, identifier: item.identifier };
+                                if (item.marker) {
+                                  setPreviewSlot(isOpen ? null : next);
+                                  return;
+                                }
+                                if (isOpen) {
+                                  setEditingPrompt(null);
                                   return;
                                 }
                                 const app = appRef.current;
@@ -239,8 +279,8 @@ export function PresetsTab({ actions, editor, scripts, data, activePreset }: Pre
                                 const sc = res?.structuredContent as
                                   | { item?: { content: string; role: 'system' | 'user' | 'assistant' } }
                                   | undefined;
-                                if (sc?.item) {
-                                  setEditingPromptId(item.identifier);
+                                if (request === promptRequest.current && sc?.item) {
+                                  setEditingPrompt(next);
                                   setEditingPromptContent(sc.item.content);
                                   setEditingPromptRole(sc.item.role);
                                 }
@@ -271,7 +311,10 @@ export function PresetsTab({ actions, editor, scripts, data, activePreset }: Pre
                               <span className="st-token-num">{estTokens > 0 ? estTokens : '-'}</span>
                             </div>
                           </div>
-                          {isEditingPrompt && (
+                          {isOpen && item.marker && (
+                            <SlotPreview item={item} data={data} appRef={appRef} close={() => setPreviewSlot(null)} />
+                          )}
+                          {isOpen && !item.marker && (
                             <div className="prompt-inline-editor">
                               <div className="row">
                                 <span className="muted">角色（Role）</span>
@@ -299,7 +342,7 @@ export function PresetsTab({ actions, editor, scripts, data, activePreset }: Pre
                               <div className="row" style={{ justifyContent: 'flex-end' }}>
                                 <button
                                   className="btn btn-xs"
-                                  onClick={() => setEditingPromptId(null)}
+                                  onClick={() => setEditingPrompt(null)}
                                 >
                                   取消
                                 </button>
@@ -313,7 +356,7 @@ export function PresetsTab({ actions, editor, scripts, data, activePreset }: Pre
                                       role: editingPromptRole,
                                     });
                                     if (ok) {
-                                      setEditingPromptId(null);
+                                      setEditingPrompt(null);
                                       setStatusMsg(`已保存预设条目「${item.name}」`);
                                     }
                                   }}

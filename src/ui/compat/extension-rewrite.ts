@@ -4,6 +4,7 @@ import {
 } from './extension-lexer';
 import { extension_prompt_roles, extension_prompt_types, MAX_INJECTION_DEPTH } from './extension-prompts';
 import { ST_COMPAT_VERSION } from '../../core/types';
+import { getRequestHeaders } from '../st-context';
 
 // 两种加载方式共用 ST 导出表和文本替换规则。新增宿主符号时同时验证命名导入和命名空间访问。
 
@@ -94,7 +95,7 @@ export const ST_MODULE_STUB_PREAMBLE = [
   '  getPresetManager: () => null,',
   "  equalsIgnoreCaseAndAccents: (a, b) => String(a ?? '').toLowerCase() === String(b ?? '').toLowerCase(),",
   "  getSanitizedFilename: (s) => String(s ?? '').replace(/[^a-z0-9_\\-\\u4e00-\\u9fa5]/gi, '_'),",
-  '  getRequestHeaders: () => __TAVERN_HOST_WIN__.SillyTavern?.getContext?.()?.getRequestHeaders?.() ?? ({ "Content-Type": "application/json" }),',
+  `  getRequestHeaders: (options) => __TAVERN_HOST_WIN__.SillyTavern?.getContext?.()?.getRequestHeaders?.(options) ?? (${getRequestHeaders.toString()})(options),`,
   '  generateRaw: (...args) => {',
   '    const fn = __TAVERN_HOST_WIN__.SillyTavern?.getContext?.()?.generateRaw;',
   "    if (typeof fn === 'function') return fn(...args);",

@@ -10,16 +10,19 @@ import { useWorldbookBridge } from './useWorldbookBridge';
 import { useExtensionSession, useManagedExtensions } from './useManagedExtensions';
 import { createExtensionMacros } from './compat/extension-macros';
 import { createExtensionPromptRegistry } from './compat/extension-prompts';
-import { finishExtensionGeneration, hasGenerationListeners, prepareExtensionGeneration, waitForPreparation } from './compat/extension-generation';
+import { finishExtensionGeneration, hasGenerationListeners, waitForPreparation } from './compat/extension-generation';
 import { beginExtensionCapture } from './compat/extension-effects';
 import { BUILTIN_EXTENSION_NAMES } from './compat/extension-lifecycle';
 import { useExtensionSettings } from './useExtensionSettings';
+import { useExtensionHistory } from './compat/book-summaries';
 import { useChatMetadata } from './useChatMetadata';
 import { useHostModulePatch } from './useHostModulePatch';
 import { useHelperControl } from './useHelperControl';
 import { useSettingsDrafts } from './settings/useSettingsDrafts';
 import { MemoryPanel, type MemoryTab } from './settings/MemoryPanel';
 import { SettingsTabs, type SettingsTab } from './settings/SettingsTabs';
+import { RuntimeDiagnostics } from './settings/RuntimeDiagnostics';
+import { recordDiagnostic, recordGenerationStage, recordScriptFailure, updateDiagnosticInventory } from './runtime-diagnostics';
 import { SettingsOverview } from './settings/SettingsOverview';
 import { TextSettings } from './settings/TextSettings';
 import { ConnectionSettings } from './settings/ConnectionSettings';
@@ -51,6 +54,7 @@ import { createMessageFormatter } from './compat/message-formatting';
 import { useReaderScroll } from './reader/useReaderScroll';
 import { ReaderExtensionMenu } from './reader/ReaderExtensionMenu';
 import { ReaderComposer } from './reader/ReaderComposer';
+import { useTurnVisibility, updateEarlierVisibility } from './reader/TurnVisibility';
 import { readerControls } from './reader/reader-controls';
 import { useReaderEdits } from './reader/useReaderEdits';
 import * as zod4 from 'zod4';
@@ -85,7 +89,8 @@ import {
   blockingActivityItems, describeUpdateStatus, isMajorVersionChange, resolveUpdateStatus,
   warningActivityItems,
 } from './update-view';
-import { createContextEventSource, createFunctionToolRegistry, ST_EVENT_TYPES } from './st-context';
+import { createContextEventSource, createFunctionToolRegistry, getRequestHeaders, ST_EVENT_TYPES } from './st-context';
+import { prepareWriterInput } from './compat/writer-adapters';
 import { countStoryFloors, splitTurnsByRecentFloors } from '../core/memory-engine';
 import { TavernFrontendHost, type CardFrontendPayload } from './TavernFrontendHost';
 import { MvuZodRuntimeHost, type MvuZodRuntimeHandle } from './MvuZodRuntimeHost';
@@ -112,7 +117,7 @@ if (typeof window !== 'undefined') {
 // Preserve imports used by existing consumers of the panel entry point.
 export * from './upload';
 
-const UI_VERSION = '0.16.0';
+const UI_VERSION = '0.16.1';
 
 export function AppView() {
   const companionMode = isCompanionWebMode();
@@ -167,7 +172,6 @@ export function AppView() {
   const composerTextRef = useRef<string>('');
   const [data, setData] = useState<BootstrapData | null>(null);
   const [extMenuHasItems, setExtMenuHasItems] = useState(false);
-  const slashRegistry = useMemo(createHostSlashCommandRegistry, []);
   const latestDataForProxyRef = useRef<BootstrapData | null>(null);
   latestDataForProxyRef.current = data;
   const [tab, setTab] = useState<TabKey>('chat');
@@ -188,10 +192,13 @@ export function AppView() {
   const onPersonaSnapshot = useCallback((snapshot: PersonaSnapshot) => {
     const active = snapshot.profiles.find(p => p.id === snapshot.activeId);
     if (!active) return;
-    setData(prev => prev && ({
-      ...prev,
-      config: { ...prev.config, userName: active.name, userPersona: active.description, legacyUserName: snapshot.legacyUserName },
-    }));
+    setData(prev => {
+      if (!prev || (snapshot.activeCardId !== undefined && snapshot.activeCardId !== prev.config.activeCardId)) return prev;
+      return {
+        ...prev,
+        config: { ...prev.config, userName: active.name, userPersona: active.description, legacyUserName: snapshot.legacyUserName },
+      };
+    });
   }, []);
   const [statusMsg, setStatusMsg] = useState<string>('正在连接 TavernInAGY 本地引擎...');
   const fullscreenSettings = usePanelFullscreen(
@@ -290,6 +297,7 @@ export function AppView() {
   const [earlierPage, setEarlierPage] = useState<HistoryPage | null>(null);
   const [loadingEarlier, setLoadingEarlier] = useState(false);
   const historyRequest = useRef<symbol | null>(null);
+  const preserveHistoryPage = useRef<StoryTurnItem[] | null>(null);
 
   const [composerText, setComposerText] = useState<string>('');
   const stageHelperInput = useCallback((text: string) => {
@@ -389,6 +397,7 @@ export function AppView() {
   }, hostUuidv4), []);
   const extensionPrompts = useMemo(() => createExtensionPromptRegistry(extensionMacros.substituteParams), [extensionMacros]);
   const preparingRef = useRef<AbortController | null>(null);
+  const slashRegistry = useMemo(() => createHostSlashCommandRegistry(() => !!preparingRef.current), []);
   const [preparing, setPreparing] = useState(false);
   const waitingGeneration = useRef<{
     scope: string; previousIndex: number; type: 'normal' | 'swipe'; submissionId: string | null;
@@ -450,6 +459,10 @@ export function AppView() {
       const value = result?.structuredContent as SandboxProxyResult | undefined;
       if (!result?.isError && value && Number.isInteger(value.status)) response = value;
     } finally {
+      if (!response || response.status >= 400) {
+        recordDiagnostic({ source: 'proxy', event: 'request.failed', level: signal?.aborted ? 'warn' : 'error',
+          action: mode, status: response?.status, reason: signal?.aborted ? 'aborted' : response ? 'http' : 'unavailable' });
+      }
       if (sequence === generationSequence.current) {
         const body = response?.body as { choices?: Array<{ message?: { content?: unknown }; text?: string }> } | null;
         const choice = body?.choices?.[0];
@@ -686,7 +699,8 @@ export function AppView() {
         const current = latestDataForProxyRef.current;
         if (scope && current) {
           if (!accepts(current) || (sc.storyRevision && sc.storyRevision === current.storyRevision)) return;
-          if (!scope.previousRevision || current.storyRevision !== scope.previousRevision) {
+          // A single-submit receipt carries no prose. Fetch the saved floor before advancing the reader revision.
+          if (!sc.committedTurn || !scope.previousRevision || current.storyRevision !== scope.previousRevision) {
             void callToolRef.current?.('story_app_bootstrap', {});
             return;
           }
@@ -703,7 +717,7 @@ export function AppView() {
             storyRevision: scope ? sc.storyRevision : prev.storyRevision,
             chatSlots: scope && sc.storyRevision && turn
               ? prev.chatSlots?.map((slot, index) => slot.slotId === scope.chatSlot
-                ? chatSlotSummary(index + 1, slot.slotId, slot.storyKey, turn.index, turn.createdAt, sc.storyRevision)
+                ? chatSlotSummary(index + 1, slot.slotId, slot.storyKey, turn.index, turn.createdAt, sc.storyRevision, slot.customName)
                 : slot)
               : prev.chatSlots,
             storyTurns: nextTurns.length > 200 ? nextTurns.slice(-200) : nextTurns,
@@ -827,8 +841,11 @@ export function AppView() {
 
   useLayoutEffect(() => {
     historyRequest.current = null;
-    setExtraFloors(0);
-    setEarlierPage(null);
+    if (preserveHistoryPage.current !== data?.storyTurns) {
+      setExtraFloors(0);
+      setEarlierPage(null);
+    }
+    preserveHistoryPage.current = null;
     setLoadingEarlier(false);
     return () => { historyRequest.current = null; };
   }, [data?.storyTurns, data?.config.activeCardId, data?.activeChatSlot, data?.config.visibleFloorLimit]);
@@ -1070,7 +1087,11 @@ export function AppView() {
         (name === 'story_app_import_card' && (args.setActive || args.replaceCardId === cardKey)) ||
         (name === 'story_app_delete_asset' && args.kind === 'card' && args.id === cardKey)
       );
-      if (hasManagedExtensions && cardKey && (leavingCard || name === 'story_app_new_chat_slot' ||
+      const copyingActiveSlot = name === 'story_app_duplicate_chat_slot' && args.slotId === slotKey;
+      if (copyingActiveSlot) {
+        await scoped.flushForCopy();
+        await metadata.flushBeforeSwitch();
+      } else if (hasManagedExtensions && cardKey && (leavingCard || name === 'story_app_new_chat_slot' ||
           name === 'story_app_import_chat_history' ||
           (name === 'story_app_switch_chat_slot' && args.slotId !== slotKey))) {
         await metadata.flushBeforeSwitch();
@@ -1106,6 +1127,21 @@ export function AppView() {
       if (sc && sc.config) {
         if (name === 'story_app_bootstrap' || name === 'story_app_replace_worldbook' || name === 'story_app_save_worldinfo' || name.includes('lorebook') || name.startsWith('story_app_import_') || name.startsWith('story_app_delete_')) {
           worldbookCacheRef.current.clear();
+        }
+        if (name === 'story_app_rename_chat_slot' || name === 'story_app_duplicate_chat_slot') {
+          // 两个动作都不切档。只替换列表，避免让较早的正文快照重置翻页、编辑状态或新收到的楼层。
+          setData(prev => prev && prev.config.activeCardId === sc.config.activeCardId
+            ? { ...prev, chatSlots: sc.chatSlots }
+            : prev);
+          return sc;
+        }
+        if (name === 'story_app_set_hidden_turns') {
+          const current = latestDataForProxyRef.current;
+          // 保存期间切了卡、切了档或收到了更新的楼层时，旧回执不能覆盖当前正文。
+          if (!current || current.config.activeCardId !== sc.config.activeCardId ||
+              current.activeChatSlot !== sc.activeChatSlot || current.storyRevision !== data?.storyRevision) return;
+          preserveHistoryPage.current = sc.storyTurns;
+          setEarlierPage(page => updateEarlierVisibility(page, sc.hiddenChangedIndices ?? [], args.hidden === true));
         }
         const prevCardId = latestDataForProxyRef.current?.config.activeCardId;
         const prevSlot = latestDataForProxyRef.current?.activeChatSlot;
@@ -1230,7 +1266,7 @@ export function AppView() {
       return false;
     }
     if (!text) return false;
-    if (sendingRef.current || pendingSend || (swiping.current && !swipeBase)) {
+    if (sendingRef.current || visibility.writing.current || pendingSend || (swiping.current && !swipeBase)) {
       if (origin?.helper) setHelperNotice('上一轮仍在处理中，本次行动未发送。');
       return false;
     }
@@ -1290,6 +1326,7 @@ export function AppView() {
         return true;
       }
       preparingRef.current = controller;
+      recordDiagnostic({ source: 'ui', event: 'generation.prepare', action: type, count: text.length });
       setPreparing(true);
       submissionIdRef.current = null;
       const runtime = extensionSession.runtime;
@@ -1316,14 +1353,19 @@ export function AppView() {
           const helper = helperRuntime?.generationBridge();
           if (helperRuntime && !helper) throw new Error('卡片助手尚未就绪，请稍后重试');
           const rows = (pendingSwipeView.current ?? chatViewRef.current.view).rows;
-          return prepareExtensionGeneration({
+          return extensionHistory.prepare({
             source: eventSource, helper, runtime, resolvePrompts: extensionPrompts.resolve,
+            onDiagnostic: recordGenerationStage,
             rows: [...rows, { name: base?.config.userName || 'User', is_user: true, is_system: false, mes: text, message: text }],
             text, type, contextSize: base?.config.writerLeaseMaxContextTokens || 100_000, signal: controller.signal,
-          });
+          }, checkCurrent);
         });
       }
       checkCurrent();
+      const writerInput = prepareWriterInput(
+        text, type, base, latestDataForProxyRef.current, frontendRef.current?.helperScripts,
+        helperRuntime && runtimeRef.current === helperRuntime && hostMountEnabledRef.current ? helperRuntime : null,
+      );
       setStatusMsg(
         useDirector
           ? data?.config.directorSubagentType === 'story-writer-enhanced'
@@ -1340,7 +1382,8 @@ export function AppView() {
         if (useDirector || injectedPrompts.length) submissionId = hostUuidv4();
         const stageRes = await callAppTool(app, 'story_app_stage_director_input', {
           text, ...(submissionId ? { submissionId } : {}),
-          ...(injectedPrompts.length ? { expected } : {}),
+          ...(injectedPrompts.length || writerInput ? { expected } : {}),
+          ...(writerInput ? { writerInput } : {}),
           ...(useDirector ? { paneId: paneIdRef.current } : { promptsOnly: origin?.source !== 'im' }),
           ...(origin?.companionId ? { companionId: origin.companionId } : {}),
           source: origin?.source ?? 'ui',
@@ -1352,6 +1395,9 @@ export function AppView() {
         });
         checkCurrent();
         if (submissionId && (stageRes?.isError || !stageRes?.structuredContent?.ok)) throw new Error('未能准备这轮输入');
+        if (writerInput && stageRes?.structuredContent?.writerInputApplied !== true) {
+          throw new Error('宿主未接收写手适配文本，请更新插件并重启 AGY');
+        }
         if (useDirector) {
           submissionIdRef.current = submissionId;
           const staged = stageRes?.structuredContent as { nextTurnIndex?: unknown };
@@ -1376,8 +1422,12 @@ export function AppView() {
           };
       const delivery = await app.sendMessage(payload);
       if (delivery.isError) throw new Error('宿主未接收消息');
+      recordDiagnostic({ source: 'ui', event: 'generation.sent', action: type, count: injectedPrompts.length });
+      if (writerInput && inScope()) setStatusMsg(`已提交写手文本（${text.length} → ${writerInput.length} 字符），等待演绎…`);
       return true;
     } catch (err) {
+      recordDiagnostic({ source: 'ui', event: 'generation.failed', action: type,
+        level: controller.signal.aborted ? 'warn' : 'error', reason: controller.signal.aborted ? 'aborted' : 'exception', error: err });
       if (!controller.signal.aborted) controller.abort(err);
       if (inScope()) helperRuntime?.generationBridge()?.cancel();
       pendingUserTextRef.current = null;
@@ -1607,6 +1657,9 @@ export function AppView() {
     if (!data?.config.activePresetId) return null;
     return data.presets.find((p) => p.id === data.config.activePresetId) ?? null;
   }, [data]);
+  useEffect(() => {
+    updateDiagnosticInventory(data?.managedExtensions, data?.globalHelperScripts, activePreset?.helperScripts, activeCard?.helperScripts);
+  }, [data?.managedExtensions, data?.globalHelperScripts, activePreset?.helperScripts, activeCard?.helperScripts]);
   const libraryActions = { appRef, callTool, setStatusMsg, stageUploadText };
   const scriptLibrary = useScriptLibrary(libraryActions, activePreset);
   const { regexBusy } = scriptLibrary;
@@ -1818,6 +1871,7 @@ export function AppView() {
       },
     };
     const visible = syncChatBuffer();
+    extensionHistory.sync(visible.rows);
     if (!Array.isArray(extensionSettings.regex)) {
       extensionSettings.regex = [];
     }
@@ -1945,7 +1999,7 @@ export function AppView() {
         }
         return false;
       },
-      executeSlashCommandsWithOptions: slashRegistry.executeSlashCommandsWithOptions,
+      executeSlashCommandsWithOptions: extensionHistory.executeSlash,
       executeSlashCommands: slashRegistry.executeSlashCommands,
       chatCompletionSettings: completionSettingsRef.current,
       // The AGY model's tokenizer is not exposed here. UTF-8 bytes give card budget checks a conservative estimate.
@@ -1962,7 +2016,7 @@ export function AppView() {
         window.postMessage({ type: 'tavern:updateScopedVars', widgetId: '', scope: 'chat', data: nextData,
           target: { cardId: cardKey || 'default', chatSlot: slotKey } }, '*');
       },
-      eventSource, eventTypes: ST_EVENT_TYPES, getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
+      eventSource, eventTypes: ST_EVENT_TYPES, getRequestHeaders,
       ...extensionPrompts.api, stopGeneration,
       ToolManager: toolRegistry.ToolManager,
       registerFunctionTool: toolRegistry.registerFunctionTool,
@@ -2460,15 +2514,22 @@ export function AppView() {
       if (result.isError) throw new Error(result.content?.find(item => item.type === 'text')?.text || '变量保存失败');
       const currentStat = result.structuredContent?.statData as Record<string, unknown> | undefined;
       if (origin?.messageVariables && newestTurnId && currentStat) savedSnapshots.set(newestTurnId, currentStat);
-      if (!currentStat || version !== statWriteVersion.current) return;
+      const { previousRevision, storyRevision } = result.structuredContent ?? {};
+      if (!currentStat || (version !== statWriteVersion.current && !storyRevision)) return;
       setData(prev => {
         const card = prev?.cards.find(item => item.id === prev.config.activeCardId);
         if (!prev || (prev.config.activeCardId || 'default') !== expected.cardId ||
             (prev.activeChatSlot || 'default') !== expected.chatSlot ||
             (prev.storyTurns.at(-1)?.turnId ?? null) !== expected.turnId ||
             (card?.activeGreetingIndex ?? 0) !== expected.greetingIndex) return prev;
-        if (stableStringify(prev.statData ?? {}) === stableStringify(currentStat)) return prev;
-        return { ...prev, statData: currentStat };
+        // 脚本改楼层变量会重写当前记录。只衔接本窗口已知的版本，避免把别处的正文改动误当成已读取。
+        const advance = typeof storyRevision === 'string' && previousRevision === prev.storyRevision;
+        const next = advance ? {
+          ...prev, storyRevision, chatSlots: prev.chatSlots?.map(slot =>
+            slot.slotId === expected.chatSlot ? { ...slot, revision: storyRevision } : slot),
+        } : prev;
+        if (version !== statWriteVersion.current || stableStringify(prev.statData ?? {}) === stableStringify(currentStat)) return next;
+        return { ...next, statData: currentStat };
       });
     }).catch(error => setStatusMsg(error instanceof Error ? error.message : '变量保存失败'));
   }, [cardKey, slotKey, newestTurnId, greetingIndex, savedSnapshots, readOnly]);
@@ -2591,6 +2652,12 @@ export function AppView() {
   const scoped = useScopedVariables(appRef, data, broadcastScopedVars);
   const { scopedVarsRef, activeScopedVars, readChatVariables, acceptChatVariables } = scoped;
   const metadata = useChatMetadata(appRef, data, scoped, chatView, chatReset);
+  const extensionHistory = useExtensionHistory({
+    scope: proxyScope, rows: chatView.rows, buffer: chatBuffer, runtime: extensionSession.runtime,
+    execute: slashRegistry.executeSlashCommandsWithOptions, metadata, uuid: hostUuidv4,
+    current: () => metadata.isCurrent() && !pendingSwipeView.current && chatViewRef.current.hasManagedExtensions
+      ? { ...chatViewRef.current, settings: extensionSettingsRef.current, name: activeCard?.name } : undefined,
+  });
 
   // 只比较已提交的楼层总数。翻页、取消输入和临时候选都不是删除。
   // 助手 iframe 已在同步历史时自行发出本地事件，宿主只通知 ST 扩展。
@@ -2631,6 +2698,7 @@ export function AppView() {
     extensionHelper, enabledHelperSig, failedFrontendSig, runtimeReady]);
 
   const handleScriptError = useCallback((scriptName: string, message: string, detail?: string) => {
+    recordScriptFailure(scriptName, detail);
     setScriptErrors((prev) => {
       const idx = prev.findIndex((e) => e.scriptName === scriptName && e.message === message);
       if (idx >= 0) {
@@ -2812,7 +2880,7 @@ export function AppView() {
   }
 
   async function swipeReply(direction: -1 | 1) {
-    if (!data || swiping.current || pendingSend || sendingRef.current || updateFlowLocked) return;
+    if (!data || visibility.writing.current || swiping.current || pendingSend || sendingRef.current || updateFlowLocked) return;
     const restoreFocus = typeof document !== 'undefined' && document.activeElement === composerRef.current;
     let triggeredGeneration = false;
     swiping.current = true;
@@ -2846,7 +2914,10 @@ export function AppView() {
     }
   }
 
+  const visibility = useTurnVisibility(data, callTool, setStatusMsg,
+    () => sendingRef.current || swiping.current || selectingGreeting.current || Boolean(pendingSend));
   const controls = readerControls({
+    savingVisibility: visibility.saving,
     canMessage, rollingBack, updateFlowLocked, waiting: Boolean(pendingSend),
     editingPlayer: Boolean(playerEdit), editingTurn: Boolean(editingTurnId),
     editingOpening, jumpingGreeting, pendingSwipe: Boolean(data?.pendingSwipe),
@@ -3552,6 +3623,7 @@ export function AppView() {
           }}
           history={{ hiddenFloors, visibleFloorLimit, loadingEarlier, loadEarlierFloors }}
           turns={{
+            changeVisibility: visibility.change,
             entries: visible.fullEntries, recentCount: recent.fullEntries.length, companionMode, controls, latestReplyRef,
             hasDraft: Boolean(composerText.trim()), userDisplayRegexScripts, floorStatMap, storedChat,
             loadFloorSnapshot, submitPlayerEdit, prepareReplay,
@@ -3578,7 +3650,7 @@ export function AppView() {
           }}
           generationReceipt={generationReceipt?.scope === proxyScope ? generationReceipt : undefined}
           toolbar={{
-            data, hasCard: Boolean(activeCard), statusMsg, setStatusMsg, callTool, appRef,
+            data, hasCard: Boolean(activeCard), statusMsg, setStatusMsg, callTool, appRef, changeVisibility: visibility.change,
             extensionMenu: hostMountEnabled ? extMenuHasItems : undefined,
             handleImportChatHistory, prepareReplay, handleSelectDirectorSubagent,
             switchingWriter: enhancedConfirmBusy || subagentSwitching,
@@ -3589,6 +3661,7 @@ export function AppView() {
       {companionMode && <CompanionMobileToast message={statusMsg} />}
 
       <UserPersonas open={tab === 'personas'} request={requestPersonas} onSnapshot={onPersonaSnapshot}
+        activeCardId={data.config.activeCardId} cards={data.cards}
         refresh={personaRefresh} pending={Boolean(pendingSend)} />
 
         <div className="main-scroll" style={tab === 'chat' || tab === 'personas' ? { display: 'none' } : undefined}>
@@ -3623,6 +3696,9 @@ export function AppView() {
                 stateSubTab={stateSubTab} setStateSubTab={setStateSubTab}
                 companionMode={companionMode} hostMountEnabled={hostMountEnabled} config={data.config}
               />
+              {stateSubTab === 'overview' && (
+                <RuntimeDiagnostics appRef={appRef} companionMode={companionMode} onExportFile={handleExportFile} />
+              )}
               {stateSubTab === 'overview' && (
                 <SettingsOverview
                   data={data} mvuSchemaCount={mvuSchemaCount} scriptErrors={scriptErrors}
@@ -3673,6 +3749,7 @@ export function AppView() {
                   onImportFiles={importManagedExtensions}
                   helpers={data.globalHelperScripts}
                   onToggleHelper={scriptLibrary.toggleGlobalHelper}
+                  onSetWriterAdapter={scriptLibrary.setWriterAdapter}
                   onImportHelper={scriptLibrary.importGlobalHelpers}
                   onInstallUrl={installManagedExtensionFromUrl}
                   installingCatalogUrl={installingCatalogUrl}
@@ -3740,6 +3817,7 @@ export function AppView() {
               {stateSubTab === 'runtime' && (
                 <RuntimeSettings
                   data={data} activeCard={activeCard} actions={settingsActions}
+                  blockSlotChanges={controls.blockVisibility}
                   pendingSend={Boolean(pendingSend)} updateFlowLocked={updateFlowLocked}
                   writerSwitchLocked={Boolean(pendingSend) || enhancedConfirmBusy || subagentSwitching}
                   handleSelectDirectorSubagent={handleSelectDirectorSubagent}

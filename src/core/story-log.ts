@@ -1,3 +1,4 @@
+import type { HistorySpan } from './paired-history.js';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -70,6 +71,7 @@ export function estimateContextTokens(text: string): number {
 }
 
 export interface ResumeBudgetOptions {
+  pairedSpans?: HistorySpan[];
   /** Max estimated context tokens for resumed history (default: 150_000). */
   maxContextTokens?: number;
   /** Hard UTF-8 byte safety ceiling for resumed history (default: 480_000). */
@@ -95,6 +97,7 @@ export interface ResumeBudgetOptions {
 export function countHistoryMessages(turns: readonly StoryTurn[]): number {
   let count = 0;
   for (const t of turns) {
+    if (t.hidden) continue;
     if (t.userMessage) count += 1;
     if (!t.userOnly) count += 1;
   }
@@ -177,7 +180,7 @@ export class StoryLogStore {
   /**
    * Lists all playthrough chat slots for a given card (backward-compatible with legacy `<cardId>.jsonl` as `'default'`).
    */
-  listSlots(cardId: string, activeSlotId = 'default'): ChatSlotSummary[] {
+  listSlotIds(cardId: string, activeSlotId = 'default'): string[] {
     const safeCard = safeKey(cardId || 'default');
     const prefix = `${safeCard}__slot_`;
     const files = fs.existsSync(this.storiesDir) ? fs.readdirSync(this.storiesDir) : [];
@@ -200,35 +203,75 @@ export class StoryLogStore {
       }
     }
 
-    const items: ChatSlotSummary[] = [];
-    const orderedIds = Array.from(slotIds).sort((a, b) => {
+    return Array.from(slotIds).sort((a, b) => {
       if (a === 'default') return -1;
       if (b === 'default') return 1;
       return a.localeCompare(b);
     });
+  }
 
-    for (const slotId of orderedIds) {
+  listSlots(cardId: string, activeSlotId = 'default', names?: TavernConfig['chatSlotNames']): ChatSlotSummary[] {
+    const items: ChatSlotSummary[] = [];
+    for (const slotId of this.listSlotIds(cardId, activeSlotId)) {
       const storyKey = resolveStoryKey(cardId, slotId);
       const p = this.filePath(storyKey);
       const revision = this.getFileRevision(storyKey)?.revision;
       const turns = this.readTurns(storyKey);
       const stat = fs.existsSync(p) ? fs.statSync(p) : null;
       const updatedAt = turns[turns.length - 1]?.createdAt ?? stat?.mtime.toISOString() ?? '';
-      items.push(chatSlotSummary(items.length + 1, slotId, storyKey, turns.length, updatedAt, revision));
+      items.push(chatSlotSummary(items.length + 1, slotId, storyKey, turns.length, updatedAt, revision, names?.[storyKey]));
     }
 
     return items;
   }
 
   createSlot(cardId: string): { slotId: string; storyKey: string } {
-    const slotId = `${Date.now()}`;
-    const storyKey = resolveStoryKey(cardId, slotId);
-    const p = this.filePath(storyKey);
-    if (!fs.existsSync(p)) {
-      fs.writeFileSync(p, '', 'utf8');
+    // 同毫秒的连点或来自两个面板的请求也必须获得不同的文件。
+    for (let id = Date.now(); ; id++) {
+      const slotId = String(id);
+      const storyKey = resolveStoryKey(cardId, slotId);
+      const p = this.filePath(storyKey);
+      if (fs.existsSync(p + '.swipes')) continue;
+      try {
+        fs.writeFileSync(p, '', { flag: 'wx' });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'EEXIST') continue;
+        throw error;
+      }
       this.invalidateStoryCache(storyKey);
+      return { slotId, storyKey };
     }
-    return { slotId, storyKey };
+  }
+
+  duplicateSlot(cardId: string, sourceKey: string) {
+    const turns = this.readTurns(sourceKey, true);
+    const bank = this.readSwipes(sourceKey, true);
+    if (bank?.pending) throw new Error('请先恢复未完成的重 Roll');
+    // 旧侧栏的单楼编辑可能只带 turnId。副本必须换 ID，并同步候选、父楼和每条候选的表格快照。
+    const turnIds = new Map<string, string>();
+    const remap = (id: string) => {
+      if (!turnIds.has(id)) turnIds.set(id, `turn-${randomUUID()}`);
+      return turnIds.get(id)!;
+    };
+    const copy = (turn: StoryTurn) => ({ ...turn, turnId: remap(turn.turnId) });
+    const slot = this.createSlot(cardId);
+    try {
+      this.rewrite(slot.storyKey, turns.map(copy));
+      if (bank) {
+        this.saveSwipes(slot.storyKey, {
+          ...bank,
+          parent: bank.parent && remap(bank.parent),
+          choices: bank.choices.map(copy),
+          tablesByTurnId: bank.tablesByTurnId && Object.fromEntries(
+            Object.entries(bank.tablesByTurnId).map(([id, table]) => [remap(id), table]),
+          ),
+        });
+      }
+      return { ...slot, turnIds };
+    } catch (error) {
+      this.deleteSlot(slot.storyKey);
+      throw error;
+    }
   }
 
   deleteSlot(storyKey: string): void {
@@ -324,7 +367,7 @@ export class StoryLogStore {
   }
 
   // Only the selected reply belongs in history, prompt assembly and MCP payloads.
-  private readSwipes(storyKey: string): ReplySwipes | undefined {
+  private readSwipes(storyKey: string, strict = false): ReplySwipes | undefined {
     const file = this.filePath(storyKey) + '.swipes';
     if (!fs.existsSync(file)) return;
     try {
@@ -333,6 +376,7 @@ export class StoryLogStore {
     } catch {
       // An unreadable sidecar must never prevent opening the story.
     }
+    if (strict) throw new Error('存档的候选回复文件损坏，已取消复制');
   }
 
   // 选中项可能已经编辑过，候选文件只在切走时更新。导出要以当前正文为准。
@@ -563,6 +607,56 @@ export class StoryLogStore {
     return turns;
   }
 
+  setTurnsHidden(
+    storyKey: string, expectedRevision: string,
+    { turnIds, range, hidden }: { turnIds?: string[]; range?: string; hidden: boolean },
+  ): StoryTurn[] {
+    if (this.getFileRevision(storyKey)?.revision !== expectedRevision) {
+      throw new Error('存档已变更，请刷新后再操作');
+    }
+    const turns = this.readTurns(storyKey, true);
+    if (this.pendingSwipe(storyKey, turns)) throw new Error('请先恢复未完成的重 Roll');
+    const targets = new Set<number>();
+    if (turnIds?.length) {
+      const ids = new Set(turnIds);
+      const seen = new Set<string>();
+      for (const turn of turns) {
+        if (!ids.has(turn.turnId)) continue;
+        if (seen.has(turn.turnId)) throw new Error('存档回复编号重复，已取消保存');
+        seen.add(turn.turnId);
+        targets.add(turn.index);
+      }
+      if (seen.size !== ids.size) throw new Error('目标回复已变化，请刷新后再操作');
+    }
+    if (range !== undefined) {
+      // 先用真实楼数约束区间，不能按用户输入的上界无限展开。
+      for (const segment of range.trim().replace(/\s*-\s*/g, '-').split(/[,，\s]+/)) {
+        const match = /^(\d+)(?:-(\d+))?$/.exec(segment);
+        if (!match) throw new Error('请输入楼层或范围，例如 1-10，12');
+        const first = Number(match[1]);
+        const last = Number(match[2] ?? match[1]);
+        const lo = Math.min(first, last);
+        const hi = Math.max(first, last);
+        if (lo < 1 || hi > turns.length) throw new Error('楼层范围超出当前存档');
+        for (let i = lo; i <= hi; i++) targets.add(i);
+      }
+    }
+    if (!targets.size) throw new Error('请选择要修改的楼层');
+    const changed: StoryTurn[] = [];
+    for (const [i, turn] of turns.entries()) {
+      if (turn.index !== i + 1) throw new Error('存档楼号异常，已取消保存');
+      if (!targets.has(turn.index) || Boolean(turn.hidden) === hidden) continue;
+      const next = { ...turn };
+      if (hidden) next.hidden = true;
+      else delete next.hidden;
+      turns[i] = next;
+      changed.push(next);
+    }
+    // 仅更新当前候选的标记。replaceTurns 会删掉整份候选库和对应的表格快照。
+    if (changed.length) this.rewrite(storyKey, turns, expectedRevision);
+    return changed;
+  }
+
   /**
    * Counts non-empty JSONL turn lines by scanning raw UTF-8 bytes directly without JSON.parse.
    */
@@ -625,11 +719,12 @@ export class StoryLogStore {
     let deepestIncluded = 0;
     const remaining = () => (opts.depthPrompts ?? [])
       .filter(p => p.depth > deepestIncluded).map(p => p.text).join('\n');
-    if (turns.length === 0) return remaining();
+    const visibleTurns = turns.filter((t) => !t.hidden);
+    if (visibleTurns.length === 0) return remaining();
     const maxContextTokens = opts.maxContextTokens ?? 150_000;
     const maxContextBytes = opts.maxContextBytes ?? 480_000;
     const candidateTurns =
-      opts.maxTurns && opts.maxTurns > 0 ? turns.slice(-opts.maxTurns) : turns;
+      opts.maxTurns && opts.maxTurns > 0 ? visibleTurns.slice(-opts.maxTurns) : visibleTurns;
 
     const memCfg = resolveMemoryPluginConfig(opts.memoryPlugin);
     const resumeMacroCtx = (turn: StoryTurn) => ({
@@ -709,15 +804,51 @@ export class StoryLogStore {
           usedBytes += bBytes;
         }
       }
-      // Older floors are one line each; the structured database is layer 2 and does not replace
-      // them, so every turn outside the window keeps its per-turn summary here.
-      for (let i = split.summarizedTurns.length - 1; i >= 0; i--) {
-        const t = split.summarizedTurns[i];
+      const summaryLine = (t: StoryTurn) => {
         const text =
           (t.memorySummary && t.memorySummary.trim()) ||
           extractMemorySummary(t.narrative).summary ||
           buildFallbackSummary(t, Math.max(160, memCfg.summaryLengthHint));
-        const line = `- [Turn #${t.index}${t.userOnly ? ` · ${t.userName || userName}` : ''}] ${text}`;
+        return `- [Turn #${t.index}${t.userOnly ? ` · ${t.userName || userName}` : ''}] ${text}`;
+      };
+      const older = split.summarizedTurns;
+      const groups = new Map<number, HistorySpan[]>();
+      if (memCfg.pairedHistory) {
+        const protectedSummaries = 8;
+        const cutoff = older.at(-protectedSummaries - 1)?.index ?? 0;
+        for (const span of opts.pairedSpans ?? []) {
+          // A native parent may straddle the protected tail. Its full text is already
+          // supplied, so only suppress the older overlap. Never split a local parent.
+          if (!span.supplied && span.end > cutoff) continue;
+          const end = span.supplied && span.start !== span.end ? Math.min(span.end, cutoff) : span.end;
+          if (end < span.start) continue;
+          const list = groups.get(end) ?? [];
+          list.push(end === span.end ? span : { ...span, end });
+          groups.set(end, list);
+        }
+      }
+      // Work backwards under both budgets. Missing/hidden turns or oversized groups
+      // fall through to smaller groups and then the original per-turn path.
+      history: for (let i = older.length - 1; i >= 0; i--) {
+        const t = older[i];
+        for (const span of (groups.get(t.index) ?? []).sort((a, b) => a.start - b.start)) {
+          const start = i - (span.end - span.start);
+          if (start < 0 || older[start].index !== span.start) continue;
+          if (!span.supplied) {
+            const group = `- [章节总结 · #${span.start}–#${span.end}] ${span.text}`;
+            const cost = estimateContextTokens(group);
+            const size = Buffer.byteLength(group);
+            if (usedTokens + cost > maxContextTokens || usedBytes + size > maxContextBytes) continue;
+            const original = older.slice(start, i + 1).map(summaryLine).join('\n');
+            if (cost >= estimateContextTokens(original) || size > Buffer.byteLength(original)) continue;
+            summaryLines.push(group);
+            usedTokens += cost;
+            usedBytes += size;
+          }
+          i = start;
+          continue history;
+        }
+        const line = summaryLine(t);
         const lineTokens = estimateContextTokens(line);
         const lineBytes = Buffer.byteLength(line, 'utf8');
         if (usedTokens + lineTokens > maxContextTokens || usedBytes + lineBytes > maxContextBytes) {

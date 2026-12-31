@@ -370,8 +370,12 @@ describe('classic helper script stages', () => {
     const ctx = frame.SillyTavern.getContext();
     expect(ctx.characters[ctx.characterId]).toMatchObject({ avatar: 'Alice.png', data: { extensions: { world: 'AliceBook' } } });
     expect(ctx.chatId).toBe('slot2');
-    expect(ctx.getRequestHeaders()).toEqual({ 'Content-Type': 'application/json' });
     expect(frame.getRequestHeaders).toBe(ctx.getRequestHeaders);
+    const { token } = await (await frame.fetch('/csrf-token')).json();
+    expect(token).toBeTruthy();
+    expect(ctx.getRequestHeaders()).toEqual({ 'Content-Type': 'application/json', 'X-CSRF-Token': token });
+    expect(frame.getRequestHeaders({ omitContentType: true })).toEqual({ 'X-CSRF-Token': token });
+    expect(await (await frame.fetch('https://other.example/csrf-token')).text()).toBe('native');
     expect(ctx.eventTypes.WORLDINFO_UPDATED).toBe('worldinfo_updated');
     const listener = vi.fn(), once = vi.fn();
     ctx.eventSource.on('worldinfo_updated', listener);
@@ -738,6 +742,10 @@ describe('MCP App compatibility through the registered tools and resource', () =
     stage.ready();
     stage.message({ type: 'tavern:prepareGeneration', requestId: 'chapter-1', userText: 'Player input' });
     await vi.waitFor(() => expect(stage.posted.some(msg => msg.requestId === 'chapter-1')).toBe(true));
+    const stages = stage.posted.filter(msg => msg.type === 'tavern:prepareGenerationStage');
+    expect(stages.map(msg => msg.stage)).toEqual(['generation_started', 'chat_completion_prompt_ready', 'chat_completion_settings_ready']);
+    expect(stages.every(msg => msg.preparationId === 'chapter-1' && !('requestId' in msg))).toBe(true);
+    expect(JSON.stringify(stages)).not.toContain('Player input');
     const result = stage.posted.find(msg => msg.requestId === 'chapter-1');
     expect(result?.prompts.map((p: { content: string }) => p.content)).toEqual(['Scene note', 'Chapter one confirmed']);
   });

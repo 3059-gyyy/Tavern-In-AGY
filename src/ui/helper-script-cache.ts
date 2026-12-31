@@ -4,7 +4,7 @@ export type HelperScriptCache = ReadonlyMap<string, { hash: string; text: string
 
 // Only keep text from one successful load, not iframe/runtime state. Limit retained
 // UTF-16 code units and entry count even when a large imported library is active.
-const MAX_SCRIPT_CHARS = 2 * 1024 * 1024;
+const MAX_SCRIPT_CHARS = 8 * 1024 * 1024;
 const MAX_SCRIPT_ENTRIES = 128;
 
 function restoreScripts(payload: CardFrontendPayload, cache: HelperScriptCache): CardFrontendPayload | null {

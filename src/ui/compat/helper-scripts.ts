@@ -18,7 +18,12 @@ export function safeJsonForInlineScript(value: unknown): string {
 
 // 正文美化和后台助手共用脚本生成器，保留脚本 ID 及安装顺序。嵌入脚本的动态数据统一走 safeJsonForInlineScript。
 
-export type InlineHelperScript = Pick<TavernHelperScript, 'name' | 'content' | 'id' | 'button' | 'info'>;
+export type InlineHelperScript = Pick<TavernHelperScript, 'name' | 'content' | 'id' | 'button' | 'info'> & {
+  /** 仅在组装运行时传入，让脚本把酒馆侧栏视为最外层窗口。 */
+  useHostWindow?: boolean;
+  /** 仅手动绑定的写手适配脚本可导出接口。 */
+  allowHostExport?: boolean;
+};
 
 type BuiltinHelperModule = 'zod' | 'lodash' | 'jquery' | 'yaml' | 'mvu_zod' | 'mvu';
 
@@ -212,6 +217,33 @@ function substituteHelperScriptMacros(content: string, macros?: HelperStageMacro
   return out;
 }
 
+// 这个函数会序列化到 iframe 内。浏览器不允许重定义 window.top，因此只为指定脚本
+// 提供局部窗口。沿用沙箱的 parent 代理，宿主监听器和写入仍由原有的卸载流程清理。
+function helperWindow(frame: Window & { __tavernScriptHostWindow?: () => Window | undefined }): Window {
+  const host = frame.__tavernScriptHostWindow?.();
+  if (!host) return frame; // 隔离模式保留浏览器原有的窗口边界。
+  const methods = new WeakMap<Function, Function>();
+  for (const key of [
+    'addEventListener', 'removeEventListener', 'dispatchEvent', 'postMessage', 'getComputedStyle',
+    'requestAnimationFrame', 'cancelAnimationFrame', 'requestIdleCallback', 'cancelIdleCallback',
+    'setInterval', 'clearInterval', 'setTimeout', 'clearTimeout', 'matchMedia', 'atob', 'btoa',
+    'queueMicrotask', 'structuredClone', 'getSelection', 'open', 'scroll', 'scrollTo', 'scrollBy',
+  ]) {
+    const method = Reflect.get(frame, key);
+    if (typeof method === 'function') methods.set(method, method.bind(frame));
+  }
+  const view: Window = new Proxy(frame, {
+    get(target, key) {
+      if (key === 'parent' || key === 'top') return host;
+      if (key === 'window' || key === 'self' || key === 'globalThis' || key === 'frames') return view;
+      const value = Reflect.get(target, key, target);
+      return methods.get(value) ?? value;
+    },
+    set: (target, key, value) => Reflect.set(target, key, value, target),
+  });
+  return view;
+}
+
 export function buildInlineHelperTags(scripts: InlineHelperScript[], macros?: HelperStageMacroOptions): string {
   const resolved = withHelperScriptIds(scripts);
   // In Tavern Helper each installer receives its own window. Preserve its private teardown slot
@@ -223,9 +255,9 @@ export function buildInlineHelperTags(scripts: InlineHelperScript[], macros?: He
   });
   const slotCounts = new Map<string, number>();
   for (const match of registrations) if (match) slotCounts.set(match[2], (slotCounts.get(match[2]) ?? 0) + 1);
-  const metadata = resolved.map(({ id, name, button, info }) => [
+  const metadata = resolved.map(({ id, name, button, info, useHostWindow, allowHostExport }) => [
     id,
-    { id, name, info: typeof info === 'string' ? info : '', inferButtons: !button, buttons: button?.buttons ?? [] },
+    { id, name, info: typeof info === 'string' ? info : '', inferButtons: !button, buttons: button?.buttons ?? [], useHostWindow, allowHostExport },
   ]);
   const tags = [`<script>window.__TAVERN_SCRIPT_REGISTRY__ = new Map(${safeJsonForInlineScript(metadata)});</script>`];
   for (const [index, script] of resolved.entries()) {
@@ -240,10 +272,7 @@ export function buildInlineHelperTags(scripts: InlineHelperScript[], macros?: He
     let resolver = '__tavernImport';
     while (content.includes(resolver)) resolver += '_';
     const body = sanitizeHelperScriptForInlineStage(content, resolver);
-    tags.push(
-      `<script>window.__TAVERN_CURRENT_SCRIPT__ = ${name}; window.__TAVERN_CURRENT_SCRIPT_ID__ = ${id};</script>`,
-      `<script>
-(async function(){
+    const run = `(async function(){
   const getScriptId = () => ${id};
   const getScriptName = () => ${name};
   const getScriptInfo = () => window.__tavernGetScriptInfo(${id});
@@ -262,8 +291,16 @@ export function buildInlineHelperTags(scripts: InlineHelperScript[], macros?: He
   try {
 ${body}
   } catch (e) { window.__tavernReportScriptError(${name}, e); }
-})();
-</script>`,
+})`;
+    const invoke = script.useHostWindow === true
+      ? `((window) => {
+  const self = window, globalThis = window, parent = window.parent, top = window.top;
+  ${run}.call(window);
+})((${helperWindow.toString()})(window));`
+      : `${run}();`;
+    tags.push(
+      `<script>window.__TAVERN_CURRENT_SCRIPT__ = ${name}; window.__TAVERN_CURRENT_SCRIPT_ID__ = ${id};</script>`,
+      `<script>\n${invoke}\n</script>`,
       "<script>window.__TAVERN_CURRENT_SCRIPT__ = ''; window.__TAVERN_CURRENT_SCRIPT_ID__ = '';</script>",
     );
   }

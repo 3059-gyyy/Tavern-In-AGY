@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
+import { pairedHistoryFor } from '../../core/st-history.js';
+import { pairingEnabled } from '../../core/paired-history.js';
 import { serializeSillyTavernChat } from '../../core/st-chat-exporter.js';
 import { DEFAULT_SESSION_ID, getActiveStoryKey, type ActionContext } from './context.js';
 import { APP_ONLY_META } from './registry.js';
@@ -20,12 +22,15 @@ export function registerMediaActions(deps: Dependencies) {
     if (!card || key !== expectedStoryKey) throw new Error('当前存档已变化，请刷新后重新导出。');
     const turns = deps.storyLog.readTurns(key);
     if (deps.storyLog.pendingSwipe(key, turns)) throw new Error('请先恢复或完成重 Roll 再导出。');
+    const scoped = storage.getSession(DEFAULT_SESSION_ID).scopedVariables;
     const jsonl = serializeSillyTavernChat({
       characterName: card.name, userName: config.userName || 'User', legacyUserName: config.legacyUserName,
       greetings: [card.firstMessage, ...(card.alternateGreetings ?? [])],
       greetingIndex: config.activeGreetingIndices?.[key] ?? 0, turns,
       choices: deps.storyLog.exportReplyChoices(key, turns),
-      variables: storage.getSession(DEFAULT_SESSION_ID).scopedVariables?.chatByStoryKey?.[key],
+      slotName: config.chatSlotNames?.[key],
+      variables: scoped?.chatByStoryKey?.[key],
+      pairedHistory: pairingEnabled(config) ? pairedHistoryFor(scoped, key) : undefined,
     });
     const filename = `chat-${sanitizeExportFilename(card.name).slice(0, 60)}-${Date.now()}.jsonl`;
     return { filename, jsonl };

@@ -57,7 +57,7 @@
 
 - [x] **统一派发。** [发送入口](../src/ui/App.tsx) 调用[生成事件模块](../src/ui/compat/extension-generation.ts)，对照 [Generate](https://github.com/SillyTavern/SillyTavern/blob/591f1ebe607ef8939317be695b4c6235b98ae4fc/public/script.js#L4481) 先派发生成开始和命令结束，再派发普通发送的用户消息事件。重抽使用回退后的历史。助手独立运行时沿用原链路，混用时 [iframe](../src/ui/sandbox-shim.ts) 只派发本地事件。收到已提交正文后，宿主才通知扩展生成结束。
 - [x] **原生注入。** [提示词注册表](../src/ui/compat/extension-prompts.ts) 对照 [setExtensionPrompt](https://github.com/SillyTavern/SillyTavern/blob/591f1ebe607ef8939317be695b4c6235b98ae4fc/public/script.js#L9330) 支持按键覆盖、撤销、异步过滤和切档清理。经[提交动作](../src/agy/mcp/submissions.ts)进入[提示词组装](../src/core/prompt-assembler.ts)和[复用写手](../src/agy/turn-delta.ts)。`NONE` 配合 `scan` 时仅供世界书扫描。
-- [x] **拦截和取消。** 对照 [runGenerationInterceptors](https://github.com/SillyTavern/SillyTavern/blob/591f1ebe607ef8939317be695b4c6235b98ae4fc/public/scripts/extensions.js#L2044)，按清单顺序执行 [generate_interceptor](../src/ui/compat/extension-interceptors.ts)。插入文本消息和末尾追加仅影响本轮，替换、删除、调序或更改已有消息角色会提示原因并中止。携带注入时以提交 ID、角色卡、存档和上一条回复 ID 核验暂存。提交前取消、暂存失效或投递失败时保留同档输入，重抽失败时尝试恢复原候选。
+- [x] **拦截和取消。** 对照 [runGenerationInterceptors](https://github.com/SillyTavern/SillyTavern/blob/591f1ebe607ef8939317be695b4c6235b98ae4fc/public/scripts/extensions.js#L2044)，按清单顺序执行 [generate_interceptor](../src/ui/compat/extension-interceptors.ts)。混合生成时，助手和托管扩展各自操作独立的消息副本，助手精简原文只影响自身。插入文本消息和在完整原文前后追加仅影响本轮。托管扩展替换、删除、调序或更改已有消息角色时仍会提示原因并中止。携带注入时以提交 ID、角色卡、存档和上一条回复 ID 核验暂存。提交前取消、暂存失效或投递失败时保留同档输入，重抽失败时尝试恢复原候选。
 
 **回归入口**　[侧栏与 iframe](../tests/st-extension-generation.fixture.tsx)、[派发和中断](../tests/extension-generation.test.ts)、[注册表](../tests/extension-prompts.test.ts)、[拦截器](../tests/extension-interceptors.test.ts)、[写手输入与落盘](../tests/st-extension-writer.test.ts)。
 
@@ -233,6 +233,20 @@
 | 智绘姬 3.2.7 | 单图和双图即时重绘、清理缓存后重新生成、切档和重载通过，未再出现上轮的 `messageFormatting` 错误。 | 复用阅读器的安全正文渲染，未验证酒馆的所有 Markdown 和 HTML 显示效果。 |
 | 柚月の记忆 1.3.2 | 记忆更新、总结追溯、候选、回滚、跨档、向量建库与检索通过。已有 201 轮的存档继续发送 7 轮，检查了可见窗口和恢复结果。 | 扩展提示词能展开表格宏。预设和世界书中的插件宏仍会保留原文，向量检索未自动注入普通生成。 |
 | 双马尾 5.1.2 | 导入、开关、日志和重载，10 次本地请求核对改写次数、分块回复、断线和重试。 | 上游强制返回的聊天 SSE 要收齐完整结束事件才返回，未实现逐字转发。 |
+
+**柏宝书分层摘要复用**　[PR #66](https://github.com/FACK-ANTHROPEEC/Tavern-In-AGY/pull/66) 对应的复用选项默认关闭。用 1.3.7 原包、隔离侧栏、临时 MCP 存档和模拟模型回执生成 5 条摘要（含开场白），合成一组后重载。扩展视图按标记隐藏旧消息，宿主 4 轮正文均可见。将该组放到近期窗口之外，核对了本地历史组装、原生注入去重和 JSONL 导出回读。没有连接真实 AGY 或外部模型。官方版仅复用原有摘要，插件仍自行补摘、合并和重试。
+
+定制版适配位于 `src/ui/compat/book-summaries.ts`。只有运行中的扩展明确启用 `summaryOnlyMode` 和 `preferPresetSummary`，且当前角色允许自动摘要、用户开启分层复用时，才会在普通生成前提供尚未被扩展记录的小结。已有条目、导入的历史、隐藏楼层和重抽中的候选保持原样。未取得定制版原包，在隔离侧栏里模拟上述选项，确认生成开始时可读取 4 条原有小结，保存后可以回读。官方 1.3.7 加载同一份旧设置会清掉预设小结偏好，此时没有写入。
+
+如果柏宝书因多轮缺摘要而中止生成，需先在扩展中补齐。生成准备期间，助手桥拒绝再次转发会启动另一轮的发送命令，避免扩展发出的提醒被当成新输入。已用官方版复测，一次点击只触发一次准备，输入保留在草稿中。
+
+**双马尾的适用范围**　[Issue #51](https://github.com/FACK-ANTHROPEEC/Tavern-In-AGY/issues/51) 报告的 5.6.31 已在隔离的跨域嵌套侧栏中复测。写手输入保持「原文」时可从扩展菜单打开控制台，手动绑定后可通过脚本公开接口处理单条测试输入。复测未连接真实模型。在「扩展与插件」或「预设」的「全局助手脚本」里导入并启用脚本，再从「写手输入」中手动选择它。两个入口共用同一选择，停用脚本会暂停适配，选回「原文」或重新导入所选脚本会解除绑定。导入文件不能自行指定适配。
+
+适配只处理侧栏导演模式下发给写手的单条用户文本，聊天记录、宏和世界书匹配仍使用原文，数字选项沿用原有解析。AGY 主窗口直接输入不会经过侧栏。适配不接管历史消息、工具、流式回复或网络请求，也无法得知「跟随主窗」实际使用的模型。浏览器 fetch 钩子仍可处理匹配的外部请求，开启 API 转发不会自动启用写手适配。
+
+**离线验证范围**　使用未修改的 5.1.2 脚本、跨域侧栏、发布格式的 MCP 服务与独立钩子进程。依次测试新建写手、重开侧栏后复用写手、在脚本面板关闭总开关、重开后再次启用。四轮写手上下文中对应输入均只出现一次，Stop 提交后存档保留原始发言。宿主事件与模型回复由测试环境模拟，未验证真实服务的模型路由、请求日志或生成效果。
+
+使用外部模型时，在「状态与设置 → 外部连接」允许转发，并在发起请求的脚本或扩展中配置接口。聊天转发支持 OpenAI 兼容的 `/chat/completions`，仍为整包返回，不支持原生 Responses、Gemini 端点或实时流式恢复。已内置助手运行时，建议停用另装的 JS-Slash-Runner，避免重复加载脚本。
 
 **共用路径**　[存档与清空](../tests/history-controls.fixture.tsx)核对增量提交后的轮数、版本、延迟变量写入和旧插件上下文。[设置保存](../tests/st-rest-save.fixture.tsx)区分显式保存、聊天存盘和局部写入。[媒体与表格](../tests/st-migration-compat.test.ts)核对当前卡头像、切卡后的迟到响应和空表快照。[消息显示](../tests/message-formatting.test.ts)、[插件提示](../tests/host-toast.fixture.tsx)和[模型回包](../tests/card-direct-model-fetch.test.ts)分别覆盖重绘、错误可见性和断流保护。
 

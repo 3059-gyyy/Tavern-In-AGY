@@ -147,6 +147,59 @@ export function registerHistoryActions(deps: Dependencies) {
     },
   );
 
+  registerAppAction(
+    'story_app_set_hidden_turns',
+    {
+      title: 'Hide or Unhide Story Turns',
+      description: 'Mark specified turns (by turnIds or 1-based range like "1-10") as hidden from prompt context without deleting them.',
+      inputSchema: {
+        turnIds: z.array(z.string().min(1)).optional(),
+        range: z.string().max(256, '楼层范围过长，请分批操作').optional(),
+        hidden: z.boolean(),
+        expected: z.object({
+          cardId: z.string().min(1), chatSlot: z.string().min(1), revision: z.string().min(1),
+        }),
+      },
+      _meta: APP_ONLY_META,
+    },
+    ({ expected, ...selection }) => {
+      const config = storage.getConfig();
+      if (config.activeCardId !== expected.cardId ||
+          (config.activeChatSlots?.[expected.cardId] || 'default') !== expected.chatSlot ||
+          getHeavySubsystems().imDispatcher.isDirectorBusy(storage)) {
+        throw new Error('当前存档已切换或正在生成，请稍后刷新');
+      }
+      const storyKey = getActiveStoryKey(config);
+      const changed = storyLog.setTurnsHidden(storyKey, expected.revision, selection);
+      if (changed.length) {
+        // 保留旧租约 ID，导演下轮会按 epoch 退役写手和规划器。这里不能回滚 MVU 或表格。
+        const session = storage.getSession(DEFAULT_SESSION_ID);
+        session.storyContextEpoch = (session.storyContextEpoch ?? 0) + 1;
+        if (!session.pendingPlotPlan?.storyKey || session.pendingPlotPlan.storyKey === storyKey) {
+          session.pendingPlotPlan = undefined;
+        }
+        storage.saveSession(session);
+        // 已预约的分支持有独立快照，仅同步相同回复的可见性。
+        const fork = storage.peekPendingFork();
+        if (fork?.cardId === expected.cardId && (!fork.storyKey || fork.storyKey === storyKey)) {
+          const ids = new Set(changed.map(t => t.turnId));
+          if (fork.turns.some(t => ids.has(t.turnId))) {
+            for (const t of fork.turns) if (ids.has(t.turnId)) t.hidden = selection.hidden || undefined;
+            storage.setPendingFork(fork);
+          }
+        }
+      }
+      return {
+        content: [{ type: 'text', text: selection.hidden ? `已隐藏 ${changed.length} 楼` : `已恢复 ${changed.length} 楼` }],
+        structuredContent: {
+          ...buildBootstrapPayload(),
+          hiddenChangedCount: changed.length,
+          hiddenChangedIndices: changed.map(turn => turn.index),
+        },
+      };
+    },
+  );
+
   // 回滚和切换候选都会经过这里。新增随剧情恢复的状态时，先区分删楼、同楼换回复和等待新候选。
   // 例如等待新候选时旧回复已暂时移出正文，取消生成还得恢复它。验证见 story-turn-integrity.test.ts。
   function syncAfterHistoryChange(
@@ -277,9 +330,11 @@ export function registerHistoryActions(deps: Dependencies) {
       const config = storage.getConfig();
       const cardId = config.activeCardId || 'default';
       const session = storage.getSession(DEFAULT_SESSION_ID);
-      const turns = storyLog.readTurns(getActiveStoryKey(config));
+      const storyKey = getActiveStoryKey(config);
+      const turns = storyLog.readTurns(storyKey);
       storage.setPendingFork({
         cardId,
+        storyKey,
         turns,
         state: { ...session.state },
         statData: session.statData ?? {},

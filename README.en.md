@@ -64,6 +64,9 @@ Before using, modifying, or distributing this project, please read and follow th
 ### 🎬 2. Single-Window Director & Writer Scheduling
 - **Zero Pollution Across Windows**: Type **`/rp`** in any chat window to open the reader and bind *only that window* to Director Mode. Type **`/rp off`** anytime to leave RP mode. All other coding and research windows stay 100% clean.
 - **Zero-Tool Plain-Text Output (Default)**: Under `plain_text_stop_hook`, the writer focuses purely on prose while the Stop hook handles turn commit, variable updates, and memory persistence automatically (classic `mcp_tool` mode remains available).
+- **Optional writer model selection**. Enter the display name and thinking level shown in the host picker. The standard and enhanced writers request that model on their next fresh dispatch. Check which model was assigned, since availability depends on the client, account, and main conversation. The built-in `self` writer follows the main window.
+- **Optional single MCP submission**. Select `mcp_once` in the runtime delivery settings. The standard writer saves with `story_commit_turn`. After verifying the input, writer, and saved floor, the plugin passes the floor number and any pending analysis marker to the director. The host may ask you to approve the tool. Unverified saves, enhanced writers, and `self` use normal MCP confirmation. Switching into or out of this mode starts a fresh standard writer.
+  - Simple dispatches use shorter instructions. The director skips one idle call only when the current transcript confirms a successful handoff to the writer. A receipt still requires a saved floor. Plot planning, agent retirement, pending background work and incomplete transcripts keep normal waiting behavior.
 - **Cross-Turn Writer Reuse (Default, Toggleable)**: Reuse an active writer subagent across turns for better context efficiency and lower overhead, backed by cross-window `/rp` takeover, content-fingerprint retirement, and stalled-turn self-healing—or toggle back to fresh per-turn context assembly in one click.
 - **Flexible Subagent Modes**: Runs the clean `story-writer` subagent by default, with optional switches to enhanced variants or built-in `self`.
 
@@ -85,6 +88,9 @@ Before using, modifying, or distributing this project, please read and follow th
 ### 🧠 4. Layered Memory, Plot Director & Auxiliary Models (Optional, Off by Default)
 - **Two Independent Memory Layers**:
   - **Sliding-Window Turn Summaries** and **TableDB Structured Memory** are completely decoupled and can be toggled independently or combined.
+  - **Reuse existing chapter summaries** is off by default. Enable it with sliding-window memory before importing a JSONL file with BaiBai Book summaries. To pair an existing save, select the matching file in the save menu. Pairing leaves the story untouched. Export includes valid chapters while the option is enabled.
+  - When rebuilding context, the plugin keeps recent prose and eight recent turn summaries. Older turns can use shorter verified chapters. Editing, switching replies, or hiding turns invalidates the affected chapters. Reuse makes no model requests. BaiBai Book still uses its configured channel to fill gaps or merge summaries.
+  - Some custom editions also offer a preset-summary preference. With this preference, summary-only mode, and automatic summaries enabled for the current character, normal sends supply existing turn summaries to empty extension entries. Existing entries and manual edits are preserved. Official 1.3.7 lacks this preference.
   - Table data, row locks, and snapshots are isolated per save slot; importing a template never wipes existing saves without explicit confirmation.
 - **Periodic Archive & Plot Director**:
   - Optional RUBY v3–compatible periodic profile analyzer to synthesize evolving lorebook dossiers;

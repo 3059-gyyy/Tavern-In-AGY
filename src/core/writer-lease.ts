@@ -1,5 +1,7 @@
+import { usesMcpOnce } from './story-turn-handoff.js';
 import crypto from 'node:crypto';
 import type { AgentLease, CharacterCard, LeaseRole, Lorebook, Preset, SessionRuntime, StoryTurn, TavernConfig } from './types.js';
+import { resolveDirectorSubagentTypes, resolveDirectorWriterModel, resolvePlotPlannerConfig } from './types.js';
 
 /**
  * Lease policy for the reusable subagents.
@@ -31,6 +33,25 @@ export function resolveLeasePolicy(config: TavernConfig, role: LeaseRole): Lease
     maxTurns: config.writerLeaseMaxTurns ?? DEFAULT_LEASE_POLICY.maxTurns,
     maxContextTokens: config.writerLeaseMaxContextTokens ?? DEFAULT_LEASE_POLICY.maxContextTokens,
   };
+}
+
+// send_message 唤醒旧会话时不能更换类型或档位。派发、登记和复用检查必须使用同一组值。
+export function resolveLeaseAgents(config: TavernConfig) {
+  const types = resolveDirectorSubagentTypes(config.directorSubagentType);
+  const writerModel = types.writerType === 'self' ? undefined : resolveDirectorWriterModel(config.writerModel);
+  const plotModel = resolvePlotPlannerConfig(config.plotPlanner).subagentModel ?? 'inherit';
+  // 旧版只记档位。普通版跟随主窗时保留原签名；指定档位的旧会话可能仍在用主窗模型，
+  // 下次派发时重建一次。self 不接收 Model，保留的写手档位不影响它。
+  const writerKey = types.writerType === 'self' ? 'self'
+    : types.writerType === 'story-writer' && writerModel === 'inherit' ? writerModel
+    : `${types.writerType}:${writerModel}`;
+  const plannerKey = types.plannerType === 'story-plot-planner' && plotModel === 'inherit' ? plotModel
+    : `${types.plannerType}:${plotModel}`;
+  // 纯文本写手的首包禁止调用工具。加强版和 self 选单次提交时仍走普通 MCP，
+  // 此时也要换掉旧的纯文本写手，不能沿用它的投递约定。
+  const delivery = usesMcpOnce(config) ? '|mcp_once'
+    : config.writerCommitMode === 'mcp_tool' || config.writerCommitMode === 'mcp_once' ? '|mcp_tool' : '';
+  return { ...types, writerModel, plotModel, writerKey: writerKey + delivery, plannerKey };
 }
 
 function sha1(text: string): string {

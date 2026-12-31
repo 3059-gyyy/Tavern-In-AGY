@@ -1,3 +1,5 @@
+import { captureExtensionHistory, hasHistoryChanges } from '../../core/st-history.js';
+import { pairingEnabled } from '../../core/paired-history.js';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { countStoryFloors, splitTurnsByRecentFloors } from '../../core/memory-engine.js';
@@ -23,6 +25,7 @@ export function registerVariableActions(deps: Dependencies) {
       inputSchema: {
         cardId: z.string(), chatSlot: z.string(), previous: z.record(z.unknown()), variables: z.record(z.unknown()),
         revision: z.string().min(1).optional(),
+        pairRevision: z.string().optional(),
         messages: z.array(z.object({
           key: z.string().min(1).max(300), previous: z.record(z.unknown()).nullable(), value: z.record(z.unknown()).nullable(),
         })).optional(),
@@ -30,7 +33,7 @@ export function registerVariableActions(deps: Dependencies) {
       },
       _meta: APP_ONLY_META,
     },
-    async ({ cardId, chatSlot, previous, variables, revision, metadata, messages }) => {
+    async ({ cardId, chatSlot, previous, variables, revision, metadata, messages, pairRevision }) => {
       const config = storage.getConfig();
       if (cardId !== config.activeCardId || chatSlot !== (config.activeChatSlots?.[cardId] || 'default')) {
         throw new Error('聊天存档已切换');
@@ -74,6 +77,15 @@ export function registerVariableActions(deps: Dependencies) {
         if (nextMessages) (buckets.messageFieldsByStoryKey ??= {})[key] = nextMessages;
         if (writeVars) (buckets.chatByStoryKey ??= {})[key] = variables;
         if (writeMeta) (buckets.metadataByStoryKey ??= {})[key] = metadata.value;
+        const prior = buckets.pairedHistoryByStoryKey?.[key];
+        if ((nextMessages || writeMeta) && hasHistoryChanges(buckets, key, messages)) {
+          // A stale extension write must neither block normal metadata saves nor grant a new binding.
+          if (pairingEnabled(config) && pairRevision && storyLog.getFileRevision(key)?.revision === pairRevision) {
+            captureExtensionHistory(buckets, key, storyLog.readTurns(key), config.activeGreetingIndices?.[key] ?? 0, messages ?? []);
+          } else if (prior?.source === 'extension') {
+            delete buckets.pairedHistoryByStoryKey![key];
+          }
+        }
         storage.saveSession(session);
       }
       return { content: [], structuredContent: { saved: true } };
@@ -99,16 +111,23 @@ export function registerVariableActions(deps: Dependencies) {
       if (messageVariables && !expected) {
         return { isError: true, content: [{ type: 'text', text: 'Message writes require the active card, slot and turn.' }] };
       }
+      let revisions: { previousRevision: string; storyRevision: string } | undefined;
       if (expected) {
         const config = storage.getConfig();
         const cardId = config.activeCardId || 'default';
         const chatSlot = config.activeChatSlots?.[cardId] || 'default';
         const storyKey = getActiveStoryKey(config);
+        const previousRevision = receiptOnly && messageVariables && expected.turnId
+          ? storyLog.getFileRevision(storyKey)?.revision : undefined;
         const card = config.activeCardId ? storage.getCard(config.activeCardId) : undefined;
         const greetingIndex = Math.max(0, Math.min(card?.alternateGreetings?.length ?? 0, config.activeGreetingIndices?.[storyKey] ?? 0));
         if (cardId !== expected.cardId || chatSlot !== expected.chatSlot || greetingIndex !== expected.greetingIndex ||
             !storyLog.checkLatestSnapshot(storyKey, expected.turnId, messageVariables ? statData : undefined)) {
           return { isError: true, content: [{ type: 'text', text: '楼层或存档已切换，已取消过期的变量写入' }] };
+        }
+        if (previousRevision) {
+          const storyRevision = storyLog.getFileRevision(storyKey)?.revision;
+          if (storyRevision && storyRevision !== previousRevision) revisions = { previousRevision, storyRevision };
         }
       }
       const session = storage.getSession(DEFAULT_SESSION_ID);
@@ -118,7 +137,7 @@ export function registerVariableActions(deps: Dependencies) {
       }
       return {
         content: [{ type: 'text', text: 'stat_data saved' }],
-        structuredContent: receiptOnly ? { statData: readableMvuData(statData) } : buildBootstrapPayload(),
+        structuredContent: receiptOnly ? { statData: readableMvuData(statData), ...revisions } : buildBootstrapPayload(),
       };
     },
   );

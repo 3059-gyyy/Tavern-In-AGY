@@ -15,7 +15,9 @@ const installed = {
 const boot = {
   config: { enabled: true, activeCardId: 'card', userName: 'User' },
   cards: [{ id: 'card', name: 'Fixture', firstMessage: 'Start' }],
-  managedExtensions: [] as typeof installed[], globalHelperScripts: [] as Array<{ name: string; id: string; index: number; enabled: boolean; contentHash: string }>,
+  managedExtensions: [] as typeof installed[], globalHelperScripts: [] as Array<{
+    name: string; id: string; index: number; enabled: boolean; contentHash: string; writerAdapter?: 'twintail';
+  }>,
   sessionState: { affection: 0, inventory: [] }, latestOptions: [], presets: [], lorebooks: [], storyTurns: [], statData: {},
 };
 const installs: Array<Record<string, string>> = [];
@@ -40,6 +42,10 @@ Object.assign(App.prototype, {
     if (action === 'story_app_toggle_global_helper') {
       check(params.id === 'test' && params.index === 0, 'wrong helper target');
       boot.globalHelperScripts = boot.globalHelperScripts.map(s => ({ ...s, enabled: params.enabled }));
+    }
+    if (action === 'story_app_set_writer_adapter') {
+      check(params.id === 'test' && params.index === 0 && params.contentHash === '1', 'wrong adapter target');
+      boot.globalHelperScripts = boot.globalHelperScripts.map(s => ({ ...s, writerAdapter: params.writerAdapter ?? undefined }));
     }
     return { structuredContent: { ...boot } };
   },
@@ -108,18 +114,35 @@ async function run() {
   await until(() => helper && helperToggle() && !helperToggle()!.disabled);
   check(JSON.parse(helper.jsonText)[0].enabled === false && installs.length === 2, 'wrong helper workflow');
   check(!helperToggle()!.checked, 'import enabled a helper');
+  const adapter = () => document.querySelector<HTMLSelectElement>('select[aria-label="写手输入适配脚本"]')!;
+  check(adapter().value === '', 'import bound an adapter');
+  adapter().value = 'test';
+  adapter().dispatchEvent(new Event('change', { bubbles: true }));
+  await until(() => boot.globalHelperScripts[0].writerAdapter === 'twintail' && !adapter().disabled);
+  check(!helperToggle()!.checked && adapter().closest('label')?.textContent?.includes('已暂停'), 'binding enabled a helper');
+  for (const width of [300, 960]) {
+    el.style.width = width + 'px';
+    const group = adapter().closest('label')!;
+    check(group.clientWidth && group.scrollWidth <= group.clientWidth + 1, 'adapter overflow ' + width);
+  }
   helperToggle()!.click();
   await until(() => helperToggle()?.checked && !helperToggle()?.disabled);
   button('预设')!.click();
   await until(() => document.querySelector('.regex-manager-title') && button('全局助手脚本'));
   button('全局助手脚本')!.click();
   await until(() => helperToggle()?.checked && helperToggle()?.closest('label')?.offsetWidth);
+  check(adapter().value === 'test' && !adapter().closest('label')?.textContent?.includes('已暂停'), 'preset adapter out of sync');
   helperToggle()!.click();
   await until(() => !boot.globalHelperScripts[0].enabled && !helperToggle()?.disabled);
+  check(adapter().value === 'test', 'disabling forgot binding');
+  adapter().value = '';
+  adapter().dispatchEvent(new Event('change', { bubbles: true }));
+  await until(() => !boot.globalHelperScripts[0].writerAdapter && !adapter().disabled);
   button('设置')!.click();
   await until(() => button('扩展与插件'));
   button('扩展与插件')!.click();
   await until(() => helperToggle() && !helperToggle()?.checked && document.querySelector('.extension-catalog'));
+  check(adapter().value === '', 'cleared binding was not reflected in catalog');
   check(boot.globalHelperScripts.length === 1 && installs.length === 2, 'duplicated import');
 }
 const report = (body: string) => fetch('/result', { method: 'POST', body });

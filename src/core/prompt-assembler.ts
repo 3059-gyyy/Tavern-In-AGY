@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { usesMcpOnce } from './story-turn-handoff.js';
 import type {
   CharacterCard,
   LiveCharacterState,
@@ -13,6 +14,7 @@ import { evaluateMacros, type MacroContext } from './macro-engine.js';
 import {
   compareInChatDepthBlocks,
   compilePreset,
+  type CompilePresetOptions,
   type PositionedPromptBlock,
 } from './preset-parser.js';
 import { scanLorebooks } from './lorebook-engine.js';
@@ -157,6 +159,8 @@ export function assembleSessionStart(params: {
   recentTurnTexts?: string[];
   /** Current turn user input (Director Mode); placed strictly BEFORE Depth=0 blocks and Post-History Instructions */
   currentUserInput?: string;
+  /** 只替换写手看到的本轮消息，宏与世界书仍读取原始输入。 */
+  writerInput?: string;
   /** Dynamic prompt blocks injected by helper scripts (`injectPrompts`) before generation */
   scriptInjectedPrompts?: ScriptInjectedPrompt[];
   /** Optional director directive for this turn */
@@ -167,6 +171,8 @@ export function assembleSessionStart(params: {
   regexScripts?: RegexScript[];
   /** SillyTavern depth of Turn #0 opening greeting (default: 1 when currentUserInput is set, else 0) */
   greetingDepth?: number;
+  /** 预览不执行 EJS、不登记记忆契约；插槽只观察正常组装顺序中的已渲染片段。 */
+  preview?: Pick<CompilePresetOptions, 'onSlot'>;
 }): SessionStartBundle {
   const {
     config,
@@ -177,11 +183,13 @@ export function assembleSessionStart(params: {
     resumedStoryBlock,
     recentTurnTexts,
     currentUserInput,
+    writerInput,
     scriptInjectedPrompts,
     plotPlanText,
     directorLedgerText,
     regexScripts,
     greetingDepth,
+    preview,
   } = params;
   const allBooks = card.embeddedLorebook ? [card.embeddedLorebook, ...lorebooks] : lorebooks;
   const userName = config.userName || 'User';
@@ -235,7 +243,7 @@ export function assembleSessionStart(params: {
   };
 
   const ejsRender = (raw: string): string =>
-    renderEjsTemplate(raw, {
+    preview ? raw : renderEjsTemplate(raw, {
       statData,
       vars: ctx.vars,
       scopedVariables: scopedForEjs,
@@ -289,7 +297,7 @@ export function assembleSessionStart(params: {
 
   if (preset) {
     // Pass raw slots so compilePreset evaluates EJS + macros exactly once in true prompt_order
-    const compiled = compilePreset(preset, ctx, rawSlots, { ejsRender });
+    const compiled = compilePreset(preset, ctx, rawSlots, { ejsRender, onSlot: preview?.onSlot });
     if (compiled.staticText) {
       parts.push(compiled.staticText);
     }
@@ -369,6 +377,7 @@ export function assembleSessionStart(params: {
     .sort(compareInChatDepthBlocks);
 
   // 1. Opening Scene (#0) + Prior Story History (turns up to second-to-last message)
+  const historyStart = parts.length;
   const firstDepth = greetingDepth ?? Infinity;
   for (const prompt of extension.preUser) {
     if (prompt.depth > firstDepth) parts.push(prompt.text);
@@ -412,6 +421,7 @@ export function assembleSessionStart(params: {
   if (preUserDepthBlocks.length > 0) {
     parts.push(preUserDepthBlocks.map((b) => b.text).join('\n'));
   }
+  const historyEnd = parts.length;
 
   const compactState = formatCompactState(session.state, card.name);
   if (compactState) {
@@ -433,14 +443,17 @@ export function assembleSessionStart(params: {
 
   // 3. [Current Turn User Input] — strictly BEFORE Depth=0 injections and Post-History Instructions
   if (trimmedCurrentUserInput) {
-    parts.push(`${CURRENT_USER_INPUT_NOTICE}\n[Current Turn User Input]\n${trimmedCurrentUserInput}`);
+    parts.push(`${CURRENT_USER_INPUT_NOTICE}\n[Current Turn User Input]\n${writerInput ?? trimmedCurrentUserInput}`);
   }
 
   // 4. Depth = 0 In-Chat injections (World Info @D0 + Preset @D0), sorted by Role (user -> assistant -> system) + order asc
+  const postInputStart = parts.length;
   if (postUserDepthBlocks.length > 0) {
     parts.push(postUserDepthBlocks.map((b) => b.text).join('\n'));
   }
   parts.push(...extension.postUser);
+  // 展示开场、历史和深度注入，跳过独立的实时状态、作者注释和下一条用户输入。
+  preview?.onSlot?.('chatHistory', [...parts.slice(historyStart, historyEnd), ...parts.slice(postInputStart)].join('\n\n---\n\n'));
 
   // 5. Relative blocks below `chatHistory` (Post-History Instructions / JB / Assistant Prefill) — true tail anchor
   if (deferredTrailingPostHistory) {
@@ -448,7 +461,9 @@ export function assembleSessionStart(params: {
   }
 
   const memoryContract = buildMemoryPromptInstruction(config.memoryPlugin);
-  session.memoryContractInjected = !!memoryContract && (config.memoryPlugin?.usePresetSummary ? 'preset' : true);
+  if (!preview) {
+    session.memoryContractInjected = !!memoryContract && (config.memoryPlugin?.usePresetSummary ? 'preset' : true);
+  }
   if (memoryContract) {
     parts.push(memoryContract);
   }
@@ -473,7 +488,9 @@ export function assembleSessionStart(params: {
         '2. 除 `story_commit_turn`（及按需 `story_search_lorebook`）外不要调用任何文件、终端或搜索等开发工具；下方已给出完整调用参数，无需先 `read_file` 读取 `story_commit_turn.json` 等 schema 文件，直接调用即可。',
         '3. 本轮所有输出内容（包括预设要求的起始标签、思考块、正文、`<update>` / `<StatusPlaceHolderImpl/>`、选项及预设指定的摘要标签）均直接写入 `call_mcp_tool(ServerName="tavern-in-agy_tavern-in-agy", ToolName="story_commit_turn", Arguments={"narrative": "...", "userMessage": "...", "location": "...", "timeOfDay": "...", "mood": "...", "outfit": "...", "summary": "..."})` 的 `narrative` 参数内完整提交至侧边栏。',
         '4. 构思时仅在内部思考块简短梳理要点，不在思考块里预写正文，正文直接在 `story_commit_turn.narrative` 里一次性落笔。',
-        '5. 待 `story_commit_turn` 返回成功后，仅回复一行简短楼层索引（如：`✦ 第 #N 楼已落笔至侧边栏（地点 · 情绪）`）。',
+        usesMcpOnce(config) && session.isWriterSubagent
+          ? '5. 保存成功后由本机回执。若仍需你确认，仅回复楼号并保留待分析标记，不要重复提交或复述正文。'
+          : '5. 待 `story_commit_turn` 返回成功后，仅回复一行简短楼层索引（如：`✦ 第 #N 楼已落笔至侧边栏（地点 · 情绪）`）。',
       ].join('\n');
 
   const assembledContent = parts.filter((p) => p.trim().length > 0).join('\n\n---\n\n');

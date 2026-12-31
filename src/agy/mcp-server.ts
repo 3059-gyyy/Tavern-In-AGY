@@ -8,6 +8,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { isDirectMain } from './is-direct-main.js';
+import { recordDiagnostic } from './runtime-diagnostics.js';
 import { normalizeUpdateChannel } from '../core/update-check.js';
 import { readDefaultReleasesUrl } from './update-service.js';
 import { createUpdateCheckStore } from './update-store.js';
@@ -33,7 +34,7 @@ import type {
 } from '../core/types.js';
 import type { HeavySubsystems } from './mcp/context.js';
 
-export const RUNTIME_VERSION = '0.16.0';
+export const RUNTIME_VERSION = '0.16.1';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -56,28 +57,9 @@ function isIgnorablePipeError(reason: unknown): boolean {
 
 function recordDaemonCrashShield(kind: string, reason: unknown): void {
   if (isIgnorablePipeError(reason)) return;
-  const ts = new Date().toISOString();
-  const detail =
-    reason instanceof Error
-      ? (reason.stack || `${reason.name}: ${reason.message}`)
-      : typeof reason === 'string'
-        ? reason
-        : (() => {
-            try {
-              return JSON.stringify(reason);
-            } catch {
-              return String(reason);
-            }
-          })();
-  const summary = reason instanceof Error ? `${reason.name}: ${reason.message}` : String(detail).slice(0, 240);
+  recordDiagnostic(activeCrashLogDir, { source: 'mcp', event: kind, reason: 'exception', level: 'error', error: reason });
   try {
-    fs.mkdirSync(activeCrashLogDir, { recursive: true });
-    fs.appendFileSync(path.join(activeCrashLogDir, 'mcp-crash.log'), `[${ts}] [${kind}] ${detail}\n`, 'utf8');
-  } catch {
-    // never throw from crash log writer
-  }
-  try {
-    console.error(`[TavernInAGY] [${kind}] ${summary}`);
+    console.error(`[TavernInAGY] [${kind}] See runtime diagnostics.`);
   } catch {
     // ignore stderr write failures
   }
@@ -278,7 +260,7 @@ if (runningAsDirectMain) {
 
 const [
   { CARD_AVATAR_RESPONSE_BUDGET },
-  { clearTurnHandoff },
+  { clearTurnHandoff, usesMcpOnce },
   { claimPendingRpRelayToken },
   { McpServer },
   { StdioServerTransport },
@@ -302,7 +284,6 @@ const [
   { summarizeRewriteDocument },
   { countStoryFloors },
   {
-    isChunkedRequestEnvelope,
     MCP_REQUEST_CHUNK_ACTION,
     MCP_RESPONSE_CHUNK_ACTION,
     McpRequestReassembler,
@@ -311,7 +292,7 @@ const [
   },
   { createDefaultState, resolvePeriodicAnalyzerConfig, resolveTableDatabaseConfig },
   { DEFAULT_SESSION_ID, getActiveStoryKey },
-  { APP_ONLY_META, createAppActionRegistry },
+  { APP_ONLY_META, createAppActionRegistry, createAppDispatcher },
   {
     getCachedHelperOrigins,
     getEntryDisplayIndex,
@@ -418,22 +399,7 @@ async function ensureHeavySubsystems(): Promise<HeavySubsystems> {
         getRuntimeVersion: () => RUNTIME_VERSION,
         loadAppHtml,
         loadIconSvg: loadAppIconSvg,
-        dispatchAppAction: async (action, params, signal) => {
-          await ensureHeavySubsystems();
-          const entry = appActions.get(action);
-          if (!entry) {
-            throw new Error(`Unknown app action: ${action}`);
-          }
-          let effectiveParams: unknown = params ?? {};
-          if (action !== MCP_REQUEST_CHUNK_ACTION && action !== MCP_RESPONSE_CHUNK_ACTION) {
-            const reqEnv = isChunkedRequestEnvelope(params);
-            if (reqEnv) {
-              effectiveParams = appRequestReassembler.consumeReassembled(reqEnv);
-            }
-          }
-          const parsed = entry.getSchema().parse(effectiveParams ?? {});
-          return entry.handler(parsed, { signal });
-        },
+        dispatchAppAction,
         getStoryRevision: () => getActiveStoryRevision(storage.getConfig()).revision ?? '',
       });
       const loaded: HeavySubsystems = {
@@ -919,7 +885,7 @@ function summarizeHelperScript(script: TavernHelperScript, index: number) {
   const contentHash = helperContentHash(script.content);
   return {
     index, id: script.id, name: script.name, enabled: script.enabled,
-    button: script.button, charLength: script.content.length, contentHash,
+    button: script.button, charLength: script.content.length, contentHash, writerAdapter: script.writerAdapter,
   };
 }
 
@@ -952,7 +918,7 @@ function getActiveStoryRevision(config: TavernConfig) {
 
 function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?: boolean }) {
   // Inactive personas are private to the dedicated app action, not every bootstrap.
-  const { userPersonas: _omitPersonas, ...config } = storage.getConfig();
+  const { userPersonas: _omitPersonas, chatSlotNames, ...config } = storage.getConfig();
   // Stamp before reading so a concurrent append cannot give old text a new revision.
   const observedStory = opts?.slimForPanelOpen ? undefined : getActiveStoryRevision(config);
   const cardSummaries = storage.listCardSummaries();
@@ -963,7 +929,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
   const session = storage.getSession(DEFAULT_SESSION_ID);
   const cardId = config.activeCardId || 'default';
   const configuredSlot = config.activeChatSlots?.[cardId] || 'default';
-  const chatSlots = config.activeCardId ? storyLog.listSlots(config.activeCardId, configuredSlot) : [];
+  const chatSlots = config.activeCardId ? storyLog.listSlots(config.activeCardId, configuredSlot, chatSlotNames) : [];
   // Fall back to 'default' when the configured slot file is gone (manual delete / stale config),
   // otherwise the UI <select> would point at a non-existent option and render blank.
   const activeChatSlot =
@@ -1176,6 +1142,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
     latestOptions: session.latestOptions,
     earlierFloorCount: countStoryFloors(bootstrapEarlierTurns),
     storyTurns: bootstrapStoryTurns,
+    hiddenTurnCount: opts?.slimForPanelOpen ? undefined : storyTurns.reduce((count, turn) => count + (turn.hidden ? 1 : 0), 0),
     pendingSwipe: opts?.slimForPanelOpen ? undefined : storyLog.pendingSwipe(storyKey, storyTurns),
     chatSlots,
     activeChatSlot,
@@ -1397,6 +1364,10 @@ server.registerTool(
   },
   async (args) => {
     await ensureHeavySubsystems();
+    const once = usesMcpOnce(storage.getConfig());
+    if (once && !args.narrative.trim()) {
+      return { isError: true, content: [{ type: 'text', text: 'Missing story body. No floor was saved.' }] };
+    }
     const committed = await commitStoryTurn(args, storage, storyLog);
     if (!committed.ok) {
       return {
@@ -1405,6 +1376,17 @@ server.registerTool(
       };
     }
     getHeavySubsystems().companionWebManager.notifyStateChanged();
+
+    if (once && args.conversationId && args.turnId) {
+      // Saving has already succeeded. A missing hook or receipt must never turn it into a failed tool call.
+      const receipts = await import('./writer-receipt.js').catch(() => undefined);
+      if (receipts?.rememberWriterReceipt(storage, args, committed)) {
+        return {
+          content: [{ type: 'text', text: `已保存第 #${committed.turn.index} 楼。${committed.analyzerNotice}` }],
+          structuredContent: { delta: true, storyScope: committed.storyScope, storyRevision: committed.storyRevision },
+        };
+      }
+    }
 
     // Return a slim delta payload (~1 KB instead of full bootstrap) to keep conversation trajectory lean;
     // omit per-turn statData snapshot from wire payload (already persisted to JSONL for rollback and returned once at top-level).
@@ -1797,6 +1779,7 @@ const { appActions, registerAppAction } = createAppActionRegistry();
 
 const appResponseChunker = new McpResponseChunker();
 const appRequestReassembler = new McpRequestReassembler();
+const dispatchAppAction = createAppDispatcher(appActions, storage.rootDir, appRequestReassembler, ensureHeavySubsystems);
 
 registerAppAction(
   MCP_REQUEST_CHUNK_ACTION,
@@ -1853,22 +1836,7 @@ server.registerTool(
     _meta: APP_ONLY_META,
   },
   async ({ action, params }, extra) => {
-    const entry = appActions.get(action);
-    if (!entry) {
-      throw new Error(`Unknown app action: ${action}`);
-    }
-    if (action !== MCP_REQUEST_CHUNK_ACTION && action !== MCP_RESPONSE_CHUNK_ACTION) {
-      await ensureHeavySubsystems();
-    }
-    let effectiveParams: unknown = params ?? {};
-    if (action !== MCP_REQUEST_CHUNK_ACTION && action !== MCP_RESPONSE_CHUNK_ACTION) {
-      const reqEnv = isChunkedRequestEnvelope(params);
-      if (reqEnv) {
-        effectiveParams = appRequestReassembler.consumeReassembled(reqEnv);
-      }
-    }
-    const parsed = entry.getSchema().parse(effectiveParams ?? {});
-    const result = await entry.handler(parsed, extra);
+    const result = await dispatchAppAction(action, params, extra.signal);
     if (action === MCP_REQUEST_CHUNK_ACTION || action === MCP_RESPONSE_CHUNK_ACTION) {
       return result;
     }
@@ -1920,6 +1888,7 @@ actions.registerMediaActions({ ...actionContext, sanitizeExportFilename, resolve
 actions.registerImportActions(actionContext, consumeUploadPayload);
 actions.registerRegexActions(actionContext, consumeUploadPayload);
 actions.registerPresetActions(actionContext, consumeUploadPayload);
+actions.registerContextPreviewAction(actionContext);
 actions.registerHelperActions(actionContext, consumeUploadPayload);
 actions.registerSettingsActions(actionContext, consumeUploadPayload);
 actions.registerUpdateActions({
