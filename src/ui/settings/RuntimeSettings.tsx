@@ -1,4 +1,6 @@
 import React from 'react';
+import { isWriterModel } from '../../core/types';
+import { WriterModelOptions } from '../WriterModelOptions';
 import { SlotActions } from '../reader/SlotActions';
 import { DeleteSlotButton } from '../reader/DeleteHistoryButton';
 import type { BootstrapData } from '../app-model';
@@ -20,6 +22,8 @@ export function RuntimeSettings({
 }: RuntimeSettingsProps) {
   const { callTool, setStatusMsg } = actions;
   const slotsLocked = pendingSend || updateFlowLocked;
+  const modelLocked = slotsLocked || writerSwitchLocked || data.config.directorSubagentType === 'self';
+  const nameInput = React.useRef<HTMLInputElement>(null);
   return (
     <>
       {activeCard && (data.chatSlots?.length ?? 0) > 0 && (
@@ -140,25 +144,35 @@ export function RuntimeSettings({
           <div>
             <div>写手模型档位</div>
             <div className="muted">
-              传给 <code>invoke_subagent</code> 的 <code>Model</code>：默认 <code>inherit</code> 跟随主窗口所选模型；也可让写手单独用 <code>pro</code> / <code>flash</code> / <code>flash_lite</code>，主窗口保持轻量模型。内置 <code>self</code> 始终跟随主窗口，此项不生效。
+              默认跟随主窗口。可指定模型和思考档，或用 <code>pro</code> 等档位让宿主分配。可用模型以当前客户端和账号为准。更换后下轮重建写手。内置 <code>self</code> 始终跟随主窗口。
             </div>
           </div>
           <select
             className="input runtime-setting-select"
             value={data.config.writerModel ?? 'inherit'}
-            disabled={
-              writerSwitchLocked ||
-              data.config.directorSubagentType === 'self'
-            }
+            aria-label="写手模型档位"
+            disabled={modelLocked}
             onChange={(e) => {
               void callTool('story_app_update_config', { writerModel: e.target.value });
             }}
           >
-            <option value="inherit">inherit（默认 · 跟随主窗口）</option>
-            <option value="pro">pro（强推理）</option>
-            <option value="flash">flash（轻量快速）</option>
-            <option value="flash_lite">flash_lite（极速低耗）</option>
+            <WriterModelOptions current={data.config.writerModel} />
           </select>
+          <details key={data.config.writerModel} style={{ width: '100%' }}>
+            <summary>指定其他模型</summary>
+            <p className="muted">按宿主显示名填写，含思考档。保存只检查格式，请在首次派发后核对实际模型。</p>
+            <input className="input" aria-label="指定写手模型名称" maxLength={80} ref={nameInput}
+              disabled={modelLocked} placeholder="Gemini Neon (High)" style={{ width: '100%' }} />
+            <button type="button" className="btn btn-xs" disabled={modelLocked} onClick={async () => {
+              const writerModel = nameInput.current?.value.trim();
+              if (!isWriterModel(writerModel)) {
+                setStatusMsg('请按模型名称填写，可含英文、数字、空格、点、加减号、下划线和末尾档位括号。');
+                return;
+              }
+              const saved = await callTool('story_app_update_config', { writerModel });
+              setStatusMsg(saved ? '写手模型已设为 ' + writerModel : '未能保存写手模型');
+            }}>应用模型</button>
+          </details>
         </div>
         <div className="row runtime-setting-row" style={{ marginTop: 8 }}>
           <div>

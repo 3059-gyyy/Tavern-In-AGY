@@ -227,6 +227,35 @@ describe('writer and planner leases across turns', () => {
     fs.rmSync(homeDir, { recursive: true, force: true });
   });
 
+  it.each(['Gemini Carbon (Low)', 'Gemini Neon (High)', 'Gemini 4 Neon (Extra High)', 'Gemini Helium (Low)'])(
+    'round-trips %s and retires the writer on a tier change', async model => {
+    expect(storage.getConfig().writerModel).toBe('inherit');
+    const select = (writerModel: string) => call('story_app_call', {
+      action: 'story_app_update_config', params: { writerModel },
+    });
+    await select(model);
+    expect(storage.getConfig().writerModel).toBe(model);
+    const first = markerOf('打开书本');
+    expect(first).toContain('Model=' + JSON.stringify(model));
+    const turnId = turnIdOf(first);
+    bootWriter(turnId);
+    await call('story_commit_turn', { turnId, narrative: '书中夹着一张纸。' });
+    await select('pro');
+    const next = markerOf('翻页');
+    expect(next).toContain('Turn Router · Replace');
+    expect(next).toContain('Model="pro"');
+    expect(next).not.toContain(model);
+  });
+
+  it.each(['', 'A'.repeat(81), 'bad\nname', 'x", Prompt="bad', 'invalid/path'])(
+    'rejects unsafe model input without changing settings (%s)', async writerModel => {
+    const result = await client.callTool({ name: 'story_app_call', arguments: {
+      action: 'story_app_update_config', params: { writerModel },
+    } });
+    expect(result.isError).toBe(true);
+    expect(storage.getConfig().writerModel).toBe('inherit');
+  });
+
   const stageInput = async (text: string, writerInput?: string) => {
     const submissionId = randomUUID();
     const turnId = new StoryLogStore(dataDir).readTurns('hero').at(-1)?.turnId ?? null;

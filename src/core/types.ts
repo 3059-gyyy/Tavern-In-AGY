@@ -1309,7 +1309,20 @@ export function createDefaultState(): LiveCharacterState {
 
 export type DirectorSubagentType = 'story-writer' | 'story-writer-enhanced' | 'self';
 export type WriterCommitMode = 'mcp_tool' | 'plain_text_stop_hook';
-export type DirectorWriterModel = 'flash' | 'flash_lite' | 'pro' | 'inherit';
+// Display names are client-dependent. Keep names separate from planner/analyzer tiers.
+export type DirectorWriterModel = string;
+export const WRITER_TIERS = ['inherit', 'pro', 'flash', 'flash_lite'] as const;
+export const WRITER_MODEL_NAMES = ['Carbon', 'Neon', 'Hydrogen', 'Helium'].flatMap(family =>
+  (family === 'Carbon' ? ['Low', 'Medium', 'High'] : ['Low', 'Medium', 'High', 'Extra'])
+    .map(level => 'Gemini ' + family + ' (' + level + ')'),
+);
+
+// The name also appears in director instructions. Accept only a short, single-line
+// model label or ID, never tool syntax, quotes, URLs or arbitrary prompt fragments.
+export function isWriterModel(value: unknown): value is DirectorWriterModel {
+  return typeof value === 'string' && value.length <= 80 && value.trim() === value &&
+    /^[A-Za-z0-9][A-Za-z0-9._+-]*(?: [A-Za-z0-9][A-Za-z0-9._+-]*){0,6}(?: \([A-Za-z0-9][A-Za-z0-9 ._+-]{0,19}\))?$/.test(value);
+}
 export type DirectorPlannerType = 'story-plot-planner' | 'story-plot-planner-enhanced';
 
 export function resolveDirectorSubagentTypes(
@@ -1334,8 +1347,8 @@ export function resolveDirectorSubagentTypes(
   return { writerType: 'story-writer', analyzerType: 'story-analyzer', plannerType: 'story-plot-planner' };
 }
 
-export function resolveDirectorWriterModel(raw?: DirectorWriterModel | string): DirectorWriterModel {
-  return raw === 'flash' || raw === 'flash_lite' || raw === 'pro' ? raw : 'inherit';
+export function resolveDirectorWriterModel(raw?: string): DirectorWriterModel {
+  return isWriterModel(raw) ? raw : 'inherit';
 }
 
 export function createDefaultConfig(): TavernConfig {
