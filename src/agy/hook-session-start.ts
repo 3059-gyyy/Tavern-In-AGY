@@ -42,6 +42,7 @@ export interface SessionStartInput {
 }
 
 export interface HookOutput {
+  terminationBehavior?: 'terminate';
   injectSteps?: Array<{ systemMessage: { systemMessage: string } }>;
 }
 

@@ -3,6 +3,7 @@ import { isDirectMain } from './is-direct-main.js';
 import { TavernStorage } from '../core/storage.js';
 import { resolveStoryKey } from '../core/story-log.js';
 import { readTurnPersona } from '../core/user-personas.js';
+import { usesMcpOnce } from '../core/story-turn-handoff.js';
 
 interface PreToolUseInput {
   conversationId?: string;
@@ -52,7 +53,8 @@ export function handlePreToolUse(payload: PreToolUseInput, storage = new TavernS
 
   // Never mint an ID from the active turn. Look up this specific child, bound once at spawn.
   // A leased writer is re-bound to the current turn by the director hook before it is woken up.
-  const binding = storage.getSession(conversationId).writerTurnBinding;
+  const writer = storage.getSession(conversationId);
+  const binding = writer.writerTurnBinding;
   if (!binding || binding.rootConversationId !== rootConversationId) return ALLOW;
   const config = storage.getConfig();
   const shared = storage.getSession('default');
@@ -69,6 +71,22 @@ export function handlePreToolUse(payload: PreToolUseInput, storage = new TavernS
       decision: 'deny',
       reason: 'Call story_get_state with {"pullTurnContext": true} to load this turn\'s delta (user input, plot guidance, world info, state) before you write.',
     };
+  }
+  if (usesMcpOnce(config) && storage.getSession(rootConversationId).mcpOnceTurnId === binding.turnId) {
+    const lease = shared.writerLease;
+    if (!writer.isWriterSubagent || writer.isAnalyzerSubagent ||
+        typeof target.narrative !== 'string' || !target.narrative.trim() ||
+        shared.directorTurnState !== 'dispatched' || shared.activeRpConversationId !== rootConversationId ||
+        shared.directorOriginConversationId !== rootConversationId ||
+        lease?.conversationId !== conversationId || lease.rootConversationId !== rootConversationId ||
+        lease.storyKey !== storyKey) {
+      return { decision: 'deny', reason: 'Inactive writer or empty story. Do not retry a stale reply.' };
+    }
+    // A conversationId in the model's arguments alone is not evidence of the submitting child.
+    binding.mcpSubmitted = true;
+    storage.saveSession(writer);
+    const bound = { conversationId, turnId: binding.turnId };
+    return { decision: 'allow', overwrite: eager ? bound : { Arguments: { ...target, ...bound } } };
   }
   if (requestedTurnId === binding.turnId) return ALLOW;
   // AGY overwrite uses a shallow merge, so pass through all contents of the lazy Arguments object.

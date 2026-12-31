@@ -260,7 +260,7 @@ if (runningAsDirectMain) {
 
 const [
   { CARD_AVATAR_RESPONSE_BUDGET },
-  { clearTurnHandoff },
+  { clearTurnHandoff, usesMcpOnce },
   { claimPendingRpRelayToken },
   { McpServer },
   { StdioServerTransport },
@@ -1364,6 +1364,10 @@ server.registerTool(
   },
   async (args) => {
     await ensureHeavySubsystems();
+    const once = usesMcpOnce(storage.getConfig());
+    if (once && !args.narrative.trim()) {
+      return { isError: true, content: [{ type: 'text', text: 'Missing story body. No floor was saved.' }] };
+    }
     const committed = await commitStoryTurn(args, storage, storyLog);
     if (!committed.ok) {
       return {
@@ -1372,6 +1376,17 @@ server.registerTool(
       };
     }
     getHeavySubsystems().companionWebManager.notifyStateChanged();
+
+    if (once && args.conversationId && args.turnId) {
+      // Saving has already succeeded. A missing hook or receipt must never turn it into a failed tool call.
+      const receipts = await import('./writer-receipt.js').catch(() => undefined);
+      if (receipts?.rememberWriterReceipt(storage, args, committed)) {
+        return {
+          content: [{ type: 'text', text: `已保存第 #${committed.turn.index} 楼。${committed.analyzerNotice}` }],
+          structuredContent: { delta: true, storyScope: committed.storyScope, storyRevision: committed.storyRevision },
+        };
+      }
+    }
 
     // Return a slim delta payload (~1 KB instead of full bootstrap) to keep conversation trajectory lean;
     // omit per-turn statData snapshot from wire payload (already persisted to JSONL for rollback and returned once at top-level).

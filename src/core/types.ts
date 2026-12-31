@@ -382,7 +382,14 @@ export interface SessionRuntime {
   /** Assigned by the RP origin hook, not provided by the writer. */
   directorOriginConversationId?: string;
   /** An immutable, per-child binding after seeing the parent's dispatch marker in host metadata. */
-  writerTurnBinding?: { turnId: string; rootConversationId: string; requiresDelta?: boolean };
+  writerTurnBinding?: {
+    turnId: string;
+    rootConversationId: string;
+    requiresDelta?: boolean;
+    /** Only the host's PreToolUse hook can mark this child as the submitter. Rebinding drops both fields. */
+    mcpSubmitted?: true;
+    receipt?: { floor: number; savedId: string; revision: string; notice: string; stopped?: true };
+  };
   /** Bound turnId for plain-text Stop hook auto-commit (works with or without rootConversationId). */
   stopHookTurnId?: string;
   /** Turn ID already auto-committed by the Stop hook so the 2nd-round receipt turn never double-commits or loops. */
@@ -413,6 +420,10 @@ export interface SessionRuntime {
   directorCommittedAt?: number;
   /** Unique USER_INPUT step stamp from transcript.jsonl (`step_index|created_at`) for exact per-turn PreInvocation deduplication */
   lastDispatchedUserStep?: string;
+  /** The RP window expects one verified receipt, scoped to its last dispatched input. */
+  mcpOnceTurnId?: string;
+  /** Set only for a single writer action on the current mcpOnceTurnId. */
+  pendingWriterWait?: { storyKey: string; recipient?: string };
   /** USER_INPUT step stamp of the latest `/rp` bind so follow-up tool invocations in the same `/rp` turn never rotate activeRpRelayToken */
   lastRpBindStepStamp?: string;
   /** Timestamp (`stagedSidePaneInputAt`) of the side-pane staged input already dispatched by PreInvocation */
@@ -834,7 +845,7 @@ export interface TavernConfig {
   directorMode?: boolean;
   /** Which subagent type Director Mode dispatches per turn: pure `story-writer` (default), enhanced `story-writer-enhanced`, or built-in `self` */
   directorSubagentType?: DirectorSubagentType;
-  /** How the writer subagent delivers story output: 'mcp_tool' (story_commit_turn) or 'plain_text_stop_hook' (default: zero tool calls, Stop hook auto-commit + 2nd-round short receipt) */
+  /** Plain text by default. MCP can use the writer's own confirmation or a verified local receipt. */
   writerCommitMode?: WriterCommitMode;
   /** Model tier passed to invoke_subagent for the writer subagent (default 'inherit' = follow the main window) */
   writerModel?: DirectorWriterModel;
@@ -1308,7 +1319,7 @@ export function createDefaultState(): LiveCharacterState {
 }
 
 export type DirectorSubagentType = 'story-writer' | 'story-writer-enhanced' | 'self';
-export type WriterCommitMode = 'mcp_tool' | 'plain_text_stop_hook';
+export type WriterCommitMode = 'mcp_tool' | 'mcp_once' | 'plain_text_stop_hook';
 export type DirectorWriterModel = 'flash' | 'flash_lite' | 'pro' | 'inherit';
 export type DirectorPlannerType = 'story-plot-planner' | 'story-plot-planner-enhanced';
 

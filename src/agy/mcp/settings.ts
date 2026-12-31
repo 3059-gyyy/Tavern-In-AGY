@@ -60,7 +60,7 @@ export function registerSettingsActions(deps: Dependencies, consumeUploadPayload
         statelessPerTurn: z.boolean().optional(),
         directorMode: z.boolean().optional(),
         directorSubagentType: z.enum(['self', 'story-writer', 'story-writer-enhanced']).optional(),
-        writerCommitMode: z.enum(['mcp_tool', 'plain_text_stop_hook']).optional(),
+        writerCommitMode: z.enum(['mcp_tool', 'mcp_once', 'plain_text_stop_hook']).optional(),
         writerModel: z.enum(['flash', 'flash_lite', 'pro', 'inherit']).optional(),
         writerLeaseMaxTurns: z.number().int().min(0).max(200).optional(),
         writerLeaseMaxContextTokens: z.number().int().min(0).max(1_000_000).optional(),
