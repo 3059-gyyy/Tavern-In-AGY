@@ -2,6 +2,7 @@ import React, { type ChangeEventHandler } from 'react';
 import { callAppTool } from '../app-rpc';
 import type { AppClient, AppToolCall, BootstrapData, StoryTurnItem } from '../app-model';
 import { ReaderIcon, ReaderMenu } from '../ReaderMenu';
+import { stageUploadTextWithApp } from '../upload';
 import { SlotActions } from './SlotActions';
 import { DeleteSlotButton } from './DeleteHistoryButton';
 import { ContextEstimate } from './ContextEstimate';
@@ -31,6 +32,28 @@ export function ReaderToolbar({
   const activeSlot = data.chatSlots?.find(slot => slot.slotId === (data.activeChatSlot || 'default'));
   const activeSlotLabel = activeSlot?.label || '存档';
   const [exporting, setExporting] = React.useState(false);
+  const [pairing, setPairing] = React.useState(false);
+  const pairHistory: ChangeEventHandler<HTMLInputElement> = async event => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    const app = appRef.current;
+    if (!file || !app || !activeSlot || !data.storyRevision || pairing) return;
+    setPairing(true);
+    try {
+      const staged = await stageUploadTextWithApp(app, await file.text(), '配对摘要', setStatusMsg);
+      if (!staged) return;
+      const result = await callAppTool(app, 'story_app_pair_history', {
+        storyKey: activeSlot.storyKey, revision: data.storyRevision, ...staged,
+      });
+      const count = (result.structuredContent as { matched?: number } | undefined)?.matched;
+      if (result.isError || !count) throw Error(result.content?.find(x => x.type === 'text')?.text || '未匹配到摘要');
+      setStatusMsg('已匹配 ' + count + ' 组摘要，新写手仅使用窗口外符合条件的组');
+    } catch (error) {
+      setStatusMsg('配对失败，' + (error instanceof Error ? error.message : String(error)));
+    } finally {
+      setPairing(false);
+    }
+  };
   async function exportChat() {
     const app = appRef.current;
     if (!app || !activeSlot || exporting) return;
@@ -128,6 +151,14 @@ export function ReaderToolbar({
                 onChange={handleImportChatHistory}
               />
             </label>
+            {data.config.memoryPlugin?.enabled && data.config.memoryPlugin.pairedHistory && activeSlot &&
+              data.storyRevision && !!data.storyTurns.length && (
+                <label className="btn composer-tool-btn" title="从 ST 导出文件匹配已有摘要，成功后更新配对，不导入或修改聊天">
+                  {pairing ? '配对中…' : '配对摘要'}
+                  <input type="file" accept={companionMode ? undefined : '.jsonl,.ndjson,.txt'}
+                    disabled={controls.blockSlots || pairing} hidden onChange={pairHistory} />
+                </label>
+              )}
             <button className="btn composer-tool-btn" disabled={controls.blockSlots || exporting || !activeSlot}
               title="导出当前存档的完整 SillyTavern 聊天记录（.jsonl）" onClick={exportChat}>
               {exporting ? '导出中…' : '导出 ST 记录'}

@@ -18,6 +18,7 @@ import {
 } from '../core/prompt-assembler.js';
 import { hasEjsInAssets, initEjsSandbox } from '../core/ejs-engine.js';
 import { applyMvuUpdates, computeMvuBlockSignature } from '../core/mvu-engine.js';
+import { pairedSpans } from '../core/paired-history.js';
 import { resolveRegexScripts } from '../core/regex-engine.js';
 import { buildStoryInput, choiceNumber, cleanAssistantHistory, recentStoryMessages, withSelectedAction } from '../core/story-input.js';
 import { StoryLogStore, countHistoryMessages, resolveStoryKey } from '../core/story-log.js';
@@ -940,11 +941,16 @@ export function handlePreInvocation(
       if (pendingFork.statData) session.statData = { ...pendingFork.statData };
     }
     const greetingDepth = countHistoryMessages(context.history) + 1;
+    const sameSlot = !pendingFork || pendingFork.storyKey === storyKey;
+    const paired = pairedSpans(config, sameSlot ? shared.scopedVariables : undefined, storyKey,
+      turns ?? [], scriptInjectedPrompts);
     const resumedStoryBlock = (depthPrompts: { depth: number; text: string }[]) => storyLog.formatForForkResume(
       context.history,
       card.name,
       config.legacyUserName || config.userName || 'User',
-      { maxContextTokens: 150_000, memoryPlugin: config.memoryPlugin, depthOffset: 1, depthPrompts },
+      { maxContextTokens: 150_000, memoryPlugin: config.memoryPlugin,
+        pairedSpans: paired.spans,
+        depthOffset: 1, depthPrompts },
       activeRegexScripts,
     );
 

@@ -710,7 +710,7 @@ export class TavernStorage {
         delete scoped.characterByCardId[cardId];
         dirty = true;
       }
-      for (const bucket of [scoped.chatByStoryKey, scoped.metadataByStoryKey, scoped.messageFieldsByStoryKey, scoped.scriptByStoryKey]) {
+      for (const bucket of [scoped.pairedHistoryByStoryKey, scoped.chatByStoryKey, scoped.metadataByStoryKey, scoped.messageFieldsByStoryKey, scoped.scriptByStoryKey]) {
         if (!bucket) continue;
         for (const key of Object.keys(bucket)) {
           if (this.matchesCardStoryKey(key, cardId)) {

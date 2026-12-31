@@ -35,6 +35,11 @@ export function updateSlotVariables(
 ) {
   if (!scoped) return false;
   let changed = false;
+  // Copied replies have new IDs. Do not reuse source bindings in the new slot.
+  if (scoped.pairedHistoryByStoryKey && Object.hasOwn(scoped.pairedHistoryByStoryKey, target)) {
+    delete scoped.pairedHistoryByStoryKey[target];
+    changed = true;
+  }
   for (const field of ['chatByStoryKey', 'metadataByStoryKey', 'messageFieldsByStoryKey', 'scriptByStoryKey'] as const) {
     const bucket = scoped[field];
     if (!bucket) continue;

@@ -1,3 +1,4 @@
+import { pairedSpans } from '../../core/paired-history.js';
 import { z } from 'zod';
 import { mergeChatAnalysisLorebooks } from '../../core/analyzer-engine.js';
 import { resolveRegexScripts } from '../../core/regex-engine.js';
@@ -61,7 +62,8 @@ export function registerContextPreviewAction({ registerAppAction, storage, story
       greetingDepth: countHistoryMessages(history) + 1,
       resumedStoryBlock: depthPrompts => storyLog.formatForForkResume(
         history, card.name, config.legacyUserName || config.userName || 'User',
-        { memoryPlugin: config.memoryPlugin, depthOffset: 1, depthPrompts }, regexScripts,
+        { memoryPlugin: config.memoryPlugin, depthOffset: 1, depthPrompts,
+          pairedSpans: pairedSpans(config, session.scopedVariables, storyKey, turns).spans }, regexScripts,
       ),
       preview: { onSlot: identifier ? (id, text) => {
         if (id === identifier) slotParts.push(text);

@@ -23,9 +23,15 @@ export function useChatMetadata(
     draft: structuredClone(data?.chatMetadata ?? {}) as Fields,
     source: undefined as Fields | undefined,
     revision: 0,
+    pairRevision: undefined as string | undefined,
     tail: Promise.resolve(),
   }), [cardId, chatSlot, data?.panelPreview, chatReset]);
   useLayoutEffect(() => state.messages.bind(view), [state, view]);
+  // Debounced saveChat callbacks may outlive a render. Pair the snapshot with its
+  // displayed revision, never the callback's creation time or a later RPC's revision.
+  useLayoutEffect(() => {
+    state.pairRevision = data?.config.memoryPlugin?.pairedHistory ? data.storyRevision : undefined;
+  }, [state, view, data?.storyRevision, data?.config.memoryPlugin?.pairedHistory]);
   // A → B → A 仍是两次打开。旧上下文持有旧的工作副本，不能因档名相同而恢复写权限。
   useLayoutEffect(() => {
     state.active = true;
@@ -48,7 +54,7 @@ export function useChatMetadata(
   function save(fieldsOnly = false) {
     const { variables, ...metadata } = JSON.parse(JSON.stringify(read()));
     const messages = state.messages.snapshot();
-    const revision = state.revision;
+    const { revision, pairRevision } = state;
     const persist = async () => {
       if (!variables || typeof variables !== 'object' || Array.isArray(variables)) throw Error('聊天变量格式错误');
       const previous = state.source ?? {};
@@ -60,6 +66,7 @@ export function useChatMetadata(
       }
       const res = await callAppTool(app.current, 'story_app_set_chat_variables', {
         ...(batch.changes.length ? { messages: batch.changes } : {}),
+        ...(pairRevision && { pairRevision }),
         cardId, chatSlot, previous, variables: fieldsOnly ? previous : variables,
         ...(!fieldsOnly && { metadata: { previous: state.previous, value: metadata } }),
       });
@@ -83,11 +90,11 @@ export function useChatMetadata(
       void save().catch(error => console.warn('聊天元数据未保存', error));
     }, 450);
   }
-  function flushBeforeSwitch() {
+  function flushPending() {
     const requested = state.timer !== undefined;
     window.clearTimeout(state.timer);
     state.timer = undefined;
     return save(!requested);
   }
-  return { read, save, saveDebounced, flushBeforeSwitch, isCurrent: () => state.active };
+  return { read, save, saveDebounced, flushBeforeSwitch: flushPending, flushPending, isCurrent: () => state.active };
 }

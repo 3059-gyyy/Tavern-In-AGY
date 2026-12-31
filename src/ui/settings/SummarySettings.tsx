@@ -53,6 +53,15 @@ export function SummarySettings({ memCfg, turns, drafts, actions }: SummarySetti
           </label>
         </div>
 
+        <label className="row" style={{ marginTop: 8 }}>
+          <input type="checkbox" aria-label="复用分层摘要" disabled={!memCfg.enabled} checked={!!memCfg.pairedHistory}
+            onChange={e => void patchMemory({ pairedHistory: e.currentTarget.checked })} />
+          <span>复用 ST-BaiBai-Book 已有的分层摘要</span>
+        </label>
+        <div className="muted">
+          在导入或扩展写入小结前开启。已有存档可在存档菜单点“配对摘要”。新写手保留近期正文和最近 8 轮小结。
+          没有匹配摘要时沿用逐轮记忆，不额外请求模型。
+        </div>
         <div className="mem-stats-bar">
           <span>
             当前存档：<strong>{split.totalFloors}</strong> 楼（{turns.length} 轮）

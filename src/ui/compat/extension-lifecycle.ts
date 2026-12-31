@@ -144,8 +144,9 @@ export class ManagedExtensionRuntime {
     return interceptors;
   }
 
-  hasGenerationInterceptors() {
-    return this.generationInterceptors().some(item => item.ready());
+  hasGenerationInterceptors(name?: string) {
+    return this.generationInterceptors().some(item =>
+      (!name || item.manifest.generateInterceptor === name) && item.ready());
   }
 
   runGenerationInterceptors(

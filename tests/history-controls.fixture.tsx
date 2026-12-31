@@ -29,6 +29,10 @@ const host = {
   getHostContext() { return {}; }, async sendSizeChanged() {},
   async callServerTool(req: any) {
     const { action, params } = req.arguments;
+    if (action === 'story_app_pair_history') {
+      calls.push({ action, ...params });
+      return { structuredContent: { matched: 1 } };
+    }
     if (action === 'story_app_rename_chat_slot' || action === 'story_app_duplicate_chat_slot') {
       slotOps.push({ action, ...params });
       const current = { ...boot.chatSlots[0], customName: params.name ?? params.expectedName, label: '夜航 · 2轮' };
@@ -79,6 +83,7 @@ async function run() {
   root.render(<AppView />);
   await until(() => button('清空记录') && button('删除本楼及之后'));
   const picker = () => document.querySelector<HTMLInputElement>('.composer-toolbar input[type=file]')!;
+  if (document.querySelector('[title^="从 ST 导出文件匹配"]')) throw Error('pairing enabled by default');
   if (!picker().accept.includes('.jsonl')) throw Error('desktop file filter missing');
   const menu = document.querySelector<HTMLButtonElement>('.composer-toolbar .reader-menu-trigger')!;
   menu.click();
@@ -182,6 +187,19 @@ async function run() {
   button('导出 ST 记录').click();
   await until(() => downloaded === 'test.jsonl');
   if (calls[3].action !== 'story_app_export_chat_history' || calls[3].storyKey !== 'hero') throw Error('wrong mobile export');
+  const config = { ...boot.config, memoryPlugin: { enabled: true, pairedHistory: true } };
+  root.render(<ReaderToolbar {...{
+    data: { ...boot, config }, appRef: { current: host }, hasCard: true, companionMode: true, controls: {}, setStatusMsg() {},
+  } as any} />);
+  const pair = () => document.querySelector<HTMLInputElement>('[title^="从 ST 导出文件匹配"] input');
+  await until(pair);
+  const files = new DataTransfer();
+  files.items.add(new File(['{}'], 'paired.jsonl'));
+  pair()!.files = files.files;
+  pair()!.dispatchEvent(new Event('change', { bubbles: true }));
+  await until(() => calls.length === 5);
+  if (calls[4].action !== 'story_app_pair_history' || calls[4].storyKey !== 'hero' ||
+      calls[4].revision !== 'v1' || calls[4].jsonText !== '{}') throw Error('wrong pairing target');
 }
 
 const report = (body: string) => fetch('/result', { method: 'POST', body });

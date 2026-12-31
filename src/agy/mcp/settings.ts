@@ -83,6 +83,7 @@ export function registerSettingsActions(deps: Dependencies, consumeUploadPayload
           .object({
             enabled: z.boolean().optional(),
             usePresetSummary: z.boolean().optional(),
+            pairedHistory: z.boolean().optional(),
             recentFullFloors: z.number().int().min(1).max(200).optional(),
             summaryLengthHint: z.number().int().min(50).max(800).optional(),
             customPrompt: z.string().optional(),
