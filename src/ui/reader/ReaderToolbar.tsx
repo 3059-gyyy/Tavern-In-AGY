@@ -1,5 +1,5 @@
 import React, { type ChangeEventHandler } from 'react';
-import { WriterModelOptions } from '../WriterModelOptions';
+import { selectedWriterModel, WriterModelOptions } from '../WriterModelOptions';
 import { callAppTool } from '../app-rpc';
 import type { AppClient, AppToolCall, BootstrapData, StoryTurnItem } from '../app-model';
 import { ReaderIcon, ReaderMenu } from '../ReaderMenu';
@@ -88,9 +88,10 @@ export function ReaderToolbar({
     }
   }
 
+  const model = selectedWriterModel(data.config);
   const writerLabel = data.config.directorSubagentType === 'self'
     ? 'self'
-    : !data.config.writerModel || data.config.writerModel === 'inherit' ? '跟随主窗' : data.config.writerModel;
+    : model === 'inherit' ? '跟随主窗' : model;
   const writerReuse = data.config.writerLeaseMaxTurns !== 1;
   const enableRegexBeautify = data.config.enableRegexBeautify !== false;
   const writerDisabled = controls.waiting || switchingWriter;
@@ -215,14 +216,14 @@ export function ReaderToolbar({
             <select
               className="input composer-tool-select"
               aria-label="写手模型档位"
-              value={data.config.writerModel ?? 'inherit'}
+              value={model}
               disabled={writerDisabled || data.config.directorSubagentType === 'self'}
               onChange={(e) => {
                 void callTool('story_app_update_config', { writerModel: e.target.value });
               }}
-              title="写手子智能体的模型档位：inherit 跟随主窗口模型（默认）；内置 self 始终跟随主窗口，不受此项影响"
+              title={model === 'inherit' ? '跟随主窗口模型。内置 self 始终跟随主窗口。' : '写手模型偏好 · ' + model}
             >
-              <WriterModelOptions current={data.config.writerModel} compact={companionMode} />
+              <WriterModelOptions current={model} compact={companionMode} />
             </select>
           </label>
           <div className="reader-field">

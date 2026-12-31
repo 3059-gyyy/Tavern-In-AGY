@@ -1,6 +1,6 @@
 import React from 'react';
 import { isWriterModel } from '../../core/types';
-import { WriterModelOptions } from '../WriterModelOptions';
+import { selectedWriterModel, WriterModelOptions } from '../WriterModelOptions';
 import { SlotActions } from '../reader/SlotActions';
 import { DeleteSlotButton } from '../reader/DeleteHistoryButton';
 import type { BootstrapData } from '../app-model';
@@ -23,6 +23,7 @@ export function RuntimeSettings({
   const { callTool, setStatusMsg } = actions;
   const slotsLocked = pendingSend || updateFlowLocked;
   const modelLocked = slotsLocked || writerSwitchLocked || data.config.directorSubagentType === 'self';
+  const model = selectedWriterModel(data.config);
   const nameInput = React.useRef<HTMLInputElement>(null);
   return (
     <>
@@ -138,23 +139,24 @@ export function RuntimeSettings({
           <div>
             <div>写手模型档位</div>
             <div className="muted">
-              默认跟随主窗口。可指定模型和思考档，或用 <code>pro</code> 等档位让宿主分配。可用模型以当前客户端和账号为准。更换后下轮重建写手。内置 <code>self</code> 始终跟随主窗口。
+              默认跟随主窗口，也可用 <code>pro</code> 等档位让宿主分配。指定模型需客户端支持，当前限个人 Google 账号在 Gemini 主对话中选择可用的 Gemini 模型。更换后下轮重建写手。内置 <code>self</code> 始终跟随主窗口。
             </div>
           </div>
           <select
             className="input runtime-setting-select"
-            value={data.config.writerModel ?? 'inherit'}
+            value={model}
+            title={model}
             aria-label="写手模型档位"
             disabled={modelLocked}
             onChange={(e) => {
               void callTool('story_app_update_config', { writerModel: e.target.value });
             }}
           >
-            <WriterModelOptions current={data.config.writerModel} />
+            <WriterModelOptions current={model} />
           </select>
           <details key={data.config.writerModel} style={{ width: '100%' }}>
             <summary>指定其他模型</summary>
-            <p className="muted">按宿主显示名填写，含思考档。保存只检查格式，请在首次派发后核对实际模型。</p>
+            <p className="muted">请照填模型选择器里的显示名和思考档。内部 ID 可能不生效。保存只检查格式，请在首次派发后核对实际模型。</p>
             <input className="input" aria-label="指定写手模型名称" maxLength={80} ref={nameInput}
               disabled={modelLocked} placeholder="Gemini Neon (High)" style={{ width: '100%' }} />
             <button type="button" className="btn btn-xs" disabled={modelLocked} onClick={async () => {
@@ -164,7 +166,7 @@ export function RuntimeSettings({
                 return;
               }
               const saved = await callTool('story_app_update_config', { writerModel });
-              setStatusMsg(saved ? '写手模型已设为 ' + writerModel : '未能保存写手模型');
+              setStatusMsg(saved ? '已保存写手模型偏好 · ' + writerModel : '未能保存写手模型');
             }}>应用模型</button>
           </details>
         </div>

@@ -1,4 +1,5 @@
 import React from 'react';
+import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { App } from '@modelcontextprotocol/ext-apps';
 import { AppView } from '../src/ui/App';
@@ -180,15 +181,36 @@ async function run() {
       downloaded = event.target.download;
     }
   }, true);
+  const longName = 'Gemini ' + 'X'.repeat(60) + ' (High)';
+  for (const [width, extensionMenu] of [[370, false], [500, true], [680, true]] as const) {
+    flushSync(() => root.render(<div style={{ width }} className="desktop-composer">
+      <ReaderToolbar {...{
+        data: { ...boot, config: { ...boot.config, writerModel: longName } },
+        appRef: { current: host }, statusMsg: '已同步', extensionMenu, hasCard: true, companionMode: false, controls: {},
+      } as any} />
+    </div>));
+    const bar = document.querySelector<HTMLElement>('.composer-toolbar')!;
+    const save = bar.querySelector<HTMLElement>('.reader-menu-trigger')!;
+    const status = bar.querySelector<HTMLElement>('.composer-status')!;
+    if (bar.scrollWidth > bar.clientWidth + 1 || save.offsetWidth < 54 || status.offsetWidth < 75) {
+      throw Error('long model hid toolbar controls at ' + width + ': ' + [bar.scrollWidth, save.offsetWidth, status.offsetWidth]);
+    }
+  }
   const choice = 'Gemini 4 Neon (Extra High)';
+  const modelPicker = () => document.querySelector<HTMLSelectElement>('select[aria-label="写手模型档位"]')!;
+  flushSync(() => root.render(<ReaderToolbar {...{
+    data: { ...boot, config: { ...boot.config, writerModel: choice, directorSubagentType: 'self' } },
+    appRef: { current: host }, hasCard: true, companionMode: true, controls: {},
+  } as any} />));
+  if (!modelPicker().disabled || modelPicker().value !== 'inherit') throw Error('self should follow the main model');
   const models: string[] = [];
-  root.render(<ReaderToolbar {...{
+  flushSync(() => root.render(<ReaderToolbar {...{
     data: { ...boot, config: { ...boot.config, writerModel: choice } },
     callTool: async (_action: string, params: { writerModel: string }) => { models.push(params.writerModel); },
     appRef: { current: host }, hasCard: true, companionMode: true, controls: {}, setStatusMsg() {},
-  } as any} />);
+  } as any} />));
   await until(() => picker() && !picker().hasAttribute('accept'));
-  const writer = document.querySelector<HTMLSelectElement>('select[aria-label="写手模型档位"]')!;
+  const writer = modelPicker();
   if (writer.value !== choice) throw Error('custom writer missing in toolbar');
   writer.value = 'Gemini Neon (Low)';
   writer.dispatchEvent(new Event('change', { bubbles: true }));

@@ -851,7 +851,7 @@ export interface TavernConfig {
   directorSubagentType?: DirectorSubagentType;
   /** Plain text by default. MCP can use the writer's own confirmation or a verified local receipt. */
   writerCommitMode?: WriterCommitMode;
-  /** Model tier passed to invoke_subagent for the writer subagent (default 'inherit' = follow the main window) */
+  /** Tier or picker display name requested on writer dispatch. The host decides availability. */
   writerModel?: DirectorWriterModel;
   /** Turns one story-writer subagent may serve before it is retired and respawned (default 8, 0 = unlimited) */
   writerLeaseMaxTurns?: number;
@@ -1332,8 +1332,8 @@ export const WRITER_MODEL_NAMES = ['Carbon', 'Neon', 'Hydrogen', 'Helium'].flatM
     .map(level => 'Gemini ' + family + ' (' + level + ')'),
 );
 
-// The name also appears in director instructions. Accept only a short, single-line
-// model label or ID, never tool syntax, quotes, URLs or arbitrary prompt fragments.
+// This value is quoted in director instructions. Check label syntax here.
+// The host's picker determines which names are actually available.
 export function isWriterModel(value: unknown): value is DirectorWriterModel {
   return typeof value === 'string' && value.length <= 80 && value.trim() === value &&
     /^[A-Za-z0-9][A-Za-z0-9._+-]*(?: [A-Za-z0-9][A-Za-z0-9._+-]*){0,6}(?: \([A-Za-z0-9][A-Za-z0-9 ._+-]{0,19}\))?$/.test(value);
