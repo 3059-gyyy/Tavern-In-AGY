@@ -71,41 +71,4 @@ describe('macro-engine', () => {
     expect(evaluateMacros('{{get_message_variable::display_data.叶婉君.堕落值}}', ctx)).toBe('98522');
     expect(evaluateMacros('{{get_message_variable::delta_data}}', ctx)).toBe('{}');
   });
-
-  it('supports ST 1.13+ dot-variable assignments, appends, globals, and reads', () => {
-    const ctx = makeCtx({ globalVars: {} });
-    const tpl = [
-      '{{.a = hello}}',
-      '{{.b = }}',
-      '{{.a +=  world}}',
-      '{{..g = globalVal}}',
-      'A={{.a}}|B={{.b}}|G={{..g}}',
-    ].join('');
-    expect(evaluateMacros(tpl, ctx)).toBe('A=helloworld|B=|G=globalVal');
-    expect(ctx.vars.a).toBe('helloworld');
-    expect(ctx.vars.b).toBe('');
-    expect(ctx.globalVars?.g).toBe('globalVal');
-  });
-
-  it('supports {{if}}/{{#if}}/{{else}}/{{/if}} blocks with nesting, falsy checks, and short-circuiting', () => {
-    const ctx = makeCtx();
-    const tpl = [
-      '{{.a = yes}}{{.b = }}{{.zero = 0}}{{.flag = false}}',
-      '{{if {{.a}}{{.b}}}}<wrapped>\n{{#if .a}}A={{.a}}{{newline}}{{/if}}{{#if .b}}SKIP{{/if}}</wrapped>{{/if}}',
-      '{{#if .b}}{{.side = ran}}{{else}}ELSE_BRANCH{{/if}}',
-      '{{#if .zero}}NO_ZERO{{/if}}',
-      '{{#if .flag}}NO_FALSE{{/if}}',
-      'SIDE={{.side}}',
-      '{{if .a}}UNCLOSED',
-    ].join('\n');
-    const out = evaluateMacros(tpl, ctx);
-    expect(out).toContain('<wrapped>\nA=yes\n</wrapped>');
-    expect(out).not.toContain('SKIP');
-    expect(out).toContain('ELSE_BRANCH');
-    expect(out).not.toContain('NO_ZERO');
-    expect(out).not.toContain('NO_FALSE');
-    expect(ctx.vars.side).toBeUndefined();
-    expect(out).toContain('SIDE=');
-    expect(out).toContain('{{if .a}}UNCLOSED');
-  });
 });

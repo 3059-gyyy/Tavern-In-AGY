@@ -78,7 +78,6 @@ export function closeDanglingCotTags(input: string): string {
 
 const PROMPT_OPTION_TAG_NAMES = [
   'wave_options',
-  'fox_selc',
   'options',
   'choices',
   'actions',

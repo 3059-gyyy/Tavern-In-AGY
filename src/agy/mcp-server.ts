@@ -1240,9 +1240,7 @@ export const TRUSTED_CONNECT_DOMAINS: readonly string[] = [
 // UI Resource (SEP-1865 MCP App) with dynamic image/script/module CSP domains
 // automatically collected from imported cards, presets, and helper scripts.
 export function buildAppResourceMetadata(resourceDomains = collectDynamicResourceDomains()) {
-  const connectAllowedDomains = resourceDomains.filter(
-    (d) => d.startsWith('https://') || /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?$/.test(d),
-  );
+  const httpsDomains = resourceDomains.filter(d => d.startsWith('https://'));
   return {
     description: 'TavernInAGY interactive Roleplay console',
     mimeType: 'text/html;profile=mcp-app',
@@ -1251,7 +1249,7 @@ export function buildAppResourceMetadata(resourceDomains = collectDynamicResourc
         prefersBorder: false,
         csp: {
           resourceDomains: [...new Set([...resourceDomains, 'blob:'])],
-          connectDomains: [...new Set([...TRUSTED_CONNECT_DOMAINS, ...connectAllowedDomains])],
+          connectDomains: [...new Set([...TRUSTED_CONNECT_DOMAINS, ...httpsDomains])],
         },
       },
     },

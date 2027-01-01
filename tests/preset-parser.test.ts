@@ -1,6 +1,5 @@
 import { describe, it, expect } from 'vitest';
 import { compilePreset, parsePresetJson } from '../src/core/preset-parser.js';
-import { promptOptionBody, stripPromptOptionBlocks } from '../src/core/regex-engine.js';
 import { isRegexImportJson, isRegexSection, parseRegexImportJson } from '../src/core/regex-parser.js';
 import { parseLorebookJson } from '../src/core/lorebook-engine.js';
 import { assembleSessionStart } from '../src/core/prompt-assembler.js';
@@ -323,91 +322,5 @@ describe('preset-parser', () => {
       expect(idx, `Expected "${marker}" to appear after previous marker`).toBeGreaterThan(prevIdx);
       prevIdx = idx;
     }
-  });
-
-  it('compiles LingShu-V20-style dot-variables, conditional blocks, and strips unresolved <lingshu slot> tags', () => {
-    const preset = parsePresetJson({
-      prompts: [
-        {
-          identifier: 'init',
-          name: 'Init',
-          role: 'system',
-          content: '{{.style = }}{{.disabled_rule = }}{{.nsfw = }}{{trim}}',
-          marker: false,
-        },
-        {
-          identifier: 'style_on',
-          name: 'Style On',
-          role: 'system',
-          content: '{{.style = ## Style\nCrisp prose.}}',
-          marker: false,
-        },
-        {
-          identifier: 'rule_off',
-          name: 'Rule Off',
-          role: 'system',
-          content: '{{.disabled_rule = SHOULD_NOT_APPEAR}}',
-          marker: false,
-        },
-        {
-          identifier: 'stage1',
-          name: 'Start',
-          role: 'system',
-          content: [
-            '<stage_1_base_requirements>',
-            '{{if {{.style}}}}<writing_style>{{#if .style}}{{.style}}{{newline}}{{/if}}</writing_style>{{/if}}',
-            '{{if {{.disabled_rule}}}}<disabled>{{.disabled_rule}}</disabled>{{/if}}',
-            '</stage_1_base_requirements>',
-          ].join('\n'),
-          marker: false,
-        },
-        { identifier: 'chatHistory', name: 'History', role: 'system', content: '', marker: true },
-        {
-          identifier: 'slot_summary',
-          name: '大总结',
-          role: 'system',
-          content: '<lingshu slot="summary"/>',
-          marker: false,
-        },
-        {
-          identifier: 'slot_foxjudge',
-          name: '狐裁',
-          role: 'assistant',
-          content: '<lingshu slot="foxjudge"/>',
-          marker: false,
-        },
-      ],
-      prompt_order: [
-        {
-          character_id: 100001,
-          order: [
-            { identifier: 'init', enabled: true },
-            { identifier: 'style_on', enabled: true },
-            { identifier: 'rule_off', enabled: false },
-            { identifier: 'stage1', enabled: true },
-            { identifier: 'chatHistory', enabled: true },
-            { identifier: 'slot_summary', enabled: true },
-            { identifier: 'slot_foxjudge', enabled: true },
-          ],
-        },
-      ],
-    });
-
-    const compiled = compilePreset(preset, { char: 'Shizi', user: 'Master', vars: {} }, {});
-    expect(compiled.staticText).toContain('<stage_1_base_requirements>');
-    expect(compiled.staticText).toContain('<writing_style>## Style\nCrisp prose.');
-    expect(compiled.staticText).not.toContain('<disabled>');
-    expect(compiled.staticText).not.toContain('{{.');
-    expect(compiled.staticText).not.toContain('{{if');
-    expect(compiled.staticText).not.toContain('{{/if}}');
-    expect(compiled.postHistoryText).toBe('');
-    expect(compiled.stats.prefillCount).toBe(0);
-    expect(compiled.staticText + compiled.postHistoryText).not.toContain('<lingshu slot=');
-  });
-
-  it('recognizes <fox_selc> as a prompt option block', () => {
-    const sample = 'Story prose.\n<fox_selc>\n1. Option A\n2. Option B\n</fox_selc>';
-    expect(promptOptionBody(sample)).toBe('1. Option A\n2. Option B');
-    expect(stripPromptOptionBlocks(sample)).toBe('Story prose.');
   });
 });

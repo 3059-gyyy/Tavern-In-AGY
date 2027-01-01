@@ -355,12 +355,9 @@ export function compilePreset(
   let prefillCount = 0;
   let seq = 0;
 
-const UNRESOLVED_LINGSHU_SLOT_RE = /<lingshu\s+slot="[^"]+"\s*\/>/gi;
-
   const renderBlock = (raw: string): string => {
     const afterEjs = options.ejsRender ? options.ejsRender(raw) : raw;
-    const afterMacros = evaluateMacros(afterEjs, ctx);
-    return afterMacros.replace(UNRESOLVED_LINGSHU_SLOT_RE, '').trim();
+    return evaluateMacros(afterEjs, ctx).trim();
   };
 
   for (const item of preset.prompts) {
