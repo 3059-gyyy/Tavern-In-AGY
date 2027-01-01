@@ -2665,6 +2665,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     const stratSec = obj.strategy && obj.strategy.keys_secondary && Array.isArray(obj.strategy.keys_secondary.keys) ? obj.strategy.keys_secondary.keys : null;
     const secondaryKeys = Array.isArray(obj.secondary_keys) ? obj.secondary_keys.map(String) : (stratSec ? stratSec.map(String) : []);
     const constant = typeof obj.constant === 'boolean' ? obj.constant : (obj.strategy && obj.strategy.type === 'constant');
+    const posOrder = obj.position && typeof obj.position === 'object' && typeof obj.position.order === 'number' ? obj.position.order : undefined;
     return Object.assign({}, obj, {
       uid: uid,
       name: name,
@@ -2676,7 +2677,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       secondary_keys: secondaryKeys,
       constant: Boolean(constant),
       selective: obj.selective !== undefined ? Boolean(obj.selective) : !constant,
-      order: typeof obj.order === 'number' ? obj.order : 100,
+      order: typeof obj.order === 'number' ? obj.order : (posOrder !== undefined ? posOrder : 100),
       strategy: Object.assign({ type: constant ? 'constant' : 'selective', keys: keys, keys_secondary: { logic: 'and_any', keys: secondaryKeys } }, obj.strategy || {}),
     });
   }

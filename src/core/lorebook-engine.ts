@@ -153,37 +153,53 @@ export function parseLorebookJson(
   };
 }
 
-function matchesKeyword(haystack: string, keyword: string, caseSensitive: boolean): boolean {
+function matchesKeyword(
+  haystack: string,
+  haystackLower: string,
+  keyword: string,
+  caseSensitive: boolean,
+  regexCache: Map<string, RegExp | null>,
+): boolean {
   if (!keyword) return false;
   // Regex syntax: /pattern/flags
   if (keyword.startsWith('/') && keyword.lastIndexOf('/') > 0) {
-    const lastSlash = keyword.lastIndexOf('/');
-    const pattern = keyword.slice(1, lastSlash);
-    const flags = keyword.slice(lastSlash + 1) || (caseSensitive ? '' : 'i');
-    try {
-      const re = new RegExp(pattern, flags);
-      return re.test(haystack);
-    } catch {
-      return false;
+    const cacheKey = `${caseSensitive ? '1' : '0'}:${keyword}`;
+    let re = regexCache.get(cacheKey);
+    if (re === undefined) {
+      const lastSlash = keyword.lastIndexOf('/');
+      const pattern = keyword.slice(1, lastSlash);
+      const flags = keyword.slice(lastSlash + 1) || (caseSensitive ? '' : 'i');
+      try {
+        re = new RegExp(pattern, flags);
+      } catch {
+        re = null;
+      }
+      regexCache.set(cacheKey, re);
     }
+    return re ? re.test(haystack) : false;
   }
   if (caseSensitive) {
     return haystack.includes(keyword);
   }
-  return haystack.toLowerCase().includes(keyword.toLowerCase());
+  return haystackLower.includes(keyword.toLowerCase());
 }
 
-function matchesEntry(haystack: string, entry: LorebookEntry): boolean {
+function matchesEntry(
+  haystack: string,
+  haystackLower: string,
+  entry: LorebookEntry,
+  regexCache: Map<string, RegExp | null>,
+): boolean {
   if (!entry.enabled || !entry.content.trim() || entry.keys.length === 0) return false;
   const cs = Boolean(entry.caseSensitive);
-  const primaryHit = entry.keys.some((k) => matchesKeyword(haystack, k, cs));
+  const primaryHit = entry.keys.some((k) => matchesKeyword(haystack, haystackLower, k, cs, regexCache));
   if (!primaryHit) return false;
 
   if (!entry.selective || entry.secondaryKeys.length === 0) {
     return true;
   }
 
-  const hits = entry.secondaryKeys.map((k) => matchesKeyword(haystack, k, cs));
+  const hits = entry.secondaryKeys.map((k) => matchesKeyword(haystack, haystackLower, k, cs, regexCache));
   switch (entry.selectiveLogic) {
     case 0: // AND_ANY
       return hits.some(Boolean);
@@ -249,8 +265,24 @@ export function scanLorebooks(
   const skippedByCooldown: string[] = [];
 
   const maxScanDepth = Math.max(1, ...lorebooks.map((b) => b.scanDepth || 4));
-  const baseScanBuffer = options.recentMessages.slice(-maxScanDepth).join('\n');
+  const injectedSuffix = options.injectedText ? '\n' + options.injectedText : '';
+  const injectedSuffixLower = injectedSuffix ? injectedSuffix.toLowerCase() : '';
+  const baseBufferByDepth = new Map<number, { raw: string; lower: string }>();
+  const getBaseBuffer = (depth: number) => {
+    let cached = baseBufferByDepth.get(depth);
+    if (!cached) {
+      const joined = options.recentMessages.slice(-depth).join('\n');
+      cached = {
+        raw: injectedSuffix ? joined + injectedSuffix : joined,
+        lower: injectedSuffixLower ? joined.toLowerCase() + injectedSuffixLower : joined.toLowerCase(),
+      };
+      baseBufferByDepth.set(depth, cached);
+    }
+    return cached;
+  };
   let recursionBuffer = '';
+  let recursionBufferLower = '';
+  const regexCache = new Map<string, RegExp | null>();
 
   // Collect constants first
   for (const book of lorebooks) {
@@ -277,6 +309,20 @@ export function scanLorebooks(
   for (let step = 0; step < maxSteps; step++) {
     let addedInStep = false;
     let recursionAdditions = '';
+    const stepBufferByDepth = step === 0 ? baseBufferByDepth : new Map<number, { raw: string; lower: string }>();
+    const getStepBuffer = (depth: number) => {
+      if (step === 0) return getBaseBuffer(depth);
+      let cached = stepBufferByDepth.get(depth);
+      if (!cached) {
+        const base = getBaseBuffer(depth);
+        cached = {
+          raw: base.raw + recursionBuffer,
+          lower: base.lower + recursionBufferLower,
+        };
+        stepBufferByDepth.set(depth, cached);
+      }
+      return cached;
+    };
 
     for (const book of lorebooks) {
       if (step > 0 && !book.recursiveScanning) continue;
@@ -289,14 +335,10 @@ export function scanLorebooks(
         const entryKey = `${book.id}:${entry.uid}`;
         if (candidateKeys.has(entryKey)) continue;
 
-        const entryBaseBuffer =
-          entry.scanDepth && entry.scanDepth > 0
-            ? options.recentMessages.slice(-entry.scanDepth).join('\n')
-            : baseScanBuffer;
-        const withInjections = options.injectedText ? entryBaseBuffer + '\n' + options.injectedText : entryBaseBuffer;
-        const haystack = step === 0 ? withInjections : withInjections + recursionBuffer;
+        const depth = entry.scanDepth && entry.scanDepth > 0 ? entry.scanDepth : maxScanDepth;
+        const buf = getStepBuffer(depth);
 
-        if (matchesEntry(haystack, entry)) {
+        if (matchesEntry(buf.raw, buf.lower, entry, regexCache)) {
           candidateKeys.add(entryKey);
           candidates.push({ bookId: book.id, entryKey, entry });
           addedInStep = true;
@@ -309,6 +351,7 @@ export function scanLorebooks(
 
     if (!addedInStep || !recursionAdditions) break;
     recursionBuffer += recursionAdditions;
+    recursionBufferLower += recursionAdditions.toLowerCase();
   }
 
   // Sort by ST order descending (higher order = higher priority)

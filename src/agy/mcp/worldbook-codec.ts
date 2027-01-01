@@ -27,6 +27,14 @@ export function serializeWorldbookEntryForSandbox(e: Lorebook['entries'][number]
     exclude_recursion: e.excludeRecursion,
     prevent_recursion: e.preventRecursion,
     delay_until_recursion: e.delayUntilRecursion,
+    recursion: {
+      prevent_incoming: Boolean(e.excludeRecursion),
+      prevent_outgoing: Boolean(e.preventRecursion),
+      delay_until: e.delayUntilRecursion ? 1 : null,
+    },
+    ...(e.nativeFields?.extra && typeof e.nativeFields.extra === 'object' && !Array.isArray(e.nativeFields.extra)
+      ? { extra: e.nativeFields.extra }
+      : {}),
     strategy: {
       type: e.constant ? ('constant' as const) : ('selective' as const),
       keys: e.keys,
@@ -91,17 +99,81 @@ export function normalizeSandboxEntryToLorebookEntry(
   } else if (stratSec?.logic === 'not_all') {
     selectiveLogic = 1;
   }
-  const posRaw = String(raw.position ?? 'after_char');
+  const posObj =
+    raw.position && typeof raw.position === 'object' && !Array.isArray(raw.position)
+      ? (raw.position as Record<string, unknown>)
+      : null;
+  const posRaw =
+    typeof raw.position === 'string'
+      ? raw.position
+      : typeof posObj?.type === 'string'
+        ? posObj.type
+        : String(raw.position ?? 'after_char');
   const position: 'before_char' | 'after_char' | 'in_chat' =
-    posRaw === 'before_char' || posRaw === 'in_chat' ? posRaw : 'after_char';
-  const roleRaw = raw.role;
+    posRaw === 'before_char' ||
+    posRaw === 'before_character_definition' ||
+    posRaw === 'before_author_note' ||
+    posRaw === 'before_example_messages' ||
+    posRaw === '0'
+      ? 'before_char'
+      : posRaw === 'in_chat' || posRaw === 'at_depth' || posRaw === '4'
+        ? 'in_chat'
+        : 'after_char';
+  const roleRaw = raw.role ?? posObj?.role;
   const role: 'system' | 'user' | 'assistant' | undefined =
     roleRaw === 'system' || roleRaw === 'user' || roleRaw === 'assistant' ? roleRaw : undefined;
+  const recObj =
+    raw.recursion && typeof raw.recursion === 'object' && !Array.isArray(raw.recursion)
+      ? (raw.recursion as Record<string, unknown>)
+      : null;
+  const order =
+    typeof raw.order === 'number' && !Number.isNaN(raw.order)
+      ? raw.order
+      : typeof posObj?.order === 'number' && !Number.isNaN(posObj.order)
+        ? posObj.order
+        : 100;
+  const depth =
+    typeof raw.depth === 'number'
+      ? raw.depth
+      : typeof posObj?.depth === 'number'
+        ? posObj.depth
+        : undefined;
+  const excludeRecursion =
+    typeof raw.exclude_recursion === 'boolean'
+      ? raw.exclude_recursion
+      : typeof raw.excludeRecursion === 'boolean'
+        ? raw.excludeRecursion
+        : typeof recObj?.prevent_incoming === 'boolean'
+          ? recObj.prevent_incoming
+          : undefined;
+  const preventRecursion =
+    typeof raw.prevent_recursion === 'boolean'
+      ? raw.prevent_recursion
+      : typeof raw.preventRecursion === 'boolean'
+        ? raw.preventRecursion
+        : typeof recObj?.prevent_outgoing === 'boolean'
+          ? recObj.prevent_outgoing
+          : undefined;
+  const delayUntilRecursion =
+    typeof raw.delay_until_recursion === 'boolean'
+      ? raw.delay_until_recursion
+      : typeof raw.delayUntilRecursion === 'boolean'
+        ? raw.delayUntilRecursion
+        : typeof recObj?.delay_until === 'number'
+          ? recObj.delay_until > 0
+          : typeof recObj?.delay_until === 'boolean'
+            ? recObj.delay_until
+            : undefined;
+  const extraObj =
+    raw.extra && typeof raw.extra === 'object' && !Array.isArray(raw.extra)
+      ? (raw.extra as Record<string, unknown>)
+      : undefined;
   return {
     uid:
       raw.uid !== undefined && raw.uid !== null && String(raw.uid) !== ''
         ? String(raw.uid)
         : `wb-${Date.now()}-${fallbackIndex}`,
+    ...(extraObj ? { nativeFields: { extra: extraObj } } : {}),
     keys,
     secondaryKeys,
     selective: typeof raw.selective === 'boolean' ? raw.selective : !constant,
@@ -115,9 +187,9 @@ export function normalizeSandboxEntryToLorebookEntry(
           ? raw.name
           : '',
     enabled,
-    order: typeof raw.order === 'number' && !Number.isNaN(raw.order) ? raw.order : 100,
+    order,
     position,
-    depth: typeof raw.depth === 'number' ? raw.depth : undefined,
+    depth,
     role,
     caseSensitive:
       typeof raw.case_sensitive === 'boolean'
@@ -131,24 +203,9 @@ export function normalizeSandboxEntryToLorebookEntry(
         : typeof raw.matchWholeWords === 'boolean'
           ? raw.matchWholeWords
           : undefined,
-    excludeRecursion:
-      typeof raw.exclude_recursion === 'boolean'
-        ? raw.exclude_recursion
-        : typeof raw.excludeRecursion === 'boolean'
-          ? raw.excludeRecursion
-          : undefined,
-    preventRecursion:
-      typeof raw.prevent_recursion === 'boolean'
-        ? raw.prevent_recursion
-        : typeof raw.preventRecursion === 'boolean'
-          ? raw.preventRecursion
-          : undefined,
-    delayUntilRecursion:
-      typeof raw.delay_until_recursion === 'boolean'
-        ? raw.delay_until_recursion
-        : typeof raw.delayUntilRecursion === 'boolean'
-          ? raw.delayUntilRecursion
-          : undefined,
+    excludeRecursion,
+    preventRecursion,
+    delayUntilRecursion,
     scanDepth:
       typeof strat?.scan_depth === 'number'
         ? strat.scan_depth

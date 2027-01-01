@@ -16,6 +16,11 @@ import { describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { TavernStorage } from '../src/core/storage.js';
+import { scanLorebooks } from '../src/core/lorebook-engine.js';
+import {
+  normalizeSandboxEntryToLorebookEntry,
+  serializeWorldbookEntryForSandbox,
+} from '../src/agy/mcp/worldbook-codec.js';
 import { buildSandboxedSrcDoc } from '../src/ui/sandbox-shim.js';
 import { routeAppToolCalls } from './helpers/mcp-client.js';
 
@@ -253,5 +258,104 @@ describe('WuWa Solaris-3 worldbook & EJS compat', () => {
       vi.unstubAllEnvs();
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('preserves JS-Slash-Runner V3 recursion, position object, and extra metadata across codec round-trip', () => {
+    const normalized = normalizeSandboxEntryToLorebookEntry(
+      {
+        uid: 0,
+        name: '🔧[系统]世界书版本印章',
+        enabled: false,
+        strategy: {
+          type: 'selective',
+          keys: ['__wuwa_wb_version_stamp__'],
+          keys_secondary: { logic: 'and_any', keys: [] },
+          scan_depth: 'same_as_global',
+        },
+        position: {
+          type: 'before_character_definition',
+          role: 'system',
+          depth: 4,
+          order: 0,
+        },
+        content: '{"versionLabel":"v1230","build":2026123001}',
+        recursion: { prevent_incoming: true, prevent_outgoing: true, delay_until: 2 },
+        extra: { wuwa_wb_meta: { versionLabel: 'v1230', build: 2026123001 } },
+      },
+      0,
+    );
+    expect(normalized.position).toBe('before_char');
+    expect(normalized.order).toBe(0);
+    expect(normalized.depth).toBe(4);
+    expect(normalized.role).toBe('system');
+    expect(normalized.excludeRecursion).toBe(true);
+    expect(normalized.preventRecursion).toBe(true);
+    expect(normalized.delayUntilRecursion).toBe(true);
+    expect(normalized.nativeFields?.extra).toEqual({
+      wuwa_wb_meta: { versionLabel: 'v1230', build: 2026123001 },
+    });
+
+    const roundTripped = serializeWorldbookEntryForSandbox(normalized);
+    expect(roundTripped.recursion).toEqual({
+      prevent_incoming: true,
+      prevent_outgoing: true,
+      delay_until: 1,
+    });
+    expect(roundTripped.extra).toEqual({
+      wuwa_wb_meta: { versionLabel: 'v1230', build: 2026123001 },
+    });
+
+    const atDepth = normalizeSandboxEntryToLorebookEntry(
+      {
+        uid: 3,
+        name: 'at_depth entry',
+        content: 'hi',
+        position: { type: 'at_depth', role: 'assistant', depth: 2, order: 104 },
+      },
+      3,
+    );
+    expect(atDepth.position).toBe('in_chat');
+    expect(atDepth.role).toBe('assistant');
+    expect(atDepth.depth).toBe(2);
+    expect(atDepth.order).toBe(104);
+  });
+
+  it('scans a 600-entry lorebook with a large recursion buffer quickly (< 500ms)', () => {
+    const padding = '普通文本内容ABCDEF'.repeat(100);
+    const entries = Array.from({ length: 600 }, (_, i) => ({
+      uid: String(i),
+      keys: [`关键词${i}`, `keyword_${i}`, `别名_${i}_A`, `别名_${i}_B`],
+      secondaryKeys: [],
+      selective: false,
+      selectiveLogic: 0 as const,
+      constant: false,
+      content: i < 200 ? `${padding} 关键词${i + 1}` : padding,
+      comment: `entry ${i}`,
+      enabled: true,
+      order: 100,
+      position: 'after_char' as const,
+      excludeRecursion: false,
+      preventRecursion: false,
+    }));
+    const book = {
+      id: 'perf-book',
+      name: 'Perf Book',
+      scanDepth: 4,
+      tokenBudget: 2048,
+      recursiveScanning: true,
+      maxRecursionSteps: 3,
+      entries,
+      importedAt: '2027-01-01T00:00:00.000Z',
+    };
+    const start = Date.now();
+    const res = scanLorebooks([book], {
+      recentMessages: ['关键词0'],
+      currentTurn: 1,
+      cooldownTurns: 0,
+      injectedLorebookTurns: {},
+    });
+    const elapsed = Date.now() - start;
+    expect(res.triggered.length).toBeGreaterThanOrEqual(3);
+    expect(elapsed).toBeLessThan(500);
   });
 });
