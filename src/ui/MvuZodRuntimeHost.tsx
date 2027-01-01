@@ -37,7 +37,7 @@ export interface MvuZodRuntimeHandle {
   previewSettlement: (turnId: string) => void;
   clickButton: (scriptId: string, buttonName: string) => void;
   prepareGeneration: (userText: string, generationType?: string) => Promise<ScriptInjectedPrompt[]>;
-  syncWorldbookNames: (names: string[], globalNames?: string[]) => void;
+  syncWorldbookNames: (names: string[], globalNames?: string[], charWorldbookName?: string | null) => void;
 }
 
 interface MvuZodRuntimeHostProps {
@@ -143,12 +143,12 @@ export function MvuZodRuntimeHost({
     clickButton(scriptId, buttonName) {
       iframeRef.current?.contentWindow?.postMessage({ type: 'tavern:scriptButtonClick', scriptId, buttonName }, '*');
     },
-    syncWorldbookNames(names, globalNames) {
+    syncWorldbookNames(names, globalNames, charWorldbookName) {
       const target = iframeRef.current?.contentWindow;
       if (!target) return;
       try {
-        (target as Window & { __tavernSyncWorldbookNames?: (n?: string[], g?: string[]) => void })
-          .__tavernSyncWorldbookNames?.(names, globalNames);
+        (target as Window & { __tavernSyncWorldbookNames?: (n?: string[], g?: string[], c?: string | null) => void })
+          .__tavernSyncWorldbookNames?.(names, globalNames, charWorldbookName);
       } catch {
         // ignore cross-origin or detached frame
       }
@@ -158,6 +158,7 @@ export function MvuZodRuntimeHost({
             type: 'tavern:worldbookNamesSync',
             worldbookNames: names,
             ...(globalNames ? { globalWorldbookNames: globalNames } : {}),
+            ...(charWorldbookName !== undefined ? { charWorldbookName } : {}),
           },
           '*',
         );
@@ -439,12 +440,16 @@ export function MvuZodRuntimeHost({
 
   useEffect(() => {
     if (!scriptsSignature || !iframeLoadedRef.current || !frontend) return;
-    if (frontend.worldbookNames === undefined && frontend.globalWorldbookNames === undefined) return;
+    if (
+      frontend.worldbookNames === undefined &&
+      frontend.globalWorldbookNames === undefined &&
+      frontend.charWorldbookName === undefined
+    ) return;
     const target = iframeRef.current?.contentWindow;
     if (!target) return;
     try {
-      (target as Window & { __tavernSyncWorldbookNames?: (n?: string[], g?: string[]) => void })
-        .__tavernSyncWorldbookNames?.(frontend.worldbookNames, frontend.globalWorldbookNames);
+      (target as Window & { __tavernSyncWorldbookNames?: (n?: string[], g?: string[], c?: string | null) => void })
+        .__tavernSyncWorldbookNames?.(frontend.worldbookNames, frontend.globalWorldbookNames, frontend.charWorldbookName);
     } catch {
       // ignore cross-origin or detached frame
     }
@@ -454,13 +459,14 @@ export function MvuZodRuntimeHost({
           type: 'tavern:worldbookNamesSync',
           ...(frontend.worldbookNames ? { worldbookNames: frontend.worldbookNames } : {}),
           ...(frontend.globalWorldbookNames ? { globalWorldbookNames: frontend.globalWorldbookNames } : {}),
+          ...(frontend.charWorldbookName !== undefined ? { charWorldbookName: frontend.charWorldbookName } : {}),
         },
         '*',
       );
     } catch {
       // ignore
     }
-  }, [frontend?.worldbookNames, frontend?.globalWorldbookNames, scriptsSignature]);
+  }, [frontend?.worldbookNames, frontend?.globalWorldbookNames, frontend?.charWorldbookName, scriptsSignature]);
 
   // Note: `tavern:chatChanged` is broadcast uniformly to all mounted iframes by App.tsx.
   useEffect(() => {

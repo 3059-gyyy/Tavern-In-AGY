@@ -175,6 +175,16 @@ export function registerCardActions(deps: Dependencies) {
         }
       }
 
+      const boundWorldName =
+        typeof card?.customExtensions?.world === 'string' && card.customExtensions.world.trim()
+          ? card.customExtensions.world.trim()
+          : null;
+      const charWorldbookName =
+        (boundWorldName && worldbookNames.includes(boundWorldName) ? boundWorldName : null) ??
+        card?.embeddedLorebook?.name ??
+        boundWorldName ??
+        null;
+
       return {
         content: [{ type: 'text', text: 'ok' }],
         structuredContent: {
@@ -188,7 +198,7 @@ export function registerCardActions(deps: Dependencies) {
           globalWorldbookNames,
           chatWorldbookName,
           lorebookSettings: config.lorebookSettings ?? {},
-          charWorldbookName: card?.embeddedLorebook?.name ?? null,
+          charWorldbookName,
           presetNames: allPresets.map((p) => p.name),
           activePresetName: activePreset?.name ?? null,
           activePresetData: null,

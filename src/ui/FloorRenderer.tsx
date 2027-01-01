@@ -347,6 +347,23 @@ function InlineRegexWidget({
     }
   }, [mounted, worldbooks]);
 
+  useEffect(() => {
+    if (!mounted) return;
+    if (worldbookNames === undefined && charWorldbookName === undefined) return;
+    try {
+      iframeRef.current?.contentWindow?.postMessage(
+        {
+          type: 'tavern:worldbookNamesSync',
+          ...(worldbookNames ? { worldbookNames } : {}),
+          ...(charWorldbookName !== undefined ? { charWorldbookName } : {}),
+        },
+        '*',
+      );
+    } catch {
+      // ignore
+    }
+  }, [mounted, worldbookNames, charWorldbookName]);
+
   const srcDoc = useMemo(
     () =>
       mounted

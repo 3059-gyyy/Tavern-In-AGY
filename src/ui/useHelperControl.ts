@@ -3,6 +3,7 @@ import { callAppTool } from './app-rpc';
 import type { AppClient, BootstrapData } from './app-model';
 import type { SandboxHelperControlHandler } from './sandbox-shim';
 import type { CardFrontendPayload } from './TavernFrontendHost';
+import type { StageUpload } from './upload';
 
 interface HelperOptions {
   appRef: RefObject<AppClient | null>;
@@ -12,12 +13,13 @@ interface HelperOptions {
   frontendRef: RefObject<CardFrontendPayload | null>;
   setCardFrontend: Dispatch<SetStateAction<{signature: string; payload: CardFrontendPayload} | null>>;
   worldbookCacheRef: RefObject<Map<string, Promise<unknown>>>;
-  syncWorldbookNamesState: (names?: string[], globalNames?: string[]) => void;
+  stageUploadText: StageUpload;
+  syncWorldbookNamesState: (names?: string[], globalNames?: string[], charWorldbookName?: string | null) => void;
 }
 
 // 卡片脚本的控制命令通过此入口共享预设缓存和刷新定时器。面板编辑预设也要使这里的在途读取失效。
 export function useHelperControl({
-  appRef, data, setData, latestDataForProxyRef, frontendRef, setCardFrontend, worldbookCacheRef, syncWorldbookNamesState,
+  appRef, data, setData, latestDataForProxyRef, frontendRef, setCardFrontend, worldbookCacheRef, stageUploadText, syncWorldbookNamesState,
 }: HelperOptions) {
 
   const PRESET_FULL_CACHE_TTL_MS = 5_000;
@@ -113,16 +115,34 @@ export function useHelperControl({
         return { ok: true, data: sc };
       }
       if (op === 'worldbookCreate') {
-        const res = await callAppTool(app, 'story_app_create_worldbook', {
-          name: String(payload.name ?? ''),
-          entries: Array.isArray(payload.entries) ? payload.entries : undefined,
-        });
+        const targetName = String(payload.name ?? '').trim();
+        const replaceIfExists = Boolean(payload.replaceIfExists);
+        let createArgs: Record<string, unknown> = {
+          name: targetName,
+          ...(replaceIfExists ? { replaceIfExists: true } : {}),
+        };
+        if (Array.isArray(payload.entries)) {
+          const serialized = JSON.stringify(payload.entries);
+          if (serialized.length > 240_000) {
+            const staged = await stageUploadText(serialized, '世界书 ' + targetName);
+            if (!staged) return { ok: false, error: `世界书 ${targetName} 上传未完成` };
+            createArgs = { ...createArgs, ...staged };
+          } else {
+            createArgs = { ...createArgs, entries: payload.entries };
+          }
+        }
+        const res = await callAppTool(app, 'story_app_create_worldbook', createArgs);
         const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
         if (res?.isError) return { ok: false, error: '创建世界书失败' };
+        if (sc.created || sc.replaced) {
+          for (const k of Array.from(worldbookCacheRef.current.keys())) {
+            if (k.endsWith(`\0${targetName}`)) worldbookCacheRef.current.delete(k);
+          }
+        }
         if (Array.isArray(sc.worldbookNames)) {
           syncWorldbookNamesState(sc.worldbookNames as string[]);
         }
-        if (sc.created) scheduleBootstrapSync();
+        if (sc.created || sc.replaced) scheduleBootstrapSync();
         return { ok: true, data: sc };
       }
       if (op === 'worldbookDelete') {
@@ -148,6 +168,11 @@ export function useHelperControl({
         });
         const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
         if (res?.isError) return { ok: false, error: '重绑世界书失败' };
+        syncWorldbookNamesState(
+          Array.isArray(sc.worldbookNames) ? (sc.worldbookNames as string[]) : undefined,
+          undefined,
+          'primary' in sc ? ((sc.primary as string | null) ?? null) : undefined,
+        );
         scheduleBootstrapSync();
         return { ok: true, data: sc };
       }

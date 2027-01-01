@@ -2742,6 +2742,25 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     }
     return Boolean(data.created);
   }
+  async function createOrReplaceWorldbook(name, entries){
+    const target = String(name || '').trim();
+    if (!target) return false;
+    const normalized = Array.isArray(entries)
+      ? entries.map(function(e, idx){
+          return normalizeWorldbookEntryInput(e, 'wb-' + Date.now() + '-' + idx);
+        })
+      : [];
+    const data = await requestHelperControl('worldbookCreate', {
+      name: target,
+      entries: normalized,
+      replaceIfExists: true,
+    });
+    if (Array.isArray(data.worldbookNames)) WORLDBOOK_NAMES = data.worldbookNames.slice();
+    if (data.created || data.replaced) {
+      WORLDBOOK_CACHE.set(target, cloneDeep(normalized));
+    }
+    return Boolean(data.created || data.replaced);
+  }
   async function deleteWorldbook(name){
     const target = String(name || '').trim();
     if (!target) return false;
@@ -3216,6 +3235,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   const updateScriptButtonsWith = updater => updateButtonsWith(getScriptId(), updater);
   function getScriptName(){ return String(window.__TAVERN_CURRENT_SCRIPT__ || 'tavern-helper'); }
   function getIframeName(){ return WID; }
+  function getCurrentCharacterId(){ return CHAR ? 0 : -1; }
   function getCurrentCharacterName(){ return CHAR; }
   function getCharData(){
     return {
@@ -3408,6 +3428,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     eventMakeLast,
     eventMakeFirst,
     eventRemoveListener,
+    eventOff: eventRemoveListener,
     eventClearEvent,
     eventClearListener,
     eventClearAll,
@@ -3443,9 +3464,11 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     createWorldbookEntries,
     deleteWorldbookEntries,
     createWorldbook,
+    createOrReplaceWorldbook,
     deleteWorldbook,
     rebindCharWorldbooks,
     createLorebook: createWorldbook,
+    createOrReplaceLorebook: createOrReplaceWorldbook,
     deleteLorebook: deleteWorldbook,
     setCurrentCharLorebooks,
     isCharacterTavernRegexesEnabled,
@@ -3478,6 +3501,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     appendInexistentScriptButtons,
     updateScriptButtonsWith,
     getIframeName,
+    getCurrentCharacterId,
     getCurrentCharacterName,
     getCharData,
   };
@@ -3498,6 +3522,15 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       preprocess_enabled: true,
       ejs_enabled: true,
     },
+    EjsTemplate: {
+      enabled: true,
+      render_enabled: true,
+      generate_enabled: true,
+      debug_enabled: false,
+      with_context: true,
+      preprocess_enabled: true,
+      ejs_enabled: true,
+    },
   };
   const fallbackExtensionNames = ['third-party/ST-Prompt-Template', 'third-party/JS-Slash-Runner', 'third-party/MagVarUpdate'];
   const reloadCurrentChat = (...args) => {
@@ -3508,9 +3541,10 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     const fn = parentContext()?.getTokenCountAsync;
     return typeof fn === 'function' ? fn(...args) : Promise.resolve(String(args[0] ?? '').length);
   };
-  function syncWorldbookNames(names, globalNames){
+  function syncWorldbookNames(names, globalNames, charWorldbookName){
     if (Array.isArray(names)) WORLDBOOK_NAMES = Array.from(names, String);
     if (Array.isArray(globalNames)) GLOBAL_WORLDBOOK_NAMES = Array.from(globalNames, String);
+    if (charWorldbookName !== undefined) CHAR_WORLDBOOK_NAME = charWorldbookName ? String(charWorldbookName) : null;
   }
   window.__tavernSyncWorldbookNames = syncWorldbookNames;
   const updateWorldInfoList = async (...args) => {
@@ -4736,6 +4770,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   window.eventMakeLast = eventMakeLast;
   window.eventMakeFirst = eventMakeFirst;
   window.eventRemoveListener = eventRemoveListener;
+  window.eventOff = eventRemoveListener;
   window.eventClearEvent = eventClearEvent;
   window.eventClearListener = eventClearListener;
   window.eventClearAll = eventClearAll;
@@ -4776,9 +4811,11 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   window.createWorldbookEntries = createWorldbookEntries;
   window.deleteWorldbookEntries = deleteWorldbookEntries;
   window.createWorldbook = createWorldbook;
+  window.createOrReplaceWorldbook = createOrReplaceWorldbook;
   window.deleteWorldbook = deleteWorldbook;
   window.rebindCharWorldbooks = rebindCharWorldbooks;
   window.createLorebook = createWorldbook;
+  window.createOrReplaceLorebook = createOrReplaceWorldbook;
   window.deleteLorebook = deleteWorldbook;
   window.setCurrentCharLorebooks = setCurrentCharLorebooks;
   window.isCharacterTavernRegexesEnabled = isCharacterTavernRegexesEnabled;
@@ -4803,6 +4840,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   window.getScriptName = getScriptName;
   Object.assign(window, { getScriptInfo, replaceScriptInfo, getButtonEvent, getScriptButtons, replaceScriptButtons, appendInexistentScriptButtons, updateScriptButtonsWith, getRequestHeaders });
   window.getIframeName = getIframeName;
+  window.getCurrentCharacterId = getCurrentCharacterId;
   window.getCurrentCharacterName = getCurrentCharacterName;
   window.getCharData = getCharData;
   window.TavernHelper = TavernHelper;
@@ -5016,7 +5054,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       return;
     }
     if (msg.type === 'tavern:worldbookNamesSync') {
-      syncWorldbookNames(msg.worldbookNames, msg.globalWorldbookNames);
+      syncWorldbookNames(msg.worldbookNames, msg.globalWorldbookNames, msg.charWorldbookName);
       return;
     }
     if (msg.type === 'tavern:regexSync') {

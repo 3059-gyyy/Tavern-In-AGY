@@ -358,42 +358,99 @@ export function registerWorldbookActions(deps: Dependencies, consumeUploadPayloa
     'story_app_create_worldbook',
     {
       title: 'Create External Worldbook from Helper Script',
-      description: 'Create a new standalone lorebook from TavernHelper createWorldbook / createLorebook.',
+      description: 'Create or replace a standalone lorebook from TavernHelper createWorldbook / createLorebook / createOrReplaceWorldbook.',
       inputSchema: {
         name: z.string(),
         entries: z.array(z.record(z.string(), z.unknown())).optional(),
+        jsonText: z.string().optional(),
+        uploadId: z.string().optional(),
+        replaceIfExists: z.boolean().optional(),
       },
       _meta: APP_ONLY_META,
     },
-    async ({ name, entries }) => {
+    async ({ name, entries, jsonText, uploadId, replaceIfExists }) => {
       const trimmed = name.trim();
       if (!trimmed) {
         return {
           content: [{ type: 'text', text: 'worldbook name cannot be empty' }],
-          structuredContent: { ok: false, created: false, error: '世界书名称不能为空', worldbookNames: listAvailableWorldbookNames() },
+          structuredContent: { ok: false, created: false, replaced: false, error: '世界书名称不能为空', worldbookNames: listAvailableWorldbookNames() },
         };
       }
+      const rawEntries = uploadId
+        ? parseJsonText(consumeUploadPayload(uploadId))
+        : jsonText !== undefined
+          ? parseJsonText(jsonText)
+          : entries;
+      const entryRecords =
+        rawEntries === undefined
+          ? []
+          : Array.isArray(rawEntries) && rawEntries.every((item) => item && typeof item === 'object' && !Array.isArray(item))
+            ? (rawEntries as Record<string, unknown>[])
+            : (() => {
+                throw new Error('世界书条目数据无效：entries 必须为对象数组');
+              })();
+      const normalizedEntries = entryRecords.map((e, idx) => normalizeSandboxEntryToLorebookEntry(e, idx));
+
       const existing = storage.listLorebooks().find((b) => b.name === trimmed || b.id === trimmed);
       const cfg = storage.getConfig();
       const card = cfg.activeCardId ? storage.getCard(cfg.activeCardId) : null;
-      if (existing || (card?.embeddedLorebook && card.embeddedLorebook.name === trimmed)) {
-        return {
-          content: [{ type: 'text', text: `worldbook already exists: ${trimmed}` }],
-          structuredContent: { ok: true, created: false, name: trimmed, worldbookNames: listAvailableWorldbookNames() },
-        };
+      const matchesEmbedded = Boolean(card?.embeddedLorebook && card.embeddedLorebook.name === trimmed);
+      if (existing || matchesEmbedded) {
+        if (!replaceIfExists) {
+          return {
+            content: [{ type: 'text', text: `worldbook already exists: ${trimmed}` }],
+            structuredContent: { ok: true, created: false, replaced: false, name: trimmed, worldbookNames: listAvailableWorldbookNames() },
+          };
+        }
+        if (matchesEmbedded && card?.embeddedLorebook) {
+          card.embeddedLorebook.entries = normalizedEntries;
+          storage.saveCard(card);
+          syncAppResourceMetadata();
+          return {
+            content: [{ type: 'text', text: `replaced embedded worldbook ${trimmed}` }],
+            structuredContent: {
+              ok: true,
+              created: false,
+              replaced: true,
+              name: trimmed,
+              entryCount: normalizedEntries.length,
+              worldbookNames: listAvailableWorldbookNames(),
+            },
+          };
+        }
+        if (existing) {
+          existing.entries = normalizedEntries;
+          storage.saveLorebook(existing);
+          syncAppResourceMetadata();
+          return {
+            content: [{ type: 'text', text: `replaced worldbook ${existing.name}` }],
+            structuredContent: {
+              ok: true,
+              created: false,
+              replaced: true,
+              bookId: existing.id,
+              name: existing.name,
+              entryCount: normalizedEntries.length,
+              worldbookNames: listAvailableWorldbookNames(),
+            },
+          };
+        }
       }
       const book = parseLorebookJson({ name: trimmed, entries: [] }, trimmed);
-      if (Array.isArray(entries) && entries.length > 0) {
-        book.entries = entries.map((e, idx) => normalizeSandboxEntryToLorebookEntry(e, idx));
+      if (normalizedEntries.length > 0) {
+        book.entries = normalizedEntries;
       }
       storage.saveLorebook(book);
+      syncAppResourceMetadata();
       return {
         content: [{ type: 'text', text: `created worldbook ${book.name}` }],
         structuredContent: {
           ok: true,
           created: true,
+          replaced: false,
           bookId: book.id,
           name: book.name,
+          entryCount: normalizedEntries.length,
           worldbookNames: listAvailableWorldbookNames(),
         },
       };
@@ -484,6 +541,17 @@ export function registerWorldbookActions(deps: Dependencies, consumeUploadPayloa
             : primaryExtId
               ? (allBooks.find((b) => b.id === primaryExtId)?.name ?? null)
               : (card?.embeddedLorebook?.name ?? null);
+      if (card && primary !== undefined) {
+        const nextWorldValue = primary === null ? '' : (resolvedPrimary ?? '');
+        const prevWorldValue = typeof card.customExtensions?.world === 'string' ? card.customExtensions.world : '';
+        if (prevWorldValue !== nextWorldValue) {
+          card.customExtensions = {
+            ...(card.customExtensions ?? {}),
+            world: nextWorldValue,
+          };
+          storage.saveCard(card);
+        }
+      }
       const resolvedAdditional = nextActiveIds
         .map((id) => allBooks.find((b) => b.id === id)?.name)
         .filter((n): n is string => Boolean(n && n !== resolvedPrimary));

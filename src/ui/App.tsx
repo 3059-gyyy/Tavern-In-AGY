@@ -362,15 +362,16 @@ export function AppView() {
     return Array.from(names);
   }, []);
   const syncWorldbookNamesState = useCallback(
-    (names?: string[], globalNames?: string[]) => {
+    (names?: string[], globalNames?: string[], charWorldbookName?: string | null) => {
       const nextNames = Array.isArray(names) ? names : undefined;
       const nextGlobal = Array.isArray(globalNames) ? globalNames : undefined;
-      if (!nextNames && !nextGlobal) return;
+      if (!nextNames && !nextGlobal && charWorldbookName === undefined) return;
       if (frontendRef.current) {
         frontendRef.current = {
           ...frontendRef.current,
           ...(nextNames ? { worldbookNames: nextNames } : {}),
           ...(nextGlobal ? { globalWorldbookNames: nextGlobal } : {}),
+          ...(charWorldbookName !== undefined ? { charWorldbookName } : {}),
         };
       }
       setCardFrontend((prev) =>
@@ -381,14 +382,15 @@ export function AppView() {
                 ...prev.payload,
                 ...(nextNames ? { worldbookNames: nextNames } : {}),
                 ...(nextGlobal ? { globalWorldbookNames: nextGlobal } : {}),
+                ...(charWorldbookName !== undefined ? { charWorldbookName } : {}),
               },
             }
           : prev,
       );
       if (nextNames) {
-        runtimeRef.current?.syncWorldbookNames?.(nextNames, nextGlobal);
-      } else if (nextGlobal) {
-        runtimeRef.current?.syncWorldbookNames?.(collectAvailableWorldbookNames(), nextGlobal);
+        runtimeRef.current?.syncWorldbookNames?.(nextNames, nextGlobal, charWorldbookName);
+      } else if (nextGlobal || charWorldbookName !== undefined) {
+        runtimeRef.current?.syncWorldbookNames?.(collectAvailableWorldbookNames(), nextGlobal, charWorldbookName);
       }
     },
     [collectAvailableWorldbookNames],
@@ -498,7 +500,7 @@ export function AppView() {
     return response;
   }, [proxyScope]);
   const { handleHelperControl, invalidatePresetFullCache, scheduleBootstrapSync } = useHelperControl({
-    appRef, data, setData, latestDataForProxyRef, frontendRef, setCardFrontend, worldbookCacheRef, syncWorldbookNamesState,
+    appRef, data, setData, latestDataForProxyRef, frontendRef, setCardFrontend, worldbookCacheRef, stageUploadText, syncWorldbookNamesState,
   });
   const handleExportFile = useCallback<SandboxExportHandler>(async (payload) => {
     const app = appRef.current;

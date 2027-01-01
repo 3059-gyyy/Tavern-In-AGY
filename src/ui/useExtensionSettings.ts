@@ -47,6 +47,15 @@ export function useExtensionSettings(
       preprocess_enabled: true,
       ejs_enabled: true,
     },
+    EjsTemplate: {
+      enabled: true,
+      render_enabled: true,
+      generate_enabled: true,
+      debug_enabled: false,
+      with_context: true,
+      preprocess_enabled: true,
+      ejs_enabled: true,
+    },
   });
   const [displayRules, setDisplayRules] = useState<RegexScript[]>([]);
   const syncDisplayRules = useCallback(() => {
@@ -122,6 +131,7 @@ export function useExtensionSettings(
               (k === 'regex' && Array.isArray(cur) && cur.length === 0) ||
               (k === 'regexBinding' && cur && typeof cur === 'object' && Object.keys(cur as Record<string, unknown>).length === 0) ||
               (k === 'prompt_template' && !extSettingsDirtyBeforeReadyRef.current) ||
+              (k === 'EjsTemplate' && !extSettingsDirtyBeforeReadyRef.current) ||
               (k === 'variables' &&
                 cur &&
                 typeof cur === 'object' &&
@@ -143,6 +153,20 @@ export function useExtensionSettings(
           typeof extensionSettingsRef.current.prompt_template !== 'object'
         ) {
           extensionSettingsRef.current.prompt_template = {
+            enabled: true,
+            render_enabled: true,
+            generate_enabled: true,
+            debug_enabled: false,
+            with_context: true,
+            preprocess_enabled: true,
+            ejs_enabled: true,
+          };
+        }
+        if (
+          !extensionSettingsRef.current.EjsTemplate ||
+          typeof extensionSettingsRef.current.EjsTemplate !== 'object'
+        ) {
+          extensionSettingsRef.current.EjsTemplate = {
             enabled: true,
             render_enabled: true,
             generate_enabled: true,
