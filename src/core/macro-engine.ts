@@ -35,9 +35,146 @@ function evalDiceExpression(rawExpr: string, rng: () => number): string {
   return String(total + modifier);
 }
 
+function findMacroClose(str: string, openIdx: number): number {
+  let depth = 1;
+  let i = openIdx + 2;
+  const len = str.length;
+  while (i < len) {
+    if (str.charCodeAt(i) === 123 && i + 1 < len && str.charCodeAt(i + 1) === 123) {
+      depth += 1;
+      i += 2;
+      continue;
+    }
+    if (str.charCodeAt(i) === 125 && i + 1 < len && str.charCodeAt(i + 1) === 125) {
+      depth -= 1;
+      if (depth === 0) return i;
+      i += 2;
+      continue;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+interface ConditionalBlockBounds {
+  elseStart: number;
+  elseEnd: number;
+  endStart: number;
+  endEnd: number;
+}
+
+function findMatchingEndIf(str: string, bodyStart: number): ConditionalBlockBounds | null {
+  let depth = 1;
+  let elseStart = -1;
+  let elseEnd = -1;
+  let i = bodyStart;
+  while (i < str.length) {
+    const nextOpen = str.indexOf('{{', i);
+    if (nextOpen === -1) return null;
+    const closeIdx = findMacroClose(str, nextOpen);
+    if (closeIdx === -1) return null;
+    const inner = str.slice(nextOpen + 2, closeIdx).trim();
+    if (/^#?if(?:\s|$)/i.test(inner)) {
+      depth += 1;
+    } else if (/^\/if$/i.test(inner)) {
+      depth -= 1;
+      if (depth === 0) {
+        return { elseStart, elseEnd, endStart: nextOpen, endEnd: closeIdx + 2 };
+      }
+    } else if (depth === 1 && elseStart === -1 && /^#?else$/i.test(inner)) {
+      elseStart = nextOpen;
+      elseEnd = closeIdx + 2;
+    }
+    i = closeIdx + 2;
+  }
+  return null;
+}
+
+interface MacroEvalResult {
+  output: string;
+  hadConditional: boolean;
+}
+
+function evaluateMacrosInternal(input: string, ctx: MacroContext): MacroEvalResult {
+  if (!input || !input.includes('{{')) {
+    return { output: input, hadConditional: false };
+  }
+
+  let out = '';
+  let hadConditional = false;
+  let i = 0;
+  const len = input.length;
+
+  while (i < len) {
+    const openIdx = input.indexOf('{{', i);
+    if (openIdx === -1) {
+      out += input.slice(i);
+      break;
+    }
+    if (openIdx > i) {
+      out += input.slice(i, openIdx);
+    }
+    const closeIdx = findMacroClose(input, openIdx);
+    if (closeIdx === -1) {
+      out += input.slice(openIdx);
+      break;
+    }
+
+    const rawExpr = input.slice(openIdx + 2, closeIdx);
+    const trimmed = rawExpr.trim();
+    const ifMatch = trimmed.match(/^#?if(?:\s+([\s\S]*))?$/i);
+    if (ifMatch) {
+      const block = findMatchingEndIf(input, closeIdx + 2);
+      if (block) {
+        hadConditional = true;
+        const condRaw = (ifMatch[1] ?? '').trim();
+        let condVal = '';
+        if (/^\.\.?[a-zA-Z0-9_-]+$/.test(condRaw)) {
+          const isGlobal = condRaw.startsWith('..');
+          const key = condRaw.replace(/^\.\.?/, '');
+          const store = getVarStore(ctx, isGlobal);
+          condVal = store[key] ?? ctx.vars[key] ?? '';
+        } else if (condRaw.length > 0) {
+          condVal = evaluateMacrosInternal(condRaw, ctx).output;
+        }
+        const trimmedCond = condVal.trim();
+        const truthy =
+          trimmedCond.length > 0 && trimmedCond.toLowerCase() !== 'false' && trimmedCond !== '0';
+        const branch = truthy
+          ? block.elseStart !== -1
+            ? input.slice(closeIdx + 2, block.elseStart)
+            : input.slice(closeIdx + 2, block.endStart)
+          : block.elseStart !== -1
+            ? input.slice(block.elseEnd, block.endStart)
+            : '';
+        const branchEval = branch ? evaluateMacrosInternal(branch, ctx).output : '';
+        out += branchEval;
+
+        let nextIdx = block.endEnd;
+        if (branchEval === '' && (out === '' || out.endsWith('\n'))) {
+          if (input[nextIdx] === '\r' && input[nextIdx + 1] === '\n') nextIdx += 2;
+          else if (input[nextIdx] === '\n') nextIdx += 1;
+        }
+        i = nextIdx;
+        continue;
+      }
+    }
+
+    const evaluatedExpr = rawExpr.includes('{{')
+      ? evaluateMacrosInternal(rawExpr, ctx).output
+      : rawExpr;
+    out += evaluateMacroExpression(evaluatedExpr, ctx);
+    i = closeIdx + 2;
+  }
+
+  return { output: out, hadConditional };
+}
+
 /**
- * O(N) stack-based innermost-first SillyTavern macro evaluator.
- * Supports multi-line values, nested macros, local/global vars, inc/dec/add,
+ * O(N) innermost-first SillyTavern macro evaluator.
+ * Supports ST 1.13+ dot-variables (`{{.var = ...}}`, `{{.var}}`, `{{..global}}`),
+ * conditional blocks (`{{if ...}}`, `{{#if .var}}`, `{{else}}`, `{{/if}}`),
+ * multi-line values, nested macros, local/global vars, inc/dec/add,
  * random/pick/roll, scoped MVU variables, context macros, comments, and standard slots.
  */
 export function evaluateMacros(input: string, ctx: MacroContext): string {
@@ -45,44 +182,15 @@ export function evaluateMacros(input: string, ctx: MacroContext): string {
     return input;
   }
 
-  const frames: string[] = [''];
-  let i = 0;
-  const len = input.length;
-
-  while (i < len) {
-    if (input.charCodeAt(i) === 123 && i + 1 < len && input.charCodeAt(i + 1) === 123) {
-      // "{{"
-      frames.push('');
-      i += 2;
-      continue;
-    }
-
-    if (
-      input.charCodeAt(i) === 125 &&
-      i + 1 < len &&
-      input.charCodeAt(i + 1) === 125 &&
-      frames.length > 1
-    ) {
-      // "}}"
-      const rawExpr = frames.pop()!;
-      const evaluated = evaluateMacroExpression(rawExpr, ctx);
-      frames[frames.length - 1] += evaluated;
-      i += 2;
-      continue;
-    }
-
-    frames[frames.length - 1] += input[i];
-    i += 1;
-  }
-
-  // Rejoin any unclosed "{{" literally
-  let result = frames[0];
-  for (let f = 1; f < frames.length; f++) {
-    result += '{{' + frames[f];
-  }
+  const res = evaluateMacrosInternal(input, ctx);
+  let result = res.output;
 
   if (result.includes(TRIM_SENTINEL)) {
     result = result.replace(new RegExp(`[ \\t\\r\\n]*${TRIM_SENTINEL}[ \\t\\r\\n]*`, 'g'), '');
+  }
+
+  if (res.hadConditional) {
+    result = result.replace(/\n{3,}/g, '\n\n');
   }
 
   return result;
@@ -92,6 +200,22 @@ function getVarStore(ctx: MacroContext, isGlobal: boolean): Record<string, strin
   if (!isGlobal) return ctx.vars;
   if (!ctx.globalVars) ctx.globalVars = ctx.vars;
   return ctx.globalVars;
+}
+
+function unquoteMacroStringLiteral(val: string): string {
+  if (val.length >= 2) {
+    const first = val[0];
+    const last = val[val.length - 1];
+    if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
+      return val
+        .slice(1, -1)
+        .replace(/\\n/g, '\n')
+        .replace(/\\r/g, '\r')
+        .replace(/\\t/g, '\t')
+        .replace(/\\(["'\\])/g, '$1');
+    }
+  }
+  return val;
 }
 
 function evaluateMacroExpression(expr: string, ctx: MacroContext): string {
@@ -142,6 +266,40 @@ function evaluateMacroExpression(expr: string, ctx: MacroContext): string {
   const rollSpaceMatch = trimmed.match(/^roll(?:\s+|:(?!:))(.+)$/i);
   if (rollSpaceMatch) {
     return evalDiceExpression(rollSpaceMatch[1], ctx.rng ?? Math.random);
+  }
+
+  // ST 1.13+ dot-variable assignment: {{.var = value}}, {{.var += value}}, {{..global = value}}
+  const dotAssignMatch = trimmed.match(/^(\.\.?)([a-zA-Z0-9_-]+)[ \t]*(\+=|=(?!=))([\s\S]*)$/);
+  if (dotAssignMatch) {
+    const [, prefix, key, op, rawVal] = dotAssignMatch;
+    const store = getVarStore(ctx, prefix === '..');
+    const trimmedVal = rawVal.trim();
+    const isQuoted =
+      trimmedVal.length >= 2 &&
+      ((trimmedVal.startsWith('"') && trimmedVal.endsWith('"')) ||
+        (trimmedVal.startsWith("'") && trimmedVal.endsWith("'")));
+    const cleanedVal = unquoteMacroStringLiteral(trimmedVal);
+    if (op === '+=') {
+      const prev = store[key] ?? '';
+      const prevNum = Number(prev);
+      const nextNum = Number(cleanedVal);
+      if (!isQuoted && prev !== '' && cleanedVal !== '' && Number.isFinite(prevNum) && Number.isFinite(nextNum)) {
+        store[key] = String(prevNum + nextNum);
+      } else {
+        store[key] = prev + cleanedVal;
+      }
+    } else {
+      store[key] = cleanedVal;
+    }
+    return '';
+  }
+
+  // ST 1.13+ dot-variable read: {{.var}} or {{..global}}
+  const dotReadMatch = trimmed.match(/^(\.\.?)([a-zA-Z0-9_-]+)$/);
+  if (dotReadMatch) {
+    const [, prefix, key] = dotReadMatch;
+    const store = getVarStore(ctx, prefix === '..');
+    return store[key] ?? ctx.vars[key] ?? '';
   }
 
   // Colon-delimited macros: {{op::arg1::arg2...}}

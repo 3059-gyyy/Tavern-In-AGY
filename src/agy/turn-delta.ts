@@ -7,6 +7,7 @@ import { clearStagedSubmission } from '../core/story-turn-handoff.js';
 import { layoutExtensionPrompts } from '../core/extension-prompt-layout.js';
 import { isFreshSubmission, matchesPromptSnapshot } from './submission-scope.js';
 import { scanLorebooks } from '../core/lorebook-engine.js';
+import { formatLingShuDynamicSection } from '../core/preset-parser.js';
 import { CURRENT_USER_INPUT_NOTICE, formatCompactState } from '../core/prompt-assembler.js';
 import { evaluateMacros, type MacroContext } from '../core/macro-engine.js';
 import { renderEjsTemplate } from '../core/ejs-engine.js';
@@ -122,6 +123,10 @@ export function buildTurnDelta(params: BuildTurnDeltaParams): TurnDelta | null {
   if (directorLedgerText) parts.push(directorLedgerText);
   if (activePlan?.planText?.trim()) {
     parts.push(`[Director Plot Guidance]\n${activePlan.planText.trim()}`);
+  }
+  if (shared.activeLingShuTurn?.storyKey === storyKey) {
+    const lingShuDelta = formatLingShuDynamicSection(shared.activeLingShuTurn);
+    if (lingShuDelta) parts.push(lingShuDelta);
   }
 
   // Script-injected prompts staged for this turn (the same blocks a fresh writer gets at SessionStart).

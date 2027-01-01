@@ -23,6 +23,7 @@ import { evaluatePostCommitBackgroundWork } from './analyzer-runner.js';
 import { enqueueStoryWork } from './background-api-utils.js';
 import { dispatchImTurnOutput } from './im-dispatcher.js';
 import { emitImProcessStage } from './im-progress.js';
+import { commitLingShuTurnIfActive } from './lingshu-client.js';
 
 const DEFAULT_SESSION_ID = 'default';
 
@@ -257,6 +258,19 @@ export async function commitStoryTurn(
     shared.statData = session.statData;
     shared.lastCommittedMvuSignature = session.lastCommittedMvuSignature;
     storage.saveSession(shared);
+  }
+
+  // Two-phase local 127.0.0.1 LingShu co-processor commit (syncs new floor, updates request log, triggers post-hooks)
+  try {
+    await commitLingShuTurnIfActive({
+      storage,
+      storyLog,
+      storyKey,
+      rawNarrative: healedNarrativeInput,
+      thought: args.thought,
+    });
+  } catch {
+    // Non-fatal: never block local story floor persistence if LingShu was closed mid-turn
   }
 
   // Unified post-commit background work (strict TableDB -> RUBY ordering, supports both external_api & flash subagent)

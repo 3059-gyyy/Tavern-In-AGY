@@ -126,11 +126,14 @@ describe('EJS QuickJS WASM sandbox security & compatibility', () => {
     ).toBe(true);
   });
 
-  it('includes HTTPS card origins and blob: in CSP while keeping non-HTTPS origins out of connectDomains', () => {
+  it('includes HTTPS card origins, blob:, and strict loopback HTTP in CSP while keeping non-loopback HTTP origins out of connectDomains', () => {
     const dynamicResourceDomains = [
       ...TRUSTED_CONNECT_DOMAINS,
       'https://card-widget.pages.dev',
       'https://files.catbox.moe',
+      'http://127.0.0.1:8787',
+      'http://localhost:8787',
+      'http://192.168.1.20:8787',
       'http://insecure.example',
     ];
     const meta = buildAppResourceMetadata(dynamicResourceDomains);
@@ -138,6 +141,9 @@ describe('EJS QuickJS WASM sandbox security & compatibility', () => {
     expect(meta._meta.ui.csp.resourceDomains).toContain('blob:');
     expect(meta._meta.ui.csp.connectDomains).toContain('https://card-widget.pages.dev');
     expect(meta._meta.ui.csp.connectDomains).toContain('https://files.catbox.moe');
+    expect(meta._meta.ui.csp.connectDomains).toContain('http://127.0.0.1:8787');
+    expect(meta._meta.ui.csp.connectDomains).toContain('http://localhost:8787');
+    expect(meta._meta.ui.csp.connectDomains).not.toContain('http://192.168.1.20:8787');
     expect(meta._meta.ui.csp.connectDomains).not.toContain('http://insecure.example');
     expect(meta._meta.ui.csp.connectDomains).toContain('https://cdn.jsdelivr.net');
     expect(meta._meta.ui.csp.connectDomains).toContain('https://esm.sh');

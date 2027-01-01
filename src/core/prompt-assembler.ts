@@ -14,6 +14,7 @@ import { evaluateMacros, type MacroContext } from './macro-engine.js';
 import {
   compareInChatDepthBlocks,
   compilePreset,
+  formatLingShuDynamicSection,
   type CompilePresetOptions,
   type PositionedPromptBlock,
 } from './preset-parser.js';
@@ -295,9 +296,18 @@ export function assembleSessionStart(params: {
   let deferredTrailingPostHistory = '';
   let depthSeq = 0;
 
+  const activeLingShu =
+    !preview && session.activeLingShuTurn?.storyKey === storyKey
+      ? session.activeLingShuTurn
+      : undefined;
+
   if (preset) {
     // Pass raw slots so compilePreset evaluates EJS + macros exactly once in true prompt_order
-    const compiled = compilePreset(preset, ctx, rawSlots, { ejsRender, onSlot: preview?.onSlot });
+    const compiled = compilePreset(preset, ctx, rawSlots, {
+      ejsRender,
+      onSlot: preview?.onSlot,
+      lingShuSlotOutputs: activeLingShu?.slotOutputs,
+    });
     if (compiled.staticText) {
       parts.push(compiled.staticText);
     }
@@ -445,6 +455,9 @@ export function assembleSessionStart(params: {
   if (trimmedCurrentUserInput) {
     parts.push(`${CURRENT_USER_INPUT_NOTICE}\n[Current Turn User Input]\n${writerInput ?? trimmedCurrentUserInput}`);
   }
+  if (activeLingShu?.userTailText?.trim()) {
+    parts.push(activeLingShu.userTailText.trim());
+  }
 
   // 4. Depth = 0 In-Chat injections (World Info @D0 + Preset @D0), sorted by Role (user -> assistant -> system) + order asc
   const postInputStart = parts.length;
@@ -458,6 +471,9 @@ export function assembleSessionStart(params: {
   // 5. Relative blocks below `chatHistory` (Post-History Instructions / JB / Assistant Prefill) — true tail anchor
   if (deferredTrailingPostHistory) {
     parts.push(deferredTrailingPostHistory);
+  }
+  if (activeLingShu?.replyPrefix?.trim()) {
+    parts.push(`[LingShu Continuation Anchor]\n${activeLingShu.replyPrefix.trim()}`);
   }
 
   const memoryContract = buildMemoryPromptInstruction(config.memoryPlugin);
@@ -620,17 +636,38 @@ export function assemblePreInvocation(params: {
     config.postHistoryRefreshInterval > 0 &&
     nextTurn - session.lastPostHistoryTurn >= config.postHistoryRefreshInterval;
 
+  const activeLingShuPre =
+    session.activeLingShuTurn?.storyKey === storyKeyPre
+      ? session.activeLingShuTurn
+      : undefined;
+
   if (shouldRefreshPostHistory) {
     if (preset) {
-      const compiled = compilePreset(preset, ctx, {}, { ejsRender });
+      const compiled = compilePreset(
+        preset,
+        ctx,
+        {},
+        { ejsRender, lingShuSlotOutputs: activeLingShuPre?.slotOutputs },
+      );
       Object.assign(ctx.vars, compiled.variables);
       if (compiled.postHistoryText.trim()) {
         parts.push(compiled.postHistoryText.trim());
         injectedPostHistory = true;
       }
+      if (activeLingShuPre?.userTailText?.trim()) {
+        parts.push(activeLingShuPre.userTailText.trim());
+      }
+      if (activeLingShuPre?.replyPrefix?.trim()) {
+        parts.push(`[LingShu Continuation Anchor]\n${activeLingShuPre.replyPrefix.trim()}`);
+      }
     } else if (card.postHistoryInstructions.trim()) {
       parts.push(renderText(card.postHistoryInstructions).trim());
       injectedPostHistory = true;
+    }
+  } else if (activeLingShuPre) {
+    const lingShuDynamic = formatLingShuDynamicSection(activeLingShuPre);
+    if (lingShuDynamic) {
+      parts.push(lingShuDynamic);
     }
   }
 

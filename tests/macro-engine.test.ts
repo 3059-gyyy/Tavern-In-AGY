@@ -71,4 +71,19 @@ describe('macro-engine', () => {
     expect(evaluateMacros('{{get_message_variable::display_data.叶婉君.堕落值}}', ctx)).toBe('98522');
     expect(evaluateMacros('{{get_message_variable::delta_data}}', ctx)).toBe('{}');
   });
+
+  it('supports SillyTavern 1.13+ Macro Engine 2.0 (.var assignment, +=, #if / else / /if)', () => {
+    const ctx = makeCtx();
+    const tpl = [
+      '{{.lingshu_v20_enable_foxchoice = true}}',
+      '{{.lingshu_v20_enable_foximg = false}}',
+      '{{.buf = "Alpha"}}',
+      '{{.buf += "-Beta"}}',
+      '{{#if .lingshu_v20_enable_foxchoice}}CHOICE_ON:{{.buf}}{{else}}CHOICE_OFF{{/if}}|',
+      '{{#if .lingshu_v20_enable_foximg}}IMG_ON{{else}}IMG_OFF{{/if}}',
+    ].join('');
+    expect(evaluateMacros(tpl, ctx)).toBe('CHOICE_ON:Alpha-Beta|IMG_OFF');
+    expect(ctx.vars.lingshu_v20_enable_foxchoice).toBe('true');
+    expect(ctx.vars.buf).toBe('Alpha-Beta');
+  });
 });

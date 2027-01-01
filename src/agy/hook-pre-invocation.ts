@@ -69,6 +69,7 @@ import {
 import type { HookOutput } from './hook-session-start.js';
 import { ensureDirectorState, isDirectorDue } from '../core/story-director.js';
 import { buildTurnDelta, markTurnDeltaDelivered } from './turn-delta.js';
+import { prepareLingShuForPreInvocationHook } from './lingshu-client.js';
 
 export interface PreInvocationInput {
   conversationId?: string;
@@ -227,6 +228,9 @@ export function handlePreInvocation(
   if (convId !== 'default') {
     session.state = { ...session.state, ...shared.state };
     session.statData = { ...(shared.statData ?? {}) };
+    if (shared.activeLingShuTurn) {
+      session.activeLingShuTurn = shared.activeLingShuTurn;
+    }
     // The commit signature lives on the shared store: without it a non-default conversation would
     // lose the "already applied" marker and re-apply the last turn's MVU blocks.
     if (shared.lastCommittedMvuSignature) {
@@ -1092,6 +1096,7 @@ if (isDirectMain(import.meta.url)) {
   void runHookProcess<PreInvocationInput>('PreInvocation', async (payload, storage) => {
     publishRuntimeDataDirPointer(storage.rootDir);
     await warmupEjsIfNeeded(storage);
+    await prepareLingShuForPreInvocationHook(payload, storage);
     return handlePreInvocation(payload, storage);
   });
 }

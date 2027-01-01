@@ -24,6 +24,7 @@ import {
   loadActiveTableDbLorebook,
 } from './table-db-runner.js';
 import { readRecentTranscriptTexts } from './transcript-reader.js';
+import { prepareLingShuForSessionStartHook } from './lingshu-client.js';
 import { computeLeaseContentKey, computeLeaseSignature, computeServedFloorsHash, computeStaticPromptDigest, constantEntryToken, resolveLeaseAgents } from '../core/writer-lease.js';
 import { formatDirectorLedgerText } from '../core/story-director.js';
 import {
@@ -77,6 +78,9 @@ export function handleSessionStart(
   if (convId !== 'default') {
     session.state = { ...session.state, ...shared.state };
     session.statData = { ...(shared.statData ?? {}) };
+    if (shared.activeLingShuTurn) {
+      session.activeLingShuTurn = shared.activeLingShuTurn;
+    }
   }
 
   // In Director Mode, only the freshly spawned story-writer subagent unlocks when PreInvocation
@@ -502,6 +506,7 @@ async function warmupEjsIfNeeded(storage: TavernStorage): Promise<void> {
 if (isDirectMain(import.meta.url)) {
   void runHookProcess<SessionStartInput>('SessionStart', async (payload, storage) => {
     await warmupEjsIfNeeded(storage);
+    await prepareLingShuForSessionStartHook(payload, storage);
     return handleSessionStart(payload, storage);
   });
 }

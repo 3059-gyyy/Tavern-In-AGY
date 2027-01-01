@@ -649,7 +649,9 @@ function addValidatedResourceOrigin(rawOrigin: string, origins: Set<string>): vo
   if (!rawOrigin || rawOrigin.includes('..')) return;
   try {
     const u = new URL(rawOrigin);
-    if ((u.protocol === 'https:' || u.protocol === 'http:') && u.hostname.includes('.') && !/^\.|\.$/.test(u.hostname)) {
+    const validHost =
+      u.hostname === 'localhost' || (u.hostname.includes('.') && !/^\.|\.$/.test(u.hostname));
+    if ((u.protocol === 'https:' || u.protocol === 'http:') && validHost) {
       origins.add(u.origin);
     }
   } catch {
@@ -1240,7 +1242,9 @@ export const TRUSTED_CONNECT_DOMAINS: readonly string[] = [
 // UI Resource (SEP-1865 MCP App) with dynamic image/script/module CSP domains
 // automatically collected from imported cards, presets, and helper scripts.
 export function buildAppResourceMetadata(resourceDomains = collectDynamicResourceDomains()) {
-  const httpsDomains = resourceDomains.filter(d => d.startsWith('https://'));
+  const safeConnectDomains = resourceDomains.filter(
+    (d) => d.startsWith('https://') || /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?$/i.test(d),
+  );
   return {
     description: 'TavernInAGY interactive Roleplay console',
     mimeType: 'text/html;profile=mcp-app',
@@ -1249,7 +1253,7 @@ export function buildAppResourceMetadata(resourceDomains = collectDynamicResourc
         prefersBorder: false,
         csp: {
           resourceDomains: [...new Set([...resourceDomains, 'blob:'])],
-          connectDomains: [...new Set([...TRUSTED_CONNECT_DOMAINS, ...httpsDomains])],
+          connectDomains: [...new Set([...TRUSTED_CONNECT_DOMAINS, ...safeConnectDomains])],
         },
       },
     },
@@ -1460,6 +1464,11 @@ server.registerTool(
         ? resolveStoryKey(card.id, config.activeChatSlots?.[card.id] || 'default')
         : 'default';
       await ensureEjsReadyForTurnDelta(storyKey);
+      const { prepareLingShuForTurn } = await import('./lingshu-client.js');
+      await prepareLingShuForTurn(storage, {
+        pendingUserInput: shared.pendingDirectorInput ?? shared.lastUserInputForCommit,
+        turnId: shared.lastIssuedCommitId,
+      });
       const delta = buildTurnDelta({
         storage,
         storyKey,

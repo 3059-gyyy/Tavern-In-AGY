@@ -414,6 +414,19 @@ export interface SessionRuntime {
     userPersona: string;
     startedAt: number;
   };
+  /** Pending local 127.0.0.1 LingShu co-processor turn context for two-phase /api/agy/commit */
+  activeLingShuTurn?: {
+    requestId: string;
+    chatIntegrity: string;
+    storyKey: string;
+    charName: string;
+    userName: string;
+    slotOutputs: Record<string, string>;
+    replyPrefix?: string;
+    userTailText?: string;
+    turnId?: string;
+    createdAt: number;
+  };
   /** Older sessions store true for the built-in or custom summary instruction. */
   memoryContractInjected?: boolean | 'preset';
   /**

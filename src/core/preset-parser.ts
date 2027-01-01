@@ -274,11 +274,62 @@ export interface PresetSlots {
   dialogueExamples?: string;
 }
 
+export const LINGSHU_SLOT_TAG_RE = /<lingshu\s+slot=["']([a-zA-Z0-9_-]+)["']\s*\/>/gi;
+const LINGSHU_SLOT_TEST_RE = /<lingshu\s+slot=["'][a-zA-Z0-9_-]+["']\s*\/>/i;
+
+/** Dynamic per-turn LingShu module slots that should also ride on reused-writer TurnDelta / PreInvocation updates */
+const DYNAMIC_LINGSHU_SLOTS: ReadonlyArray<{ slot: string; label: string }> = [
+  { slot: 'summary', label: 'Summary' },
+  { slot: 'outline', label: 'Outline' },
+  { slot: 'foxclock', label: 'FoxClock' },
+  { slot: 'foxmem', label: 'FoxMemory' },
+  { slot: 'hushen', label: 'HuShen' },
+  { slot: 'husou', label: 'HuSou' },
+  { slot: 'pw', label: 'PlotWeaver' },
+  { slot: 'foxjudge', label: 'FoxJudge' },
+  { slot: 'foxchoice', label: 'FoxChoice' },
+];
+
+export function isLingShuPreset(preset: Preset | null | undefined): boolean {
+  if (!preset || !Array.isArray(preset.prompts)) return false;
+  return preset.prompts.some((item) => !item.unused && LINGSHU_SLOT_TEST_RE.test(item.content));
+}
+
+export function stripLingShuSlotTags(text: string): string {
+  if (!text.includes('<lingshu')) return text;
+  return text.replace(LINGSHU_SLOT_TAG_RE, '');
+}
+
+export function formatLingShuDynamicSection(turn?: {
+  slotOutputs?: Record<string, string>;
+  userTailText?: string;
+  replyPrefix?: string;
+} | null): string {
+  if (!turn) return '';
+  const blocks: string[] = [];
+  const outputs = turn.slotOutputs ?? {};
+  for (const { slot } of DYNAMIC_LINGSHU_SLOTS) {
+    const val = outputs[slot]?.trim();
+    if (val) blocks.push(val);
+  }
+  if (turn.userTailText?.trim()) {
+    blocks.push(turn.userTailText.trim());
+  }
+  if (turn.replyPrefix?.trim()) {
+    blocks.push(`[LingShu Continuation Anchor]\n${turn.replyPrefix.trim()}`);
+  }
+  return blocks.length > 0 ? `[LingShu Co-Processor Context]\n${blocks.join('\n\n')}` : '';
+}
+
 export interface CompilePresetOptions {
   /** Optional EJS template renderer executed before macro evaluation on every prompt block */
   ejsRender?: (raw: string) => string;
   /** Observe the already rendered slot without re-running macros or changing their order. */
   onSlot?: (identifier: string, content: string) => void;
+  /** Pre-resolved `<lingshu slot="..."/>` module outputs from local 127.0.0.1 LingShu co-processor */
+  lingShuSlotOutputs?: Record<string, string>;
+  /** Keep `<lingshu slot="..."/>` tags intact (used when building messages for `/api/agy/prepare`) */
+  preserveLingShuSlots?: boolean;
 }
 
 export interface PositionedPromptBlock {
@@ -357,7 +408,13 @@ export function compilePreset(
 
   const renderBlock = (raw: string): string => {
     const afterEjs = options.ejsRender ? options.ejsRender(raw) : raw;
-    return evaluateMacros(afterEjs, ctx).trim();
+    const afterMacros = evaluateMacros(afterEjs, ctx);
+    const afterSlots = options.lingShuSlotOutputs
+      ? afterMacros.replace(LINGSHU_SLOT_TAG_RE, (_m, slotName: string) => options.lingShuSlotOutputs?.[slotName] ?? '')
+      : options.preserveLingShuSlots
+        ? afterMacros
+        : stripLingShuSlotTags(afterMacros);
+    return afterSlots.trim();
   };
 
   for (const item of preset.prompts) {
